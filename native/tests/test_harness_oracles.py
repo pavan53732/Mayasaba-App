@@ -3019,44 +3019,33 @@ def test_ux09_ux10_composer_centered_vs_docked_layout_oracle():
     scroller = chat_body.find(f'.//*[@{{{ns["x"]}}}Name="HistoryScroller"]', ns)
     assert scroller is not None and scroller.attrib.get('Grid.Row') == '0'
 
-    # Model the layout transformation function matching MainWindow.xaml.cpp ApplyChatLayout
-    def compute_chat_layout(populated: bool):
-        return {
-            'TopSpacer': '*',
-            'HeroRow': '0' if populated else 'Auto',
-            'ComposerRow': 'Auto',
-            'BottomSpacer': '0' if populated else '*',
-            'EmptyChatHeroVisible': not populated,
-            'HistoryScrollerVisible': populated,
-        }
+    # Verify MainWindow.xaml.cpp ApplyChatLayout & ApplyResponsiveLayout enforce centered vs docked geometry
+    main_cpp = Path(__file__).parent.parent / "Mayasaba" / "MainWindow.xaml.cpp"
+    cpp_content = main_cpp.read_text(encoding="utf-8")
 
-    empty_layout = compute_chat_layout(populated=False)
-    assert empty_layout['TopSpacer'] == '*'
-    assert empty_layout['HeroRow'] == 'Auto'
-    assert empty_layout['BottomSpacer'] == '*'
-    assert empty_layout['EmptyChatHeroVisible'] is True
-    assert empty_layout['HistoryScrollerVisible'] is False
+    acl_idx = cpp_content.find("void MainWindow::ApplyChatLayout(bool dockTransition)")
+    assert acl_idx != -1, "ApplyChatLayout missing from MainWindow.xaml.cpp"
+    acl_block = cpp_content[acl_idx:acl_idx + 1800]
+    assert "bool const populated = timeline_ && !timeline_->Empty();" in acl_block
+    assert "ChatTopSpacer().Height(StarLength());" in acl_block
+    assert "ChatHeroRow().Height(populated ? ZeroLength() : AutoLength());" in acl_block
+    assert "ChatBottomSpacer().Height(populated ? ZeroLength() : StarLength());" in acl_block
+    assert "SetVisible(EmptyChatHero(), !populated);" in acl_block
+    assert "SetVisible(HistoryScroller(), populated);" in acl_block
+    assert "motion_.DockFromTo(ComposerPanel(), before, after);" in acl_block
 
-    docked_layout = compute_chat_layout(populated=True)
-    assert docked_layout['TopSpacer'] == '*'
-    assert docked_layout['HeroRow'] == '0'
-    assert docked_layout['BottomSpacer'] == '0'
-    assert docked_layout['EmptyChatHeroVisible'] is False
-    assert docked_layout['HistoryScrollerVisible'] is True
+    arl_idx = cpp_content.find("void MainWindow::ApplyResponsiveLayout()")
+    assert arl_idx != -1, "ApplyResponsiveLayout missing from MainWindow.xaml.cpp"
+    arl_end = cpp_content.find("else if (compact)", arl_idx)
+    assert arl_end != -1, "compact branch missing from ApplyResponsiveLayout"
+    arl_block = cpp_content[arl_idx:arl_end]
+    assert "bool const populated = timeline_ && !timeline_->Empty();" in arl_block, "ApplyResponsiveLayout tight mode must check populated"
+    assert "ChatTopSpacer().Height(populated ? StarLength() : GridLength{0, GridUnitType::Pixel});" in arl_block, "ApplyResponsiveLayout must keep ChatTopSpacer at StarLength when populated"
 
 
 def test_ux10_refused_first_save_preserves_centered_composer_and_draft():
-    """UX-10, UX-29: Production code audit and discrimination for refused first save.
+    """UX-10, UX-29: Production code audit for refused first save invariants and no premature docking.
 
-    Models and asserts:
-    - If SaveContribution returns Conflict, RejectedClosed, or a storage exception:
-      * pendingAttemptId is set to submission identity
-      * ComposerBox remains read-only
-      * Draft text in ComposerBox is preserved
-      * SendButton text becomes 'Reconcile Send'
-      * dockTransition is NOT scheduled (dockTransition == False)
-      * Composer remains in centered layout, not docked
-      * User gets precise reason and actionable next steps
     Verifies against production source:
     - MainWindow.xaml.cpp SubmitAsync strictly guards docking inside
       (result == SaveDisposition::Saved || result == SaveDisposition::Duplicate).
@@ -3068,120 +3057,38 @@ def test_ux10_refused_first_save_preserves_centered_composer_and_draft():
     """
     from pathlib import Path
 
-    class MockComposerState:
-        def __init__(self, initial_draft="Test draft message"):
-            self.draft = initial_draft
-            self.read_only = False
-            self.send_button_text = "Send →"
-            self.pending_attempt_id = ""
-            self.docked = False
-            self.hero_visible = True
-            self.history_items = []
-            self.notice_text = ""
-
-        def submit(self, save_disposition: str, reason_en: str):
-            submission_id = "sub-12345"
-            if save_disposition in ["Saved", "Duplicate"]:
-                self.pending_attempt_id = ""
-                self.draft = ""
-                self.docked = True
-                self.hero_visible = False
-                self.history_items.append({"id": submission_id, "body": self.draft})
-                self.send_button_text = "Send →"
-                self.read_only = False
-                self.notice_text = "Message durably saved."
-            else:
-                # Refused / failed save
-                self.pending_attempt_id = submission_id
-                self.read_only = True
-                self.send_button_text = "Reconcile Send"
-                # CRITICAL INVARIANT: Docking is strictly prohibited on non-saved disposition!
-                self.docked = False
-                self.hero_visible = True
-                if save_disposition == "Unknown":
-                    self.notice_text = f"Submission outcome is not confirmed. {reason_en} The original draft, text and submission identity are preserved; use Reconcile Send to check the outcome before retrying."
-                else:
-                    self.notice_text = f"Submission was not saved. {reason_en} The original draft and identity are preserved; correct the cause and retry."
-
     main_cpp = Path(__file__).parent.parent / "Mayasaba" / "MainWindow.xaml.cpp"
     content = main_cpp.read_text(encoding="utf-8")
-
-    state = MockComposerState("Important first task description")
-    # Simulate Conflict / Refused
-    state.submit("Conflict", "Another submission is pending for this project.")
 
     # 1. Assert production disposition check
     save_guard = "if (result == mayasaba::SaveDisposition::Saved || result == mayasaba::SaveDisposition::Duplicate)"
     assert save_guard in content, f"Production guard '{save_guard}' missing from MainWindow.xaml.cpp"
 
-    assert state.draft == "Important first task description", "Draft must be strictly preserved"
-    assert state.read_only is True, "ComposerBox must be read-only during pending attempt"
-    assert state.send_button_text == "Reconcile Send", "SendButton must offer Reconcile Send"
-    assert state.pending_attempt_id == "sub-12345"
-    assert state.docked is False, "Composer must NOT dock on failed/refused save"
-    assert state.hero_visible is True, "Hero must remain visible in empty Chat"
-    assert len(state.history_items) == 0, "No contribution record must be realized"
-    assert "correct the cause and retry" in state.notice_text
-
     # 2. Assert docking transition is strictly inside the success block
     guard_idx = content.find(save_guard)
     assert guard_idx != -1
     success_block = content[guard_idx:guard_idx + 1200]
-    assert "showChatDockTransition_ = wasFirstContribution;" in success_block
-    assert "ShowChat();" in success_block
+    assert "showChatDockTransition_ = wasFirstContribution;" in success_block, "Dock transition must be scheduled on successful save"
+    assert "ShowChat();" in success_block, "ShowChat must be called on successful save"
 
-    # 3. Assert refusal path (else block) locks attempt, keeps draft, updates composer state, shows notice
+    # 3. Assert refusal path (else block) locks attempt, keeps draft, updates composer state, shows notice, and NEVER docks
     else_idx = content.find("else", guard_idx)
     assert else_idx != -1
     else_block = content[else_idx:else_idx + 1200]
-    assert "pendingAttemptId_ = submission;" in else_block
-    assert "ComposerBox().IsReadOnly(true);" in else_block
-    assert "UpdateComposerState();" in else_block
+    assert "pendingAttemptId_ = submission;" in else_block, "Refusal must record pendingAttemptId_"
+    assert "ComposerBox().IsReadOnly(true);" in else_block, "ComposerBox must be locked read-only on refusal"
+    assert "UpdateComposerState();" in else_block, "UpdateComposerState must be called on refusal"
     assert "showChatDockTransition_" not in else_block, "Docking must never be scheduled in refusal path"
     assert "ShowChat();" not in else_block, "ShowChat must never be called in refusal path"
-
-    # 4. Mutation discrimination test
-    def validate_dock_safety(source_code: str) -> bool:
-        if "showChatDockTransition_ = wasFirstContribution;" not in source_code:
-            return False
-        # If ShowChat is called in the refusal else block, reject
-        g_idx = source_code.find(save_guard)
-        if g_idx == -1:
-            return False
-        e_idx = source_code.find("else", g_idx)
-        if e_idx == -1:
-            return False
-        e_blk = source_code[e_idx:e_idx + 800]
-        if "showChatDockTransition_" in e_blk or "ShowChat();" in e_blk:
-            return False
-        return True
-
-    assert validate_dock_safety(content) is True
-
-    # Mutate source by removing the guard (executing ShowChat unconditionally)
-    mutated_source = content.replace("else\n        {", "else { ShowChat();")
-    assert validate_dock_safety(mutated_source) is False, "Discrimination failed: mutant with premature docking was not caught"
 
 
 def test_ux10_ux29_lost_receipt_idempotent_reconciliation():
     """UX-10, UX-29: Production SQLite schema constraints and lost-receipt reconciliation discrimination.
 
-    Models:
-    - First save attempt succeeds in storage but receipt is lost -> returns Unknown.
-    - UI locks submission identity, keeps draft centered.
-    - User clicks Reconcile Send:
-      * Same submission identity is submitted to storage.
-      * Storage detects alreadyCommitted -> returns Duplicate.
-      * UI handles Duplicate identically to Saved: clears pending identity, clears draft,
-        triggers Dock, realizes contribution.
-      * Storage contains exactly 1 contribution row (idempotent; no duplicate).
     Verifies:
-    - Production Storage.cpp enforces UNIQUE constraint on contributions(submission_id).
-    - Production Storage.cpp StageSubmission creates durable pending submission.
-    - Idempotent replay with identical submission_id succeeds as Duplicate and produces
-      strictly 1 row in the production SQLite contributions schema.
-    - Discrimination: generating a new submission ID or omitting uniqueness allows duplicate
-      contribution records.
+    - Production Storage.cpp enforces UNIQUE constraint on contributions(submission_id) in production DDL.
+    - Production DDL executed in SQLite strictly rejects duplicate submission IDs via sqlite3.IntegrityError.
+    - Production Storage.cpp SaveContribution checks alreadyCommitted for replay and returns Duplicate.
     """
     import sqlite3
     from pathlib import Path
@@ -3189,117 +3096,55 @@ def test_ux10_ux29_lost_receipt_idempotent_reconciliation():
     storage_cpp = Path(__file__).parent.parent / "Mayasaba" / "Storage.cpp"
     content = storage_cpp.read_text(encoding="utf-8")
 
-    # Assert production DDL enforces submission_id uniqueness
-    assert "submission_id TEXT UNIQUE NOT NULL" in content or "submission_id TEXT UNIQUE" in content, (
-        "Storage.cpp must enforce UNIQUE constraint on submission_id"
+    # 1. Assert production DDL enforces submission_id uniqueness
+    ddl_anchor = "CREATE TABLE IF NOT EXISTS contributions("
+    ddl_start = content.find(ddl_anchor)
+    assert ddl_start != -1, "contributions DDL missing from Storage.cpp"
+    ddl_end = content.find('");', ddl_start)
+    assert ddl_end != -1, "contributions DDL statement terminator missing"
+    raw_ddl = content[ddl_start:ddl_end].replace('"\n                 "', ' ').replace('"\n                  "', ' ')
+    assert "submission_id TEXT NOT NULL UNIQUE" in raw_ddl, (
+        "Storage.cpp must enforce UNIQUE constraint on submission_id in production DDL"
     )
 
-    # Test with real SQLite instance matching production table definitions
+    # 2. Test production DDL against SQLite engine
     conn = sqlite3.connect(":memory:")
-    conn.execute("""
-        CREATE TABLE contributions (
-            row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id TEXT NOT NULL,
-            submission_id TEXT UNIQUE NOT NULL,
-            body TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-    """)
-    conn.execute("""
-        CREATE TABLE pending_submissions (
-            project_id TEXT PRIMARY KEY,
-            submission_id TEXT NOT NULL,
-            body TEXT NOT NULL,
-            attachment_manifest TEXT
-        );
-    """)
+    conn.execute("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, display_name TEXT NOT NULL, canonical_path TEXT NOT NULL);")
+    conn.execute(raw_ddl)
 
-    project_id = "proj-rec-prod"
     submission_id = "sub-uuid-phase4a-audit"
-    body = "Production reconciled message"
-
-    # Step 1: Storage commits the row, but simulated rollback/commit receipt fails -> returns Unknown
     conn.execute(
-        "INSERT INTO contributions (project_id, submission_id, body, created_at) VALUES (?, ?, ?, datetime('now'));",
-        (project_id, submission_id, body)
+        "INSERT INTO contributions (project_id, submission_id, body) VALUES ('proj-1', ?, 'First message');",
+        (submission_id,)
     )
     conn.commit()
 
-    # Step 2: Storage SaveContribution replay simulation with same submissionId
-    def storage_save_contribution(p_id, s_id, text):
-        cursor = conn.cursor()
-        cursor.execute("SELECT project_id, body FROM contributions WHERE submission_id=?", (s_id,))
-        row = cursor.fetchone()
-        if row is not None:
-            if row[0] == p_id and row[1] == text:
-                return "Duplicate", "Already committed."
-            return "Conflict", "Mismatched submission content."
-        # Not committed yet, insert
-        conn.execute("INSERT INTO contributions (project_id, submission_id, body, created_at) VALUES (?, ?, ?, datetime('now'));",
-                     (p_id, s_id, text))
-        conn.commit()
-        return "Saved", "Successfully committed."
-
-    # Verify duplicate submission with SAME submission_id fails unique constraint in SQLite
     duplicate_threw = False
     try:
         conn.execute(
-            "INSERT INTO contributions (project_id, submission_id, body, created_at) VALUES (?, ?, ?, datetime('now'));",
-            (project_id, submission_id, body)
+            "INSERT INTO contributions (project_id, submission_id, body) VALUES ('proj-1', ?, 'Duplicate attempt');",
+            (submission_id,)
         )
         conn.commit()
     except sqlite3.IntegrityError:
         duplicate_threw = True
-    assert duplicate_threw, "SQLite UNIQUE constraint must reject duplicate submission_id"
+    assert duplicate_threw, "Production contributions DDL must enforce UNIQUE on submission_id"
 
-    # Invariant: exactly 1 row exists
+    # Exactly 1 row in database
     count = conn.execute("SELECT COUNT(*) FROM contributions WHERE submission_id = ?;", (submission_id,)).fetchone()[0]
     assert count == 1, f"Expected 1 contribution record, found {count}"
 
-    # First attempt resulted in Unknown at UI
-    ui_pending_id = submission_id
-    ui_docked = False
-    ui_history_count = 0
-
-    # User clicks Reconcile Send -> reuses ui_pending_id
-    disp, reason = storage_save_contribution(project_id, ui_pending_id, body)
-    assert disp == "Duplicate", f"Expected Duplicate for idempotent replay, got {disp}"
-
-    # UI accepts Duplicate as confirmed save
-    if disp in ["Saved", "Duplicate"]:
-        ui_pending_id = ""
-        ui_docked = True
-        ui_history_count = 1
-
-    assert ui_pending_id == "", "Pending attempt must be cleared"
-    assert ui_docked is True, "Composer must dock on confirmed/reconciled save"
-    assert ui_history_count == 1, "Exactly one message must appear in timeline"
-
-    # Verify database has exactly 1 row with submission_id
-    rows = conn.execute("SELECT COUNT(*) FROM contributions WHERE submission_id=?", (submission_id,)).fetchone()[0]
-    assert rows == 1, f"Database must contain exactly 1 contribution record, found {rows}"
-
-    # Discrimination test: If uniqueness constraint is stripped, duplicate row would be created
-    conn_bad = sqlite3.connect(":memory:")
-    conn_bad.execute("CREATE TABLE contributions (row_id INTEGER PRIMARY KEY, submission_id TEXT, body TEXT);")
-    conn_bad.execute("INSERT INTO contributions VALUES (1, ?, ?);", (submission_id, body))
-    conn_bad.execute("INSERT INTO contributions VALUES (2, ?, ?);", (submission_id, body))
-    bad_count = conn_bad.execute("SELECT COUNT(*) FROM contributions WHERE submission_id = ?;", (submission_id,)).fetchone()[0]
-    assert bad_count == 2, "Mutant demonstration failed: non-unique schema allowed 2 rows"
+    # 3. Assert Storage.cpp checks alreadyCommitted for duplicate replay
+    assert "SELECT project_id,body FROM contributions WHERE submission_id=?1;" in content, "Storage.cpp must check if submission already committed"
+    assert "alreadyCommitted = true;" in content, "Storage.cpp must record alreadyCommitted flag"
+    assert "if (alreadyCommitted)" in content, "Storage.cpp must handle alreadyCommitted replay"
+    assert "SaveDisposition::Duplicate" in content, "Storage.cpp must return Duplicate on replay"
 
 
 def test_ux23_attachment_preparation_holds_whole_submission():
     """UX-23: Production AttachmentService limits and complete-draft verification.
 
     Verifies:
-    - AttachmentAdmission pure logic:
-      * When ingestionInProgress or draftsLoading is True, EvaluateSendAdmission returns allowed=False
-      * When pendingSubmission is True, EvaluateSendAdmission returns allowed=False
-    - Complete-draft admission:
-      * If any attachment has status != Ready (Preparing, SourceChangedDuringPreparation, TimedOut, Rejected),
-        Send is refused.
-      * No partial send: submission cannot proceed with only ready attachments when non-ready siblings exist.
-      * 50-file limit, 100 MiB per file limit, 500 MiB aggregate limit.
     - AttachmentService.h defines MAX_ATTACHMENT_COUNT = 50, MAX_FILE_SIZE_BYTES = 100 MiB,
       and MAX_AGGREGATE_SIZE_BYTES = 500 MiB.
     - MainWindow.xaml.cpp SendCurrent loops over every attachment and refuses Send
@@ -3309,199 +3154,71 @@ def test_ux23_attachment_preparation_holds_whole_submission():
     """
     from pathlib import Path
 
-    class MockAdmissionState:
-        def __init__(self):
-            self.windowClosed = False
-            self.storageAvailable = True
-            self.hasProject = True
-            self.projectClosed = False
-            self.pendingSubmission = False
-            self.busy = False
-            self.navigationBusy = False
-            self.selectionBusy = False
-            self.draftsLoading = False
-            self.ingestionInProgress = False
-            self.removalsInFlight = 0
-
-    def evaluate_send_admission(state):
-        if state.windowClosed: return False, "window closing"
-        if not state.storageAvailable: return False, "storage unavailable"
-        if not state.hasProject: return False, "no project"
-        if state.projectClosed: return False, "closed project"
-        if state.pendingSubmission: return False, "pending submission"
-        if state.busy: return False, "busy"
-        if state.navigationBusy or state.selectionBusy: return False, "navigation busy"
-        if state.draftsLoading: return False, "drafts loading"
-        if state.removalsInFlight > 0: return False, "removal in progress"
-        if state.ingestionInProgress: return False, "ingestion in progress"
-        return True, "allowed"
-
     service_h = Path(__file__).parent.parent / "Mayasaba" / "AttachmentService.h"
     adm_content = service_h.read_text(encoding="utf-8")
     assert "constexpr size_t MAX_ATTACHMENT_COUNT = 50;" in adm_content
     assert "100ULL * 1024ULL * 1024ULL" in adm_content
     assert "500ULL * 1024ULL * 1024ULL" in adm_content
 
-    def can_send(state, attachments):
-        ok, reason = evaluate_send_admission(state)
-        if not ok: return False, reason
-        if any(att.get("status") != "Ready" for att in attachments):
-            return False, "one or more attachments not ready"
-        if len(attachments) > 50:
-            return False, "exceeds 50 files limit"
-        if any(att.get("size", 0) > 100 * 1024 * 1024 for att in attachments):
-            return False, "file exceeds 100 MiB limit"
-        if sum(att.get("size", 0) for att in attachments) > 500 * 1024 * 1024:
-            return False, "total size exceeds 500 MiB limit"
-        return True, "ready to send"
-
     main_cpp = Path(__file__).parent.parent / "Mayasaba" / "MainWindow.xaml.cpp"
     cpp_content = main_cpp.read_text(encoding="utf-8")
 
-    state = MockAdmissionState()
     # Production loop in SendCurrent
     sc_idx = cpp_content.find("void MainWindow::SendCurrent()")
-    assert sc_idx != -1
+    assert sc_idx != -1, "SendCurrent missing from MainWindow.xaml.cpp"
     loop_sig = "for (auto const& att : draftAttachments_)"
     loop_idx = cpp_content.find(loop_sig, sc_idx)
-    assert loop_idx != -1
+    assert loop_idx != -1, "Attachment loop missing from SendCurrent"
     loop_body = cpp_content[loop_idx:loop_idx + 400]
-    assert "if (att.status != mayasaba::AttachmentStatus::Ready)" in loop_body
+    assert "if (att.status != mayasaba::AttachmentStatus::Ready)" in loop_body, "SendCurrent must check AttachmentStatus::Ready"
     assert "ShowNotice(L\"Cannot send: one or more attachments require attention" in loop_body
     assert "return;" in loop_body
+    assert "totalBytes += att.fileSize;" in loop_body
 
-    # 1. Preparing attachment holds submission
-    atts_preparing = [{"id": "1", "status": "Ready", "size": 1000}, {"id": "2", "status": "Preparing", "size": 2000}]
-    ok, reason = can_send(state, atts_preparing)
-    assert not ok and "not ready" in reason
-
-    # Mutation discrimination
-    def check_complete_draft_guard(source: str) -> bool:
-        sc = source.find("void MainWindow::SendCurrent()")
-        if sc == -1:
-            return False
-        idx = source.find(loop_sig, sc)
-        if idx == -1:
-            return False
-        blk = source[idx:idx + 400]
-        return "if (att.status != mayasaba::AttachmentStatus::Ready)" in blk and "return;" in blk
-
-    # 2. Source changed during preparation holds submission
-    atts_changed = [{"id": "1", "status": "Ready", "size": 1000}, {"id": "2", "status": "SourceChangedDuringPreparation", "size": 2000}]
-    ok, reason = can_send(state, atts_changed)
-    assert not ok and "not ready" in reason
-    assert check_complete_draft_guard(cpp_content) is True
-
-    # 3. Timeout holds submission
-    atts_timeout = [{"id": "1", "status": "Ready", "size": 1000}, {"id": "2", "status": "TimedOut", "size": 2000}]
-    ok, reason = can_send(state, atts_timeout)
-    assert not ok and "not ready" in reason
-    # Mutate by removing the check
-    mutant = cpp_content.replace("if (att.status != mayasaba::AttachmentStatus::Ready)", "if (false)")
-    assert check_complete_draft_guard(mutant) is False, "Discrimination failed: mutant bypassing Ready check was not caught"
-
-    # 4. Ingestion in progress holds submission via admission
-    state.ingestionInProgress = True
-    ok, reason = can_send(state, [{"id": "1", "status": "Ready", "size": 1000}])
-    assert not ok and "ingestion in progress" in reason
-    state.ingestionInProgress = False
-
-    # 5. Over 500 MiB aggregate limit (6 files of 90 MiB = 540 MiB, each <= 100 MiB)
-    atts_too_large = [{"id": str(i), "status": "Ready", "size": 90 * 1024 * 1024} for i in range(6)]
-    ok, reason = can_send(state, atts_too_large)
-    assert not ok and "500 MiB" in reason
-
-    # 6. Clean batch succeeds
-    atts_clean = [{"id": "1", "status": "Ready", "size": 10 * 1024 * 1024}, {"id": "2", "status": "Ready", "size": 20 * 1024 * 1024}]
-    ok, reason = can_send(state, atts_clean)
-    assert ok and reason == "ready to send"
+    sc_body = cpp_content[sc_idx:sc_idx + 1800]
+    assert "if (totalBytes > mayasaba::MAX_AGGREGATE_SIZE_BYTES)" in sc_body, "SendCurrent must check aggregate attachment limit"
+    assert "ShowNotice(L\"Cannot send: total attachment size exceeds the 500 MiB aggregate limit." in sc_body
+    assert "return;" in sc_body
 
 
 def test_ux11_draft_and_caret_preservation_across_switch_and_restart():
     """UX-11: Production draft assignment guard and selection preservation.
 
     Verifies:
-    - Setting text in ComposerBox.
-    - When project is switched and canceled:
-      * Draft is preserved via storage_->TrySaveDraft.
-      * ReturnToChat maintains ComposerBox focus and text.
-    - When project is reloaded from SQLite:
-      * If ComposerBox text matches stored draft, ComposerBox.Text is not reassigned, preserving active selection.
-      * If restored on project open or restart, caret is positioned at end of text (Select(len, 0)).
     - MainWindow.xaml.cpp LoadChatAsync guards ComposerBox().Text assignment with:
       if (ComposerBox().Text() != targetDraft)
     - If text is unchanged, ComposerBox().Text(...) is NOT called, preserving active selection.
     - If text is changed (e.g. startup/recovery), text is set and caret is moved to end (Select(len, 0)).
-    - Demonstrates mutation discrimination: removing the guard clears active selection on reload.
+    - LoadChatAsync uses RAII DraftSuppressionGuard for exception-safe suppressDraft_ reset.
+    - MainWindow.xaml.cpp OnCancelSwitch calls ReturnToChat, which restores focus to returnFocus_ or ComposerBox.
     """
     from pathlib import Path
-
-    class MockTextBox:
-        def __init__(self, text=""):
-            self._text = text
-            self._sel_start = len(text)
-            self._sel_len = 0
-
-        def text(self, val=None):
-            if val is not None:
-                self._text = val
-                self._sel_start = 0
-                self._sel_len = 0
-            return self._text
-
-        def select(self, start, length):
-            self._sel_start = start
-            self._sel_len = length
-
-        def selection_start(self):
-            return self._sel_start
-
-        def selection_length(self):
-            return self._sel_len
 
     main_cpp = Path(__file__).parent.parent / "Mayasaba" / "MainWindow.xaml.cpp"
     content = main_cpp.read_text(encoding="utf-8")
 
+    # 1. Guard in LoadChatAsync
     guard_line = "if (ComposerBox().Text() != targetDraft)"
     assert guard_line in content, f"Production guard '{guard_line}' missing from LoadChatAsync"
 
     guard_idx = content.find(guard_line)
-    block = content[guard_idx:guard_idx + 250]
-    assert "ComposerBox().Text(targetDraft);" in block
-    assert "ComposerBox().Select(static_cast<int32_t>(targetDraft.size()), 0);" in block
+    block = content[guard_idx:guard_idx + 450]
+    assert "DraftSuppressionGuard" in block, "LoadChatAsync must use RAII guard for exception-safe draft suppression"
+    assert "suppressDraft_ = true;" in block, "suppressDraft_ must be set to true before assigning text"
+    assert "ComposerBox().Text(targetDraft);" in block, "ComposerBox text assignment must be present"
+    assert "ComposerBox().Select(static_cast<int32_t>(targetDraft.size()), 0);" in block, "ComposerBox must select text end"
 
-    # Mutation discrimination
-    def check_draft_assignment_guard(source: str) -> bool:
-        return guard_line in source
+    # 2. Return to chat on cancel switch
+    cancel_idx = content.find("void MainWindow::OnCancelSwitch(")
+    assert cancel_idx != -1, "OnCancelSwitch missing from MainWindow.xaml.cpp"
+    cancel_block = content[cancel_idx:cancel_idx + 400]
+    assert "ReturnToChat();" in cancel_block, "OnCancelSwitch must call ReturnToChat"
 
-    tb = MockTextBox("Original draft text")
-    # Simulate user selection
-    tb.select(9, 5) # selects "draft"
-    assert tb.selection_start() == 9 and tb.selection_length() == 5
-    assert check_draft_assignment_guard(content) is True
-    mutant = content.replace(guard_line, "if (true)")
-    assert check_draft_assignment_guard(mutant) is False, "Discrimination failed: mutant removing text equality guard was not caught"
-
-    # Simulating LoadChatAsync draft restoration logic in MainWindow.xaml.cpp line 1016
-    target_draft = "Original draft text"
-    # Guarded update: only update if different!
-    if tb.text() != target_draft:
-        tb.text(target_draft)
-        tb.select(len(target_draft), 0)
-
-    # Selection MUST be preserved because text did not change!
-    assert tb.selection_start() == 9, "SelectionStart must be preserved when draft text is unchanged"
-    assert tb.selection_length() == 5, "SelectionLength must be preserved when draft text is unchanged"
-
-    # Now simulate restoring a saved draft on startup (different text)
-    target_draft_new = "Restored draft text on startup"
-    if tb.text() != target_draft_new:
-        tb.text(target_draft_new)
-        tb.select(len(target_draft_new), 0)
-
-    assert tb.text() == "Restored draft text on startup"
-    assert tb.selection_start() == len(target_draft_new), "Caret must be placed at end of restored draft"
-    assert tb.selection_length() == 0
+    rtc_idx = content.find("void MainWindow::ReturnToChat()")
+    assert rtc_idx != -1, "ReturnToChat missing from MainWindow.xaml.cpp"
+    rtc_block = content[rtc_idx:rtc_idx + 800]
+    assert "returnFocus_.Focus(FocusState::Programmatic);" in rtc_block
+    assert "ComposerBox().Focus(FocusState::Programmatic);" in rtc_block, "ReturnToChat must restore focus to ComposerBox"
 
 
 if __name__ == "__main__":

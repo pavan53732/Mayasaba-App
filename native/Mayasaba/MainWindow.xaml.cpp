@@ -1025,9 +1025,13 @@ namespace winrt::Mayasaba::implementation
         auto const targetDraft = Utf16(pending ? pending->body : project->draft);
         if (ComposerBox().Text() != targetDraft)
         {
+            struct DraftSuppressionGuard
+            {
+                bool& flag;
+                ~DraftSuppressionGuard() { flag = false; }
+            } guard{suppressDraft_};
             suppressDraft_ = true;
             ComposerBox().Text(targetDraft);
-            suppressDraft_ = false;
             ComposerBox().Select(static_cast<int32_t>(targetDraft.size()), 0);
         }
         ComposerBox().IsReadOnly(project->closed || pending.has_value());
@@ -1949,7 +1953,8 @@ namespace winrt::Mayasaba::implementation
                 if (ChatHeaderGrid()) ChatHeaderGrid().RowSpacing(3.0);
                 Notice().Margin(Thickness{18, 2, 18, 2});
                 Notice().MaxHeight(85.0);
-                ChatTopSpacer().Height(GridLength{0, GridUnitType::Pixel});
+                bool const populated = timeline_ && !timeline_->Empty();
+                ChatTopSpacer().Height(populated ? StarLength() : GridLength{0, GridUnitType::Pixel});
             }
             else if (compact)
             {

@@ -141,15 +141,102 @@ inline std::string WideToUtf8(std::wstring const& w)
     return s;
 }
 
-int main()
+inline void RunCase116(std::filesystem::path const& folder)
+{
+    CASES_BEGIN("116. Refused first-save and post-commit lost-receipt recovery (UX-10, UX-29)");
+    auto testDb = folder / "case116_recovery.db";
+    mayasaba::Storage store(testDb);
+    std::string const projectId = "proj-116";
+    store.BindProject(projectId, "Case 116 Recovery", "C:/Projects/Case116");
+
+    // 1. Refused first-save on closed project
+    std::string const subRefusedId = "sub-116-refused";
+    std::string const draftBody = "Draft body under closed project";
+    EXPECT(store.StageSubmission(projectId, subRefusedId, draftBody) == subRefusedId);
+    EXPECT(store.Pending(projectId).has_value());
+    EXPECT(store.Pending(projectId)->id == subRefusedId);
+
+    // Close the project
+    EXPECT(store.SetClosure(projectId, store.Project(projectId)->version, true));
+
+    mayasaba::SaveContributionDetail refusedDetail;
+    auto const refusedDisp = store.SaveContribution(projectId, subRefusedId, draftBody, {}, refusedDetail);
+    EXPECT(refusedDisp == mayasaba::SaveDisposition::RejectedClosed);
+    EXPECT(!refusedDetail.reasonEn.empty());
+    EXPECT(refusedDetail.reasonEn.find("closed") != std::string::npos);
+    EXPECT(refusedDetail.rollbackConfirmed);
+    EXPECT(refusedDetail.connectionUsable);
+
+    // Invariant: zero contribution rows created on refusal
+    EXPECT(store.Contributions(projectId).empty());
+    EXPECT(store.Pending(projectId).has_value());
+    EXPECT(store.Pending(projectId)->id == subRefusedId);
+
+    // 2. Reopen project
+    EXPECT(store.SetClosure(projectId, store.Project(projectId)->version, false));
+
+    // Attempting to stage different text while prior submission is unresolved throws
+    bool threwDifferentText = false;
+    try
+    {
+        store.StageSubmission(projectId, "different-id", "different text");
+    }
+    catch (std::runtime_error const& ex)
+    {
+        threwDifferentText = (std::string(ex.what()).find("unresolved") != std::string::npos);
+    }
+    EXPECT(threwDifferentText);
+
+    // Staging same text and identity succeeds and preserves winner
+    EXPECT(store.StageSubmission(projectId, subRefusedId, draftBody) == subRefusedId);
+
+    // 3. Reconcile the pending submission through same submission identity
+    mayasaba::SaveContributionDetail reconcileDetail;
+    auto const reconcileDisp = store.SaveContribution(projectId, subRefusedId, draftBody, {}, reconcileDetail);
+    EXPECT(reconcileDisp == mayasaba::SaveDisposition::Saved);
+    EXPECT(reconcileDetail.connectionUsable);
+    EXPECT(!store.Pending(projectId).has_value()); // Pending submission cleared on save
+    EXPECT(store.Contributions(projectId).size() == 1);
+
+    // 4. Post-commit lost-receipt scenario: client replays SaveContribution with same identity
+    mayasaba::SaveContributionDetail dupDetail;
+    auto const dupDisp = store.SaveContribution(projectId, subRefusedId, draftBody, {}, dupDetail);
+    EXPECT(dupDisp == mayasaba::SaveDisposition::Duplicate);
+    EXPECT(!dupDetail.reasonEn.empty());
+    EXPECT(dupDetail.rollbackConfirmed);
+    EXPECT(dupDetail.connectionUsable);
+
+    // Invariant: Exactly one contribution row exists after reconciliation
+    auto const contribs = store.Contributions(projectId);
+    EXPECT(contribs.size() == 1);
+    EXPECT(contribs[0].submissionId == subRefusedId);
+    EXPECT(contribs[0].body == draftBody);
+
+    // 5. Mismatched body under same submission ID must be rejected as Conflict
+    mayasaba::SaveContributionDetail conflictDetail;
+    auto const conflictDisp = store.SaveContribution(projectId, subRefusedId, "Tampered body", {}, conflictDetail);
+    EXPECT(conflictDisp == mayasaba::SaveDisposition::Conflict);
+    EXPECT(store.Contributions(projectId).size() == 1);
+
+    CASES_END();
+}
+
+int main(int argc, char* argv[])
 {
     namespace fs = std::filesystem;
     using mayasaba::SaveDisposition;
+    bool only116 = (argc > 1 && std::string(argv[1]) == "--only-116");
     auto folder = fs::temp_directory_path() /
         ("mayasaba-store-check-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(folder);
     try
     {
+        if (only116)
+        {
+            RunCase116(folder);
+        }
+        else
+        {
         // 1. Initial empty store checks
         {
             CASES_BEGIN("1. Initial empty store checks");
@@ -9226,89 +9313,7 @@ fs::remove(bigManaged);
             CASES_END();
         }
 
-        // 116. Refused first-save and post-commit lost-receipt recovery (UX-10, UX-29)
-        // Verifies that a refused first save retains pending submission identity and draft in SQLite,
-        // produces zero contribution records, and that an unconfirmed save whose receipt was lost
-        // reconciles through identical submission identity as a Duplicate, yielding exactly one
-        // contribution in SQLite.
-        {
-            CASES_BEGIN("116. Refused first-save and post-commit lost-receipt recovery (UX-10, UX-29)");
-            auto testDb = folder / "case116_recovery.db";
-            mayasaba::Storage store(testDb);
-            std::string const projectId = "proj-116";
-            store.BindProject(projectId, "Case 116 Recovery", "C:/Projects/Case116");
-
-            // 1. Refused first-save on closed project
-            std::string const subRefusedId = "sub-116-refused";
-            std::string const draftBody = "Draft body under closed project";
-            EXPECT(store.StageSubmission(projectId, subRefusedId, draftBody) == subRefusedId);
-            EXPECT(store.Pending(projectId).has_value());
-            EXPECT(store.Pending(projectId)->id == subRefusedId);
-
-            // Close the project
-            EXPECT(store.SetClosure(projectId, store.Project(projectId)->version, true));
-
-            mayasaba::SaveContributionDetail refusedDetail;
-            auto const refusedDisp = store.SaveContribution(projectId, subRefusedId, draftBody, {}, refusedDetail);
-            EXPECT(refusedDisp == mayasaba::SaveDisposition::RejectedClosed);
-            EXPECT(!refusedDetail.reasonEn.empty());
-            EXPECT(refusedDetail.reasonEn.find("closed") != std::string::npos);
-            EXPECT(refusedDetail.rollbackConfirmed);
-            EXPECT(refusedDetail.connectionUsable);
-
-            // Invariant: zero contribution rows created on refusal
-            EXPECT(store.Contributions(projectId).empty());
-            EXPECT(store.Pending(projectId).has_value());
-            EXPECT(store.Pending(projectId)->id == subRefusedId);
-
-            // 2. Reopen project
-            EXPECT(store.SetClosure(projectId, store.Project(projectId)->version, false));
-
-            // Attempting to stage different text while prior submission is unresolved throws
-            bool threwDifferentText = false;
-            try
-            {
-                store.StageSubmission(projectId, "different-id", "different text");
-            }
-            catch (std::runtime_error const& ex)
-            {
-                threwDifferentText = (std::string(ex.what()).find("unresolved") != std::string::npos);
-            }
-            EXPECT(threwDifferentText);
-
-            // Staging same text and identity succeeds and preserves winner
-            EXPECT(store.StageSubmission(projectId, subRefusedId, draftBody) == subRefusedId);
-
-            // 3. Reconcile the pending submission through same submission identity
-            mayasaba::SaveContributionDetail reconcileDetail;
-            auto const reconcileDisp = store.SaveContribution(projectId, subRefusedId, draftBody, {}, reconcileDetail);
-            EXPECT(reconcileDisp == mayasaba::SaveDisposition::Saved);
-            EXPECT(reconcileDetail.connectionUsable);
-            EXPECT(!store.Pending(projectId).has_value()); // Pending submission cleared on save
-            EXPECT(store.Contributions(projectId).size() == 1);
-
-            // 4. Post-commit lost-receipt scenario: client replays SaveContribution with same identity
-            mayasaba::SaveContributionDetail dupDetail;
-            auto const dupDisp = store.SaveContribution(projectId, subRefusedId, draftBody, {}, dupDetail);
-            EXPECT(dupDisp == mayasaba::SaveDisposition::Duplicate);
-            EXPECT(!dupDetail.reasonEn.empty());
-            EXPECT(dupDetail.rollbackConfirmed);
-            EXPECT(dupDetail.connectionUsable);
-
-            // Invariant: Exactly one contribution row exists after reconciliation
-            auto const contribs = store.Contributions(projectId);
-            EXPECT(contribs.size() == 1);
-            EXPECT(contribs[0].submissionId == subRefusedId);
-            EXPECT(contribs[0].body == draftBody);
-
-            // 5. Mismatched body under same submission ID must be rejected as Conflict
-            mayasaba::SaveContributionDetail conflictDetail;
-            auto const conflictDisp = store.SaveContribution(projectId, subRefusedId, "Tampered body", {}, conflictDetail);
-            EXPECT(conflictDisp == mayasaba::SaveDisposition::Conflict);
-            EXPECT(store.Contributions(projectId).size() == 1);
-
-            CASES_END();
-        }
+        RunCase116(folder);
 
         // 117. Attachment preparation batching, source mutation, timeout, complete-draft rejection, and retry
         // Verifies that AttachmentService preparation bounds, in-flight mutations, timeouts, and sibling
@@ -9380,6 +9385,47 @@ fs::remove(bigManaged);
             }
             EXPECT(hasNonReady); // Complete-draft gate holds Send
 
+            // Production submission admission refusal when non-ready sibling exists:
+            // 1. StageSubmission must refuse and throw when any sibling is not READY
+            std::string const subIdRefused = "sub-117-refused-sibling";
+            bool stageThrew = false;
+            std::string stageError;
+            try
+            {
+                store.StageSubmission(projectId, subIdRefused, "Draft with incomplete attachments");
+            }
+            catch (std::exception const& ex)
+            {
+                stageThrew = true;
+                stageError = ex.what();
+            }
+            EXPECT(stageThrew);
+            EXPECT(stageError.find("not ready") != std::string::npos);
+
+            // 2. Direct SaveContribution attempt must also be refused as Conflict
+            std::vector<mayasaba::AttachmentRecord> attemptedRecs;
+            for (auto const& d : drafts)
+            {
+                mayasaba::AttachmentRecord r = d;
+                r.submissionId = subIdRefused;
+                r.status = "COMMITTED";
+                attemptedRecs.push_back(r);
+            }
+            mayasaba::SaveContributionDetail refusedDetail;
+            auto const refusedDisp = store.SaveContribution(projectId, subIdRefused, "Draft with incomplete attachments", attemptedRecs, refusedDetail);
+            EXPECT(refusedDisp == mayasaba::SaveDisposition::Conflict);
+            EXPECT(!refusedDetail.reasonEn.empty());
+
+            // Independent Database & Byte Invariants:
+            // a) Database: 0 contributions created
+            EXPECT(store.Contributions(projectId).empty());
+            // b) Database: draft attachments preserved in draft_attachments table
+            auto preservedDrafts = store.GetDraftAttachments(projectId);
+            EXPECT(preservedDrafts.size() == 2);
+            // c) Filesystem: valid staged bytes on disk remain intact and untouched
+            EXPECT(fs::exists(candGood.stagedPath));
+            EXPECT(fs::file_size(candGood.stagedPath) == candGood.fileSize);
+
             // 5. Controlled retry recovery: Remove failed attachment, replace with clean candidate
             auto removal = service.RemoveDraftAttachment(projectId, candMutating.id);
             EXPECT(removal.recordRemoved);
@@ -9422,6 +9468,7 @@ fs::remove(bigManaged);
             EXPECT(committedAtts[1].status == "COMMITTED");
 
             CASES_END();
+        }
         }
 
         fs::remove_all(folder);

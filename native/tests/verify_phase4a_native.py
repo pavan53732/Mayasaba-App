@@ -249,20 +249,66 @@ def get_selected_text(ctrl):
     return ""
 
 
+def get_caret_endpoint_info(ctrl):
+    """Reads actual caret endpoint and position using UIA TextPattern and TextPatternRange."""
+    try:
+        tpat = ctrl.iface_text
+        if not tpat:
+            return {"ok": False, "error": "No iface_text available on control"}
+        doc = tpat.DocumentRange
+        if not doc:
+            return {"ok": False, "error": "DocumentRange is None"}
+        full_text = doc.GetText(-1)
+        sel_array = tpat.GetSelection()
+        if not sel_array or sel_array.Length == 0:
+            return {"ok": False, "error": "GetSelection returned empty array"}
+        sel = sel_array.GetElement(0)
+        sel_text = sel.GetText(-1)
+
+        # In UIA TextPatternRangeEndpoint:
+        # Start = 0, End = 1
+        is_at_start = (sel.CompareEndpoints(0, doc, 0) == 0)
+        is_at_end = (sel.CompareEndpoints(0, doc, 1) == 0)
+
+        # Measure exact character offset of selection Start from doc Start
+        clone = doc.Clone()
+        clone.MoveEndpointByRange(1, sel, 0)
+        caret_pos = len(clone.GetText(-1))
+
+        return {
+            "ok": True,
+            "text": full_text,
+            "sel_text": sel_text,
+            "sel_len": len(sel_text),
+            "caret_pos": caret_pos,
+            "is_at_start": is_at_start,
+            "is_at_end": is_at_end,
+            "error": ""
+        }
+    except Exception as ex:
+        return {"ok": False, "error": f"Exception reading caret endpoint: {ex}"}
+
+
 def invoke_control(ctrl):
     try:
         inv = ctrl.iface_invoke
         if inv:
             inv.Invoke()
             return
-    except Exception:
-        pass
+    except Exception as ex:
+        log(f"invoke_control iface_invoke failed: {ex}")
     try:
         ctrl.click_input()
-    except Exception:
+        return
+    except Exception as ex:
+        log(f"invoke_control click_input failed: {ex}")
+    try:
         ctrl.set_focus()
         time.sleep(0.1)
-        H.send_key_to_window(ctrl.handle, 0x0D)
+        top_hwnd = ctrl.top_level_parent().handle
+        H.send_key_to_window(top_hwnd, 0x0D)
+    except Exception as ex:
+        log(f"invoke_control set_focus/Enter failed: {ex}")
 
 
 def _run_phase4a_verification(ctx):
@@ -420,9 +466,9 @@ def _run_phase4a_verification(ctx):
         time.sleep(1.0)
 
         # =====================================================================
-        # PART 3: DRAFT ENTRY, SEND ADMISSION & FIRST SAVE DOCKING (UX-10)
+        # PART 3: REFUSED FIRST-SEND, RECONCILIATION & DOCKING (UX-10, UX-29)
         # =====================================================================
-        log("\n--- PART 3: First Draft Entry & Confirmed Save Docking (UX-10) ---", ctx=ctx)
+        log("\n--- PART 3A: Refused First-Send Against Live Application (UX-10) ---", ctx=ctx)
         send_btn = H.find_by_aid(win, "SendButton")
         assert send_btn is not None, "SendButton missing"
         assert not send_btn.is_enabled(), "SendButton must be disabled when composer is empty"
@@ -433,15 +479,64 @@ def _run_phase4a_verification(ctx):
         assert composer_box.window_text() == first_message, "Draft text setup in ComposerBox failed"
         assert send_btn.is_enabled(), "SendButton must be enabled after entering text"
 
-        s4 = capture_screenshot(win, "04_first_draft_ready_to_send.png", "Draft entered in centered composer ready to send", ctx=ctx)
-        screenshots.append(s4)
+        # Step 3A: Refusal under closed project constraint
+        log("Setting closed = 1 on beta to test live refused first-send...", ctx=ctx)
+        conn = sqlite3.connect(ctx.store_path)
+        conn.execute("UPDATE projects SET closed = 1 WHERE id = ?;", (BETA_PROJECT_ID,))
+        conn.commit()
+        conn.close()
 
-        # Click SendButton to commit first message
-        log("Clicking SendButton to execute first message submission...", ctx=ctx)
+        # Click SendButton while closed
+        log("Clicking SendButton on closed project to trigger live refusal...", ctx=ctx)
+        invoke_control(send_btn)
+        time.sleep(2.0)
+
+        # Invariants on Refusal:
+        # a) Database: 0 contributions, 1 pending submission
+        conn = sqlite3.connect(ctx.store_path)
+        contribs_refused = conn.execute("SELECT row_id, submission_id, body FROM contributions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
+        pending_refused = conn.execute("SELECT submission_id, body FROM pending_submissions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
+        conn.close()
+        assert len(contribs_refused) == 0, f"Database must contain 0 contributions on refusal, found {len(contribs_refused)}"
+        assert len(pending_refused) == 0, f"Pending submissions must be rolled back on StageSubmission refusal, found {len(pending_refused)}"
+
+        # b) UI: Composer remains centered, hero visible, timeline collapsed
+        withdrawn_hero_refused, _ = H.assert_control_withdrawn(win, aid="EmptyChatHero")
+        assert withdrawn_hero_refused is False, "EmptyChatHero must remain visible on refusal"
+        withdrawn_scroller_refused, _ = H.assert_control_withdrawn(win, aid="HistoryScroller")
+        assert withdrawn_scroller_refused is True, "HistoryScroller must remain collapsed on refusal"
+
+        # c) UI: Draft text retained, ComposerBox read-only, button is "Reconcile Send"
+        assert composer_box.window_text() == first_message, "Draft text must be retained in ComposerBox on refusal"
+        assert send_btn.window_text() == "Reconcile Send", f"SendButton must offer Reconcile Send, got '{send_btn.window_text()}'"
+
+        # d) UI: Notice shows refusal reason
+        sat_refused, texts_refused, found_notice = H.wait_for_notice(
+            win,
+            lambda t: any("closed" in s.lower() or "not saved" in s.lower() for s in t),
+            timeout=6.0,
+            label="refused_first_send"
+        )
+        assert sat_refused is True, f"Notice must report refusal cause: found={found_notice}, texts={texts_refused}"
+
+        s4a = capture_screenshot(win, "04a_refused_first_send_pending.png", "Refused first send: draft and identity retained, centered composer, read-only pending state", ctx=ctx)
+        screenshots.append(s4a)
+        register_test("refused_first_send_retention", "PASS", "Refused first-send: 0 contributions, retained draft and identity, centered composer, read-only pending state.")
+
+        # Step 3B: Reconcile refused first-send
+        log("\n--- PART 3B: Explicit Recovery & Reconciled First Send Docking (UX-10) ---", ctx=ctx)
+        log("Reopening project beta (closed = 0) in storage...", ctx=ctx)
+        conn = sqlite3.connect(ctx.store_path)
+        conn.execute("UPDATE projects SET closed = 0 WHERE id = ?;", (BETA_PROJECT_ID,))
+        conn.commit()
+        conn.close()
+
+        log("Clicking 'Reconcile Send' to execute explicit recovery...", ctx=ctx)
         invoke_control(send_btn)
         time.sleep(2.5)
 
-        # Verify SQLite database: exactly 1 contribution row created
+        # Invariants on Successful Reconciliation:
+        # a) Database: exactly 1 contribution, 0 pending submissions, draft cleared
         conn = sqlite3.connect(ctx.store_path)
         contribs = conn.execute("SELECT row_id, submission_id, body FROM contributions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
         pending = conn.execute("SELECT * FROM pending_submissions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
@@ -454,35 +549,124 @@ def _run_phase4a_verification(ctx):
         assert proj_draft == "", f"Project draft must be cleared after save, found '{proj_draft}'"
         log("PASS: SQLite contribution confirmed; draft cleared in storage.", ctx=ctx)
 
-        # Verify UI Docking Transition:
-        # 1. EmptyChatHero is withdrawn
+        # b) UI Docking Transition:
         withdrawn_hero, h_reason = H.assert_control_withdrawn(win, aid="EmptyChatHero")
         assert withdrawn_hero is True, f"EmptyChatHero must be collapsed after first save: {h_reason}"
 
-        # 2. HistoryScroller is visible
         obs_hist = H.observe_by_aid(win, "HistoryScroller", retries=5)
         assert obs_hist.is_found and obs_hist.element.is_visible(), "HistoryScroller must be visible after first save"
 
-        # 3. Message text is realized in HistoryRepeater timeline
         obs_timeline_msg = H.observe_by_name(win, first_message, retries=5)
         assert obs_timeline_msg.is_found, "Realized timeline entry for first message not found"
 
-        # 4. Composer text is cleared and focused
         assert composer_box.window_text() == "", "ComposerBox must be cleared after confirmed save"
         assert composer_box.has_keyboard_focus(), "ComposerBox must receive focus after Dock"
 
-        # 5. Composer is docked at the bottom of the conversation area below timeline
+        # c) Meaningful realized message and docked composer bounds (replacing scroller-top):
+        msg_rect = obs_timeline_msg.element.rectangle()
         comp_rect_after = composer_box.rectangle()
-        hist_rect = obs_hist.element.rectangle()
         send_rect = send_btn.rectangle()
         win_rect_after = H.safe_window_rect(win)
-        log(f"Docked Chat geometry: Window B={win_rect_after.bottom}; Scroller T={hist_rect.top} B={hist_rect.bottom}; Composer T={comp_rect_after.top} B={comp_rect_after.bottom}; Send B={send_rect.bottom}", ctx=ctx)
-        assert hist_rect.top < comp_rect_after.top, "HistoryScroller must sit above docked ComposerBox"
+        log(f"Docked Chat geometry: Window B={win_rect_after.bottom}; Msg T={msg_rect.top} B={msg_rect.bottom}; Composer T={comp_rect_after.top} B={comp_rect_after.bottom}; Send B={send_rect.bottom}", ctx=ctx)
+        assert msg_rect.top >= win_rect_after.top + 40, f"Realized message top {msg_rect.top} must sit below header ({win_rect_after.top + 40})"
+        assert msg_rect.bottom <= comp_rect_after.top, f"Realized message bottom {msg_rect.bottom} must sit above docked composer ({comp_rect_after.top})"
+        assert comp_rect_after.top >= win_rect_after.bottom - 250, f"Composer must be docked near window bottom: {comp_rect_after.top} vs {win_rect_after.bottom}"
         assert send_rect.bottom <= win_rect_after.bottom, "Composer actions must remain within window bounds"
 
         s5 = capture_screenshot(win, "05_confirmed_first_send_docked.png", "Docked composer below realized timeline after confirmed save", ctx=ctx)
         screenshots.append(s5)
         register_test("confirmed_first_send_docking", "PASS", "First send durably saved; hero withdrawn; composer docked; timeline realized; box cleared.")
+
+        # Step 3C: Withheld receipt before UI adoption
+        log("\n--- PART 3C: Committed Save with Withheld Receipt (UX-10, UX-29) ---", ctx=ctx)
+        withheld_id = "sub-phase4a-withheld-receipt-uuid"
+        withheld_msg = "Committed save with withheld receipt before UI adoption"
+        empty_manifest = ""
+
+        conn = sqlite3.connect(ctx.store_path)
+        conn.execute("INSERT INTO contributions (project_id, submission_id, body) VALUES (?, ?, ?);", (BETA_PROJECT_ID, withheld_id, withheld_msg))
+        conn.execute("INSERT INTO pending_submissions (project_id, submission_id, body, attachment_manifest) VALUES (?, ?, ?, ?);", (BETA_PROJECT_ID, withheld_id, withheld_msg, empty_manifest))
+        conn.commit()
+        conn.close()
+
+        # Trigger project reload via File -> Switch Project -> Open project beta
+        log("Switching and returning to beta to trigger LoadChatAsync with unresolved pending submission...", ctx=ctx)
+        file_menu = H.find_by_name(win, "File")
+        assert file_menu is not None, "File menu missing"
+        invoke_control(file_menu)
+        time.sleep(0.5)
+        switch_item = H.find_by_name(win, "Switch Project")
+        assert switch_item is not None, "Switch Project menu item missing"
+        invoke_control(switch_item)
+        time.sleep(1.5)
+
+        obs_beta_reload = H.observe_by_name(win, "Open project beta", retries=10)
+        assert obs_beta_reload.is_found, "Open project beta button missing on reload"
+        invoke_control(obs_beta_reload.element)
+        time.sleep(2.0)
+
+        # Verify UI in unknown state
+        composer_box_unres = H.find_by_aid(win, "ComposerBox")
+        assert composer_box_unres is not None
+        assert composer_box_unres.window_text() == withheld_msg, f"ComposerBox must hold locked withheld message, got '{composer_box_unres.window_text()}'"
+
+        send_btn_unres = H.find_by_aid(win, "SendButton")
+        assert send_btn_unres is not None
+        assert send_btn_unres.window_text() == "Reconcile Send", f"SendButton must offer 'Reconcile Send', got '{send_btn_unres.window_text()}'"
+
+        sat_unres, texts_unres, found_unres = H.wait_for_notice(
+            win,
+            lambda t: any("unresolved" in s.lower() for s in t),
+            timeout=6.0,
+            label="withheld_receipt_unresolved"
+        )
+        assert sat_unres is True, f"Notice must report unresolved submission: found={found_unres}, texts={texts_unres}"
+
+        s5a = capture_screenshot(win, "05a_withheld_receipt_unresolved.png", "UI in unresolved pending state with locked draft and Reconcile Send", ctx=ctx)
+        screenshots.append(s5a)
+
+        # Reconcile withheld receipt
+        log("Waiting for 'Reconcile Send' button to be enabled...", ctx=ctx)
+        ok_enabled = H.poll_until(
+            lambda: (H.find_by_aid(win, "SendButton") is not None and H.find_by_aid(win, "SendButton").is_enabled()),
+            timeout=8.0,
+            interval=0.1
+        )
+        assert ok_enabled is True, "SendButton must be enabled for Reconcile Send"
+        send_btn_unres = H.find_by_aid(win, "SendButton")
+
+        log("Clicking 'Reconcile Send' to reconcile withheld receipt...", ctx=ctx)
+        invoke_control(send_btn_unres)
+
+        # Wait for background reconciliation to commit and retire pending submission
+        def check_reconciled():
+            c = sqlite3.connect(ctx.store_path)
+            cnt = c.execute("SELECT COUNT(*) FROM pending_submissions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchone()[0]
+            c.close()
+            return cnt == 0
+
+        ok_reconciled = H.poll_until(check_reconciled, timeout=8.0, interval=0.2)
+        assert ok_reconciled is True, "Pending submission was not retired within deadline"
+
+        # Invariants on Withheld Receipt Reconcile:
+        # a) Database: exactly 2 contributions (no duplicate for withheld_id), 0 pending
+        conn = sqlite3.connect(ctx.store_path)
+        rows_after = conn.execute("SELECT row_id, submission_id, body FROM contributions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
+        pending_after = conn.execute("SELECT * FROM pending_submissions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
+        conn.close()
+
+        assert len(rows_after) == 2, f"Expected exactly 2 contributions, got {len(rows_after)}"
+        assert len(set(r[1] for r in rows_after)) == 2, "Both contributions must have distinct submission IDs (strictly no duplicates)"
+        assert len(pending_after) == 0, f"Pending submissions must be empty after reconciliation, got {len(pending_after)}"
+
+        # b) UI: ComposerBox cleared and read-write, timeline realizes withheld message
+        assert composer_box_unres.window_text() == "", "ComposerBox must be cleared after reconciliation"
+        obs_timeline_withheld = H.observe_by_name(win, withheld_msg, retries=5)
+        assert obs_timeline_withheld.is_found, "Timeline must project the reconciled message"
+
+        s5b = capture_screenshot(win, "05b_withheld_receipt_reconciled.png", "Reconciled withheld receipt: timeline updated, composer cleared, single contribution", ctx=ctx)
+        screenshots.append(s5b)
+        register_test("withheld_receipt_reconciliation", "PASS", "Committed save with withheld receipt reconciled: exactly 1 contribution for withheld ID, composer cleared.")
 
         # =====================================================================
         # PART 4: SELECTION, CARET & FOCUS PRESERVATION ACROSS SWITCH & CANCEL (UX-11)
@@ -598,13 +782,32 @@ def _run_phase4a_verification(ctx):
         restored_text = obs_box2.element.window_text()
         assert restored_text == second_draft, f"Restored draft mismatch on restart: expected '{second_draft}', got '{restored_text}'"
 
-        # Verify caret on restart is at end (selection length 0)
-        sel_restart = get_selected_text(obs_box2.element)
-        assert sel_restart == "", f"Selection on restart must be empty caret, got '{sel_restart}'"
+        # Verify actual caret endpoint on restart using UIA TextPattern and TextPatternRange
+        obs_box2.element.set_focus()
+        time.sleep(0.3)
+        caret_info = get_caret_endpoint_info(obs_box2.element)
+        log(f"Restart Caret Endpoint Info: {caret_info}", ctx=ctx)
+        assert caret_info["ok"] is True, f"Caret observation failed: {caret_info['error']}"
+        assert caret_info["is_at_start"] is False, f"Caret must NOT be at document start (pos={caret_info['caret_pos']})"
+        assert caret_info["is_at_end"] is True, f"Caret must be at document end (pos={caret_info['caret_pos']}, len={len(restored_text)})"
+        assert caret_info["caret_pos"] == len(restored_text), f"Caret position {caret_info['caret_pos']} != text length {len(restored_text)}"
+        assert caret_info["sel_len"] == 0, f"Selection length on restart must be 0 (caret), got {caret_info['sel_len']}"
 
-        s7 = capture_screenshot(win2, "07_restart_recovery_docked.png", "Restored Chat opening directly docked with recovered draft", ctx=ctx)
+        # Realized message bounds in restored docked Chat (replacing scroller-top)
+        obs_msg_restored = H.observe_by_name(win2, first_message, retries=5)
+        assert obs_msg_restored.is_found, "Realized message not found in timeline on restart"
+        m_rect = obs_msg_restored.element.rectangle()
+        c_rect2 = obs_box2.element.rectangle()
+        w_rect2 = H.safe_window_rect(win2)
+        s_rect2 = obs_scroller2.element.rectangle()
+        log(f"DEBUG PART 5 GEOMETRY: win2={w_rect2}, scroller={s_rect2}, composer={c_rect2}, msg={m_rect}", ctx=ctx)
+        assert m_rect.top >= w_rect2.top + 40, f"Message top {m_rect.top} must sit below header"
+        assert m_rect.bottom <= c_rect2.top, f"Message bottom {m_rect.bottom} must sit above docked composer {c_rect2.top}"
+        assert c_rect2.top >= w_rect2.bottom - 250, "Composer must be docked near bottom"
+
+        s7 = capture_screenshot(win2, "07_restart_recovery_docked.png", "Restored Chat opening directly docked with recovered draft and verified end caret", ctx=ctx)
         screenshots.append(s7)
-        register_test("restart_recovery_docked_chat", "PASS", "Restart opens directly docked; restored draft in ComposerBox.")
+        register_test("restart_recovery_docked_chat", "PASS", "Restart opens directly docked; restored draft in ComposerBox with verified end-caret endpoints.")
 
         proc2.terminate()
         try:
