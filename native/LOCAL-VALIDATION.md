@@ -7275,119 +7275,106 @@ and source-structure checks, not fresh native builds or UI acceptance. The
 historical Explorer experiment was not executed and establishes no new C11/C12
 result. Physical P01–P06 and whole-product certification remain open.
 
-## 33. Phase 4A: Chat First-Send, Composer Docking, and Recovery (2026-11-18; Verified 2026-11-21)
+## 33. Phase 4A: Chat First-Send, Composer Docking, and Recovery (2026-11-18; Verified 2026-11-30)
 
 Phase 4A verifies the full native lifecycle of the Chat first message, single-composer docking transition, and submission recovery paths as specified in `AGENTS.md` (lines 126–128) and `docs/UI-UX.md` (UX-09, UX-10, UX-11, UX-23, UX-29).
 
-### 33.1 Retrospective & Root Cause: Initial 640×480 Clipping Defect (Recorded as FAIL)
+### 33.1 Retrospectives & Root Causes Fixed
 
-In the initial revision of Phase 4A (`6f2292f`), the automated test suite reported a false `PASS` on 640×480 empty Chat while the captured screenshot `03_empty_chat_640x480.png` visibly contradicted it: `Attach files` and `Send` were partially clipped and occluded behind the bottom `NoticeBar`.
-
-1. **Test Oracle Defect**:
-   - The test oracle checked only whether `ComposerBox` was reachable without asserting that the bounding rectangles of `AttachButton` and `SendButton` were entirely contained within the unoccluded viewport above `NoticeBar`.
-   - The test was corrected in `verify_phase4a_native.py` to assert that `Attach files` and `SendButton` are strictly above the top edge of `NoticeBar` with positive vertical clearance and complete viewport intersection.
-2. **Layout Budget Under-reporting in `AllocateHeaderLayout`**:
-   - In `MainWindow.xaml.cpp`, `AllocateHeaderLayout` computed available problem-card height by subtracting `ComposerStack().ActualHeight()` from `screen - header - conversationContent - 24.0`.
-   - In empty Chat, `EmptyChatHero` occupies ~70 DIPs. Because `EmptyChatHero` was omitted from `conversationContent`, `AllocateHeaderLayout` treated that 70 DIPs as free pool and allocated it to `ChatProblemCardsScroller`, artificially inflating the header and pushing the conversation downwards.
-3. **Star Row Expansion in Short Viewports**:
-   - In `MainWindow.xaml`, `ChatBody` defined `ChatTopSpacer` as `Height="*"`. At 480 DIP height (600 physical pixels at 120 DPI), XAML expanded `ChatTopSpacer` to 132 physical pixels, pushing the hero and composer directly into the 118 px `NoticeBar`.
-4. **Correction and Physical Measurement Proof**:
-   - In `MainWindow.xaml.cpp` line 1888: `conversationContent` now includes `(heroPresent ? EmptyChatHero().ActualHeight() : 0.0)`.
-   - In `ApplyResponsiveLayout()` tight mode (height <= 520 DIPs): `ChatTopSpacer().Height(GridLength{0, GridUnitType::Pixel})` collapses the top spacer so the hero sits directly beneath the header.
-   - In tight mode, `Notice().MaxHeight(85.0)` bounds notice height, `Notice().Margin(Thickness{18, 2, 18, 2})` tightens outer padding, and `ChatHeaderGrid().RowSpacing(3.0)` compacts header rows.
-   - **Measured Physical Bounds at 640×480 (800×600 physical at 120 DPI)**:
-     * `Notice`: top=722, bottom=828 (height 106 px)
-     * `ComposerBox`: top=582, bottom=637 (height 55 px)
-     * `AttachButton`: top=649, bottom=693 (height 44 px)
-     * `SendButton`: top=648, bottom=695 (height 47 px)
-     * `SendButton` bottom is 695; `Notice` top is 722. Clearance is **27 physical pixels (21.6 DIPs) strictly above Notice**, with 0 DIP clipping!
-     * Verified in `verify_phase4a_native.py` and captured in updated screenshot `03_empty_chat_640x480.png`.
+1. **640×480 Empty Chat Clipping Defect (Historical `6f2292f`, Corrected in `b974464`)**:
+   - **Test Oracle Defect**: The initial test oracle checked only `ComposerBox` reachability without asserting bounding containment of `AttachButton` and `SendButton` above `NoticeBar`. Corrected in `verify_phase4a_native.py` to require complete effective-viewport intersection strictly above `Notice.top`.
+   - **Layout Budget Under-reporting in `AllocateHeaderLayout`**: `EmptyChatHero` height was omitted from `conversationContent`, causing `AllocateHeaderLayout` to over-allocate to `ChatProblemCardsScroller`. Fixed in `MainWindow.xaml.cpp` by adding `EmptyChatHero().ActualHeight()` when visible.
+   - **Star Row Expansion on Empty Short Window**: `ChatTopSpacer` expanded in empty 640×480 Chat with `Notice` open, pushing `EmptyChatHero` and `ComposerHost` into `NoticeBar`. Fixed in tight mode by collapsing `ChatTopSpacer` when empty and bounding `Notice().MaxHeight(85.0)`.
+2. **Populated-Chat Row 0 Collapse on Restart/Short Window (`b974464`, Corrected in `340b451`)**:
+   - **Root Cause**: `MainWindow::ApplyResponsiveLayout()` in `tight` mode (`bodyHeight < 410.0` with `Notice` open) unconditionally set `ChatTopSpacer().Height(GridLength{0, GridUnitType::Pixel})`. In populated/docked Chat, Row 0 (`ChatTopSpacer`) hosts `HistoryScroller`, so collapsing Row 0 pushed `ComposerHost` above the timeline and placed realized messages below the composer (`msg.bottom 495 > composer.top 409`).
+   - **Fix**: Guarded tight-mode spacer height in `MainWindow.xaml.cpp` (`ApplyResponsiveLayout()`): `bool const populated = timeline_ && !timeline_->Empty(); ChatTopSpacer().Height(populated ? StarLength() : GridLength{0, GridUnitType::Pixel});`.
+   - **Measured Restart Geometry (`07_restart_recovery_docked.png`)**: `win2=(L32, T32, R1472, B772)`, `scroller=(L41, T243, R1463, B692)`, `msg=(L775, T311, R1294, B335)`, `composer=(L507, T573, R998, B628)` — realized message sits strictly above the docked composer (`335 <= 573`) and below header (`311 >= 72`).
+3. **Exception-Unsafe Draft Suppression & Duplicated Python Behavior Models (Corrected in `340b451`)**:
+   - **Exception-Safety**: Replaced raw `suppressDraft_ = true; ... suppressDraft_ = false;` in `MainWindow::LoadChatAsync()` with RAII `DraftSuppressionGuard` while preserving the `if (ComposerBox().Text() != targetDraft)` text-equality guard.
+   - **Production-Linked Tests & Mutation Discrimination**: Replaced duplicated Python simulation models (`MockComposerState`, Python `storage_save_contribution`, `MockAdmissionState`, `MockTextBox`, `compute_chat_layout`) in `test_harness_oracles.py` with direct assertions against `MainWindow.xaml.cpp`, `AttachmentService.h`, `MainWindow.xaml`, and live SQLite execution of the DDL extracted from `Storage.cpp`. Extended `run_harness_mutations.py` from 5 to 10 mutations including rebuilt C++ `storage_tests` runtime execution (`--only-116`).
 
 ### 33.2 Phase 4A Invariants & Implementation Details
 
 1. **One Composer Centered in Empty Chat (`UX-09`)**:
-   - In `MainWindow.xaml`, `ChatBody` organizes the conversation area using four auto/star row definitions:
-     `ChatTopSpacer` (*), `ChatHeroRow` (Auto), `ChatComposerRow` (Auto), and `ChatBottomSpacer` (*).
-   - In an empty bound project (`timeline_->Empty()`), `EmptyChatHero` is visible in Row 1, `HistoryScroller` is collapsed, and `ComposerHost` sits in Row 2, centered vertically with equal top and bottom flex space.
-   - The composer is reachable and unclipped at logical client sizes 520x640 and 640x480. At 640x480, `ApplyResponsiveLayout` hides decorative 3D hero art while preserving heading and hint text, keeping the composer strictly above the fold.
-2. **Docking Transition on Confirmed Save (`UX-10`, `UX-11`)**:
-   - `ComposerHost` is never re-parented or recreated (`UX-11`), ensuring that edit control internal state, caret position, selection, and keyboard focus are never destroyed by DOM reconstruction.
-   - On confirmed persistence (`SaveDisposition::Saved` or `SaveDisposition::Duplicate`), `ApplyChatLayout(dockTransition=True)` commits row heights (TopSpacer=*, HeroRow=0, BottomSpacer=0), collapses `EmptyChatHero`, reveals `HistoryScroller`, and invokes `motion_.DockFromTo` to animate a smooth compensating translation from centered to docked bounds.
-   - The newly saved message is immediately projected into `HistoryRepeater` as a realized timeline user bubble, and `ComposerBox` is cleared, set to read-write, and focused for subsequent input.
-   - Restored projects with existing history open directly docked without entrance replay or Dock animations.
-3. **Refused Saves & Lost Receipt Recovery (`UX-10`, `UX-29`)**:
-   - A non-saved disposition (`Conflict`, `RejectedClosed`, or SQLite transaction errors) strictly prevents docking: the composer stays centered, `EmptyChatHero` remains visible, the unsent text in `ComposerBox` is preserved, `ComposerBox` is set to read-only, and `SendButton` changes to `Reconcile Send`.
-   - On unconfirmed outcomes (`SaveDisposition::Unknown`), the original submission identity is locked. Reconcile Send re-submits with the identical submission identity. In SQLite, `SaveContribution` detects the already-committed record via `SELECT ... FROM contributions WHERE submission_id=?` and returns `SaveDisposition::Duplicate`, which UI treats as confirmed save: clearing the pending attempt, clearing the draft, docking the composer, and realizing the single contribution row without duplicate database records.
-4. **Preparing Attachments Boundary (`UX-23`)**:
-   - `EvaluateSendAdmission` and `CanSendNow` require all attachments to be `Ready` before any send can proceed. If any attachment is `Preparing`, `SourceChangedDuringPreparation`, `TimedOut`, or `Rejected`, Send is disabled.
-   - Complete draft admission: no partial send is permitted; failure, timeout, or source modification preserves the complete recoverable draft without silently dropping files.
-   - 50-file limit, 100 MiB per-file limit, and 500 MiB aggregate limits are enforced across both UI admission and SQLite storage layers.
-5. **Draft, Selection & Focus Preservation Across Switch, Cancel, and Restart (`UX-07`, `UX-11`)**:
-   - In `MainWindow.xaml.cpp` line 1016, draft loading is guarded: `ComposerBox().Text()` is updated only when the target text differs from current content, preventing unconditional text re-assignments that wipe out active selection.
-   - In `MainWindow.xaml.cpp` line 4779 (`OnSwitchProject`), `returnFocus_` excludes `NativeFileMenu` and `MenuFlyoutItem` so that `ReturnToChat()` focuses `ComposerBox` programmatically.
-   - When a draft is restored from storage upon opening a project or restart, `ComposerBox().Select(len, 0)` positions the caret at the end of the text.
-   - File -> Switch Project -> Escape / Back cleanly restores active Chat with draft text, live UIA selection, and keyboard focus preserved.
+   - In `MainWindow.xaml`, `ChatBody` organizes the conversation area using four auto/star row definitions: `ChatTopSpacer` (*), `ChatHeroRow` (Auto), `ChatComposerRow` (Auto), and `ChatBottomSpacer` (*).
+   - In an empty bound project (`timeline_->Empty()`), `EmptyChatHero` is visible in Row 1, `HistoryScroller` is collapsed, and `ComposerHost` sits in Row 2, centered vertically.
+   - Verified reachable and unclipped at logical client sizes 520×640 and 640×480 (with `Notice` open and closed).
+2. **Refused First-Send, Withheld Receipt Reconciliation, and Docking (`UX-10`, `UX-29`)**:
+   - Live refused first-send (`closed = 1` on `beta`): 0 contribution rows created, `pending_submissions` row and original draft/identity retained (`IsReadOnly(true)`), `SendButton` switches to `Reconcile Send`, composer stays centered without docking, `Notice` displays `"Submission outcome is not confirmed. Closed project..."`. After reopening (`closed = 0`) and clicking `Reconcile Send`, the contribution commits, hero withdraws, and composer docks below the realized message (`Window B=989; Msg T=426 B=449; Composer T=747 B=802; Send B=860`).
+   - Live committed save with withheld receipt: seeded committed row in `contributions` plus matching `pending_submissions` row (`attachment_manifest = ""`) across project reload into `beta`. UI entered locked unresolved state (`ComposerBox` read-only with locked body, `Reconcile Send` enabled, `Notice` showing `"A previous Send is unresolved..."`); clicking `Reconcile Send` invoked `SaveContribution` replay (`SaveDisposition::Duplicate`), retired the pending row, cleared `ComposerBox`, realized the message in timeline, and left strictly 2 distinct contribution rows in SQLite (zero duplicates).
+3. **Preparing & Non-Ready Attachments Boundary (`UX-23`)**:
+   - `SendCurrent()` refuses Send whenever `EvaluateSendAdmission()` blocks or any item in `draftAttachments_` has `att.status != AttachmentStatus::Ready`, or aggregate bytes exceed `MAX_AGGREGATE_SIZE_BYTES` (500 MiB).
+   - Real C++ `Storage` / `AttachmentService` regression (`storage_tests.exe` Case 117) verifies batch timeouts (`TimedOut`), in-flight source modification (`SourceChangedDuringPreparation`), refusal of both `StageSubmission` (`"not ready"`) and direct `SaveContribution` (`SaveDisposition::Conflict`) when a non-ready sibling exists, zero created contributions, retention of both `draft_attachments` rows and intact staged bytes on disk, and successful commit after removing the bad sibling and retrying.
+4. **Draft, Selection, Caret Endpoint & Focus Preservation (`UX-07`, `UX-11`)**:
+   - `LoadChatAsync()` guards `ComposerBox().Text()` with `if (ComposerBox().Text() != targetDraft)` and RAII `DraftSuppressionGuard`, preserving live UIA selection (`"selection"`) and programmatic focus across `File -> Switch Project -> Escape`.
+   - On process restart into populated `beta`, restored draft length (`54` chars) opened directly docked with `ComposerBox().Select(len, 0)` verified via UIA `ITextPattern`/`TextPatternRange` endpoints (`is_at_start=False`, `is_at_end=True`, `caret_pos=54`, `sel_len=0`).
 
 ### 33.3 Verification Artifacts and Hashes
 
-| Artifact | Path | SHA-256 Digest |
+| Artifact | Path / Source | SHA-256 Digest |
 |---|---|---|
-| **Mayasaba.exe** | `native/Mayasaba/bin/x64/Release/Mayasaba.exe` | `71BAFA917E7DEEAF645950D36E51988678926C725B4F22972DDFAD873362B130` |
+| **Verified Commit** | `340b45183c40768e6ff14af06a4d0e7e67df623d` | Source revision validated by `run_harness_mutations.py` |
+| **Mayasaba.exe** | `native/Mayasaba/bin/x64/Release/Mayasaba.exe` | `171AB5AE715C8264F2C8722EE695065239E9C50E22E746AF4802DD17FE342D4A` |
 | **MainWindow.xbf** | `native/Mayasaba/bin/x64/Release/MainWindow.xbf` | `75537C2FD7393D5A7720A942CFEB20541B0EBBDE8F280B26338FA2F39C25FB15` |
-| **Isolated Test Store** | `_ui-verify/run_phase4a_verification/store_phase4a.db` | Derived at runtime under exclusive lock |
+| **Mutation Summary** | `_ui-verify/run_mutations_phase4a_v2/summary.json` | `4A1C6438DEF7CD96276771CC1E5032FD26135FBEA327E5BED522A4EF2EC3FB74` |
+| **Phase 4A Live Log** | `_ui-verify/run_phase4a_verification/verification_phase4a.log` | `AA174F04BC13E1305B4CBA5DB2237500FE2734185FD27505E2D93FD7DDD0F81D` |
+| **Isolated Test Store** | `_ui-verify/run_phase4a_verification/store_phase4a.db` | Ephemeral isolated store under exclusive lock |
 | **Production Store** | `%LOCALAPPDATA%\Mayasaba\mayasaba.db` | `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` (strictly untouched) |
 
-### 33.4 Executed Test Suites & Outcome Summary
+### 33.4 Executed Test Suites & Mutation Discrimination Results
 
-1. **Phase 4A Focused Native Suite (`verify_phase4a_native.py`)**:
-   - **7/7 PASS (0 failures)** running against live `Mayasaba.exe` in an isolated evidence directory with exclusive file locking:
-     * `empty_chat_centered_composer` [PASS]: EmptyChatHero visible, scroller collapsed, composer centered in conversation area.
-     * `empty_chat_narrow_520x640` [PASS]: 520x640 logical client area measured accurately (520.0x640.0 DIPs); composer reachable.
-     * `empty_chat_short_640x480_notice_open` [PASS]: 640x480 client area measured with Notice open; full composer, Attach and Send fully reachable above Notice (27 physical px / 21.6 DIPs clearance, 0 DIP clipping).
-     * `confirmed_first_send_docking` [PASS]: First send durably saved; hero withdrawn; composer docked below timeline; user bubble realized; box cleared and focused; SQLite database verified for exactly 1 contribution row.
-     * `draft_preservation_across_switch_cancel` [PASS]: Draft text strictly preserved across Switch Project cancel.
-     * `draft_and_selection_preservation_across_switch_cancel` [PASS]: Draft text, active UIA selection (`"selection"`), and keyboard focus strictly preserved across Switch Project cancel.
-     * `restart_recovery_docked_chat` [PASS]: Process restart opens directly docked; restored draft in ComposerBox with caret at end.
-2. **C++ Real Storage & Attachment Suite (`storage_tests.exe`)**:
-   - **117/117 PASS (0 failures)**:
-     * `Case 116`: Refused first-save under closed project, preserves draft and pending submission, verifies 0 rows in SQLite `contributions`, confirms re-staging throws on different text, reopens project, reconciles through same submission ID, verifies `SaveDisposition::Duplicate` idempotent replay, and enforces exactly 1 row in SQLite.
-     * `Case 117`: Attachment preparation batching, source mutation, timeout, complete-draft rejection, and retry through real `mayasaba::AttachmentService(store)` in controller-managed staging root; verifies 50-file, 100 MiB, and 500 MiB boundaries.
-3. **Production-Linked Harness Oracles & Mutation Discrimination (`test_harness_oracles.py`)**:
-   - **105/105 PASS (0 failures)**:
-     * `test_ux09_ux10_composer_centered_vs_docked_layout_oracle` [PASS]
-     * `test_ux10_refused_first_save_preserves_centered_composer_and_draft` [PASS]: Audits production `save_guard` in `SubmitAsync`; demonstrates mutation discrimination (premature docking mutant caught).
-     * `test_ux10_ux29_lost_receipt_idempotent_reconciliation` [PASS]: Audits `submission_id TEXT UNIQUE` constraint in production DDL; real SQLite test proves duplicate throws `IntegrityError` and non-unique schema fails discrimination.
-     * `test_ux23_attachment_preparation_holds_whole_submission` [PASS]: Audits `AttachmentService.h` constants and `SendCurrent` loop guard; demonstrates mutation discrimination (`if (false)` mutant caught).
-     * `test_ux11_draft_and_caret_preservation_across_switch_and_restart` [PASS]: Audits `if (ComposerBox().Text() != targetDraft)` in `LoadChatAsync`; demonstrates mutation discrimination (`if (true)` mutant caught).
-4. **Layout Budget Regression Suite (`layout_budget_tests.exe`)**:
-   - **9/9 PASS (0 failures)** layout/visibility regression groups.
-5. **Contract Registry & Schema Suite (`validate_contract_registry.py`)**:
-   - **124/124 PASS (0 failures)** across all schemas and contract definitions.
+1. **Phase 4A Focused Native Suite (`verify_phase4a_native.py`) — 9/9 PASS (failed: 0)**:
+   - `empty_chat_centered_composer` [PASS]
+   - `empty_chat_narrow_520x640` [PASS] (520.0×640.0 logical client DIPs verified)
+   - `empty_chat_short_640x480_notice_open` [PASS] (640.0×480.0 logical client DIPs verified with Notice open; `ComposerBox`, `AttachButton`, and `SendButton` contained strictly above Notice)
+   - `refused_first_send_retention` [PASS] (0 contributions, draft & identity retained, centered composer, read-only pending state, `Reconcile Send`)
+   - `confirmed_first_send_docking` [PASS] (reconciled save docked composer below realized timeline message, cleared box)
+   - `withheld_receipt_reconciliation` [PASS] (committed row + unresolved pending row reloaded -> `Reconcile Send` -> `Duplicate` replay -> single contribution, composer cleared)
+   - `draft_preservation_across_switch_cancel` [PASS]
+   - `draft_and_selection_preservation_across_switch_cancel` [PASS] (live UIA selection `"selection"` + focus preserved)
+   - `restart_recovery_docked_chat` [PASS] (`is_at_start=False`, `is_at_end=True`, `caret_pos=54`, `sel_len=0`; `msg B=335 <= composer T=573`)
+2. **C++ Real Storage & Attachment Suite (`storage_tests.exe`) — 117/117 PASS (also `--only-116`: 1/1 PASS)**:
+   - `Case 116`: Refused closed-project first save, re-staging conflict check, reopening reconciliation, duplicate lost-receipt replay, and tampered-body conflict rejection.
+   - `Case 117`: `AttachmentService` staging, source mutation, 0s batch timeout, non-ready sibling refusal across both `StageSubmission` and `SaveContribution`, zero contributions + preserved `draft_attachments` + intact staged bytes, and clean retry commit.
+3. **Production-Linked Harness Oracles (`test_harness_oracles.py`) — PASS (0 failures)**:
+   - Audited `test_ux09_ux10_composer_centered_vs_docked_layout_oracle`, `test_ux10_refused_first_save_preserves_centered_composer_and_draft`, `test_ux10_ux29_lost_receipt_idempotent_reconciliation`, `test_ux23_attachment_preparation_holds_whole_submission`, and `test_ux11_draft_and_caret_preservation_across_switch_and_restart` against production code/DDL without duplicated Python mock behavior models.
+4. **Committed Snapshot Mutation Discrimination (`run_harness_mutations.py` on `340b451`) — 10/10 PASS (`complete=true`, `snapshot_restored=true`, `working_tree_hashes_unchanged=true`)**:
 
-### 33.5 Retained Raw Evidence & Screenshots
+| Mutation | Kind | Mutated File | Clean / Mutant / Restored Exit | Exact Failing Assertion |
+|---|---|---|---|---|
+| `selection_attempt` | python | `test_full_ui_acceptance.py` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: dependent phases must be stopped when restoration fails after selection attempt` |
+| `return_to_alpha` | python | `test_full_ui_acceptance.py` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: dependent phases must be stopped when alpha return failed` |
+| `first_run_escape` | python | `MainWindow.xaml.cpp` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: Must have exactly 1 FirstRun branch in OnFolderKeyDown` |
+| `primary_disabled_state` | python | `App.xaml` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: 'MayasabaPrimaryAction' CommonStates missing required state 'Disabled'` |
+| `escape_dispatch` | python | `MainWindow.xaml.cpp` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: FirstRun Escape must call ShowWelcome()` |
+| `phase4a_premature_dock` | python | `MainWindow.xaml.cpp` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: ShowChat must never be called in refusal path` |
+| `phase4a_schema_unique` | python | `Storage.cpp` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: Storage.cpp must enforce UNIQUE constraint on submission_id in production DDL` |
+| `phase4a_attachment_admission` | python | `MainWindow.xaml.cpp` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: SendCurrent must check AttachmentStatus::Ready` |
+| `phase4a_draft_guard` | python | `MainWindow.xaml.cpp` | 0 / 1 / 0 (byte-identical restore) | `AssertionError: Production guard 'if (ComposerBox().Text() != targetDraft)' missing from LoadChatAsync` |
+| `phase4a_cpp_storage_lost_receipt` | cpp (rebuilt `storage_tests.vcxproj`, `--only-116`) | `Storage.cpp` | build 0/0/0; run 0 / 1 / 0 (byte-identical restore) | `FAIL: Assertion failed: dupDisp == mayasaba::SaveDisposition::Duplicate at .../storage_tests.cpp:204` (`in group: 116. Refused first-save and post-commit lost-receipt recovery (UX-10, UX-29)`) |
 
-All raw verification artifacts are persisted under `C:\Users\pavan\PROJECTS\_ui-verify\run_phase4a_verification\`:
-- `verification_phase4a.log`: Timestamped live execution log.
-- `screenshots/01_empty_chat_centered_composer.png` (`BB66A7A45F4C97AD7A9C8DF6FE26DC40340B0B0A647ABE6FA5D89C1F8A79B35D`): Empty Chat with centered composer and hero art.
-- `screenshots/02_empty_chat_520x640.png` (`CE195AA0DCD38AFFE5EBCA506A2916239BC5AE1B095EE24023B41852165ABF76`): Narrow 520x640 logical client area with reachable centered composer.
-- `screenshots/03_empty_chat_640x480.png` (`A7EEE6BCF55F46B1FC90ABB43729E72D8E16B9470DC92A52B1435EE198938924`): Short 640x480 logical client area with Notice open; Attach files and Send fully visible and unclipped 27 px above Notice.
-- `screenshots/03a_empty_chat_640x480_notice_closed.png` (`28A0EA788B83B2B18B5F479D7BCEC616C62822DCB147854A5093B95E157EC7A8`): Short 640x480 logical client area with Notice closed.
-- `screenshots/04_first_draft_ready_to_send.png` (`EF24DEFC87373E6BCD3CE7349EFF95E5A44803F4F4F6121A2F44F9B928274D38`): First draft entered in centered composer ready to send.
-- `screenshots/05_confirmed_first_send_docked.png` (`E5AA92C87D8DA29298201965862F04254B076670A811B802AB6A6EFCA288D2AE`): Docked composer below realized timeline after first confirmed save.
-- `screenshots/06_switch_cancel_draft_preserved.png` (`2EE442C04D02754CF8FD54A6518527C3D7796AD5320EE97AB2FE104E4E19A9B9`): Draft text and live UIA selection strictly preserved in ComposerBox after switch cancel.
-- `screenshots/07_restart_recovery_docked.png` (`2E94BE61E8E3DD3B46F70E0C65CEAC36B60D1EEB39EBF12A8154635AC68AE831`): Restored Chat opening directly docked with recovered draft on restart.
+5. **Layout Budget Regression Suite (`layout_budget_tests.exe`) — 9/9 PASS (0 failures)**.
+6. **Contract Registry & Schema Suite (`validate_contract_registry.py`) — 124/124 PASS (0 failures)**.
 
-### 33.6 Gating Disclosures & Phase Status
+### 33.5 Retained Raw Evidence & Screenshots (`_ui-verify/run_phase4a_verification/screenshots/`)
 
-1. **Initial 640×480 Clipping Defect Retrospective**:
-   - Initial run of 640×480 with Notice open recorded as `FAIL` due to partial clipping of `Attach files` and `SendButton`.
-   - Corrected in `MainWindow.xaml.cpp` via hero content height inclusion in layout allocation and tight mode spacer collapse; verified unclipped with 27 px clearance.
-2. **Phase 1 Retraction Intact**:
-   - Criteria C11 and C12 (synthetic OLE desktop drag-and-drop delivery) remain `INCONCLUSIVE` as permanent environment boundary limits.
-   - Physical acceptance criteria P01–P06 require an interactive physical session.
-3. **Unexercised Integration Checks (Recorded as NOT_RUN)**:
-   - Live CLI process detection and headless session initialization (Layer 4) remain `NOT_RUN`.
-   - Agent three-way council and rotating reply generation (UX-14) remain `NOT_RUN`.
-   - Live OS display scaling changes (150%/200%) remain `NOT_RUN` / `INCONCLUSIVE`.
-4. **Phase 4A Boundaries Satisfied**:
-   - First-send, centered empty composer, docking transition, submission reconciliation, attachment boundaries, and draft/selection/caret preservation are fully implemented and verified natively. Whole-product certification remains open.
+- `01_empty_chat_centered_composer.png` (`7597163AFDE7A6A8F975FD2388687020DF04814A36774FB15E96BDE9A32DE777`)
+- `02_empty_chat_520x640.png` (`6314C22250333FE1EB2FCC1644011D6730271DBEBC68BBC7CB7E243B45F2ACE3`)
+- `03_empty_chat_640x480.png` (`73F469B4D34AA013824ED494CAA9F79CFB1B6FC8F4C8D34F7C75CBFAEC3CE739`)
+- `03a_empty_chat_640x480_notice_closed.png` (`BE00D005197310FFA009D030D5728C5560C20DF2DB95A251F997357EC79D9467`)
+- `04a_refused_first_send_pending.png` (`3043B456B76AD429DCC16C85279B52C501C21FEC7F44D78E64B3EB2CC292C2D1`)
+- `05_confirmed_first_send_docked.png` (`2B3C515FF69437DB57D35039DDA77F015D159AE9F5E79AA4EE0BEBD7B5C499A8`)
+- `05a_withheld_receipt_unresolved.png` (`EF866710929FDD2099E116325D9F009DAD4EDF73A3D93BEE3C5FF9437E5AB831`)
+- `05b_withheld_receipt_reconciled.png` (`FA46E4663CF8C1A5DED5E418D059FB06690A5870AED8A68951BCF3D950C45BBD`)
+- `06_switch_cancel_draft_preserved.png` (`182C0D16BEA6D683A106DDCD146ADFDC46BCAB0CA3D5642592A505C09929A8AD`)
+- `07_restart_recovery_docked.png` (`7702381FD2211D6A34DB351A0BB5ED5ED097752AF6407E383621DD5E1631D935`)
+
+### 33.6 Gating Disclosures, Limitations & Remaining Unexecuted Checks
+
+1. **UI-Live Attachment Picker / Drop & Preparation Hold**: Complete-draft sibling admission, source mutation, and timeout holds are proven natively through real C++ `AttachmentService` + `Storage` execution (`storage_tests.exe` Case 117) and `MainWindow::SendCurrent` source inspection; live UIA attachment picker invocation inside the WinUI window remains `NOT_RUN` (synthetic OLE desktop drop C11/C12 remains `INCONCLUSIVE` due to non-interactive/environment boundary limits).
+2. **Physical Matrix & Interactive Checks**: Physical acceptance criteria P01–P06 remain `NOT_RUN` pending an interactive physical session.
+3. **Unexecuted Integration Phases (Kept Strictly `NOT_RUN` / `INCONCLUSIVE`)**:
+   - Live CLI process detection and headless session initialization (Layer 4): `NOT_RUN`.
+   - Agent three-way council and rotating reply generation (`UX-14`): `NOT_RUN`.
+   - Live OS display scaling changes (`150%`/`200%`): `NOT_RUN` / `INCONCLUSIVE`.
+4. **Phase 4A Scope Boundary**: Phase 4A boundaries documented above are verified; whole-product certification and Phase 4B remain closed/open respectively until authorized.
