@@ -509,6 +509,7 @@ namespace mayasaba::adapters
             bool sawResult = false;
             bool resultError = false;
             std::string accumulatedText;
+            std::string streamText;
             std::istringstream lines(stdoutBytes);
             std::string line;
             while (std::getline(lines, line))
@@ -535,9 +536,16 @@ namespace mayasaba::adapters
                         resultError = true;
                         outcome.errorMessage = !txtField.empty() ? txtField : errField;
                     }
-                    else
+                    else if (!txtField.empty())
                     {
                         accumulatedText = txtField;
+                    }
+                }
+                else if (type == "text")
+                {
+                    if (auto const* txt = doc.Get("text"))
+                    {
+                        streamText += txt->AsString();
                     }
                 }
                 else if (type == "assistant" || type == "message")
@@ -559,7 +567,7 @@ namespace mayasaba::adapters
                 if (outcome.errorMessage.empty()) outcome.errorMessage = fallbackError();
                 return outcome;
             }
-            std::string const clean = TrimUtf8(accumulatedText);
+            std::string const clean = TrimUtf8(accumulatedText.empty() ? streamText : accumulatedText);
             if (!clean.empty() && sawResult)
             {
                 outcome.ok = true;

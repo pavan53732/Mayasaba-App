@@ -170,11 +170,23 @@ try
     {
         auto hOk = adapters::ParseCliOutput(
             gateway::Cli::Hermes,
-            "{\"type\":\"assistant\",\"session_id\":\"s1\",\"text\":\"Hello\nworld\"}\n"
-            "{\"type\":\"result\",\"session_id\":\"s1\",\"exit_code\":0,\"text\":\"Final Hermes English reply.\"}",
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"\"}\n"
+            "Session: local-h1\n"
+            "{\"type\":\"text\",\"text\":\"Hello \"}\n"
+            "{\"type\":\"text\",\"text\":\"Hermes\"}\n"
+            "{\"type\":\"result\",\"session_id\":\"local-h1\",\"exit_code\":0,\"text\":\"Final Hermes English reply.\"}",
             "", 0);
-        Require(hOk.ok && hOk.responseText == "Final Hermes English reply." && hOk.observedSessionRef == "s1",
+        Require(hOk.ok && hOk.responseText == "Final Hermes English reply." && hOk.observedSessionRef == "local-h1",
             "Hermes stream-json parse");
+
+        auto hChunksOnly = adapters::ParseCliOutput(
+            gateway::Cli::Hermes,
+            "{\"type\":\"text\",\"text\":\"RES\"}\n"
+            "{\"type\":\"text\",\"text\":\"UMED\"}\n"
+            "{\"type\":\"result\",\"session_id\":\"local-h2\",\"exit_code\":0,\"text\":\"\"}",
+            "", 0);
+        Require(hChunksOnly.ok && hChunksOnly.responseText == "RESUMED" && hChunksOnly.observedSessionRef == "local-h2",
+            "Hermes text-delta chunk accumulation fallback");
 
         auto hErr = adapters::ParseCliOutput(
             gateway::Cli::Hermes,
@@ -379,20 +391,63 @@ try
     std::cout << "  NOTE live-CLI Claude Code: " << Utf8(std::wstring(gateway::ReadinessText(liveC.readiness)))
               << " (" << Utf8(liveC.reason) << ")\n";
 
-    if (liveH.readiness == gateway::Readiness::Ready && liveH.pinned)
+    bool const requireLiveHermesKilo = []() {
+        wchar_t buf[16]{};
+        DWORD const n = GetEnvironmentVariableW(L"MAYASABA_REQUIRE_LIVE_HERMES_KILO", buf, static_cast<DWORD>(std::size(buf)));
+        return n > 0 && std::wstring_view(buf, n) == L"1";
+    }();
+
+    // Select a concrete Hermes candidate if D-11 returned a tie (without altering AgentGateway discovery rules).
+    std::optional<gateway::ExecutableIdentity> liveHermesId = liveH.pinned;
+    if (!liveHermesId.has_value() && !liveH.candidates.empty())
+    {
+        for (auto const& cand : liveH.candidates)
+        {
+            std::wstring p = cand.identity.canonicalPath;
+            if (p.size() >= 10)
+            {
+                std::wstring tail = p.substr(p.size() - 10);
+                for (auto& ch : tail) ch = static_cast<wchar_t>(towlower(ch));
+                if (tail == L"hermes.exe")
+                {
+                    liveHermesId = cand.identity;
+                    break;
+                }
+            }
+        }
+        if (!liveHermesId.has_value()) liveHermesId = liveH.candidates.front().identity;
+    }
+
+    if (liveHermesId.has_value())
     {
         adapters::InvocationRequest req;
         req.cli = gateway::Cli::Hermes;
-        req.executablePath = liveH.pinned->canonicalPath;
-        req.expectedSha256 = liveH.pinned->sha256;
+        req.executablePath = liveHermesId->canonicalPath;
+        req.expectedSha256 = liveHermesId->sha256;
         req.projectRoot = projDir.wstring();
         req.executionDirectory = projDir.wstring();
         req.projectId = projectId;
-        req.prompt = "Respond with one word: READY";
-        req.wallClock = std::chrono::milliseconds(15000);
+        req.prompt = "Reply with one word: READY";
+        req.wallClock = std::chrono::milliseconds(60000);
         auto res = adapters::InvokeHeadlessTurn(req);
         std::cout << "  NOTE live-Hermes headless invoke ok=" << (res.ok ? 1 : 0)
+                  << " elapsed=" << res.elapsed.count() << "ms"
+                  << " session=" << res.observedSessionRef
                   << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+        if (requireLiveHermesKilo)
+        {
+            Require(res.ok && !res.responseText.empty() && !res.observedSessionRef.empty(),
+                "Live Hermes headless turn must succeed with response text and session ID");
+            req.sessionRef = res.observedSessionRef;
+            req.prompt = "Reply with one word: RESUMED";
+            auto res2 = adapters::InvokeHeadlessTurn(req);
+            std::cout << "  NOTE live-Hermes headless resume ok=" << (res2.ok ? 1 : 0)
+                      << " elapsed=" << res2.elapsed.count() << "ms"
+                      << " session=" << res2.observedSessionRef
+                      << " detail=\"" << (res2.ok ? res2.responseText : res2.errorMessage) << "\"\n";
+            Require(res2.ok && !res2.responseText.empty() && res2.observedSessionRef == res.observedSessionRef,
+                "Live Hermes headless resume must retain the same project session ID");
+        }
     }
     if (liveK.readiness == gateway::Readiness::Ready && liveK.pinned)
     {
@@ -403,11 +458,27 @@ try
         req.projectRoot = projDir.wstring();
         req.executionDirectory = projDir.wstring();
         req.projectId = projectId;
-        req.prompt = "Respond with one word: READY";
-        req.wallClock = std::chrono::milliseconds(15000);
+        req.prompt = "Reply with one word: READY";
+        req.wallClock = std::chrono::milliseconds(60000);
         auto res = adapters::InvokeHeadlessTurn(req);
         std::cout << "  NOTE live-Kilo headless invoke ok=" << (res.ok ? 1 : 0)
+                  << " elapsed=" << res.elapsed.count() << "ms"
+                  << " session=" << res.observedSessionRef
                   << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+        if (requireLiveHermesKilo)
+        {
+            Require(res.ok && !res.responseText.empty() && !res.observedSessionRef.empty(),
+                "Live Kilo headless turn must succeed with response text and session ID");
+            req.sessionRef = res.observedSessionRef;
+            req.prompt = "Reply with one word: RESUMED";
+            auto res2 = adapters::InvokeHeadlessTurn(req);
+            std::cout << "  NOTE live-Kilo headless resume ok=" << (res2.ok ? 1 : 0)
+                      << " elapsed=" << res2.elapsed.count() << "ms"
+                      << " session=" << res2.observedSessionRef
+                      << " detail=\"" << (res2.ok ? res2.responseText : res2.errorMessage) << "\"\n";
+            Require(res2.ok && !res2.responseText.empty() && res2.observedSessionRef == res.observedSessionRef,
+                "Live Kilo headless resume must retain the same project session ID");
+        }
     }
     std::array<std::optional<gateway::Detection>, gateway::kCliCount> liveDets = { liveH, liveK, liveC };
     auto liveStart = orchRestarted.ExplicitStart(projectId, liveDets);

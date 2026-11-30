@@ -7448,3 +7448,32 @@ Implemented and integrated the real post-commit receipt-loss recovery verificati
 - **Live-Provider Three-Agent Inference (`BLOCKED_EXTERNAL_AUTH`)**: End-to-end WinUI/turn-orchestration execution is proven with controlled local CLI harness binaries pinned in `cli_pins`; real remote inference across Hermes, Kilo Code, and Claude Code awaits user-owned CLI credential/model configuration outside Mayasaba.
 - **Physical & Stimulus Limits**: Interactive physical checks `P01`–`P06`, OLE drag/drop `C11`/`C12` (`INCONCLUSIVE`), and whole-product certification remain open.
 
+---
+
+## 35. Live Machine CLI Adapter Verification (Hermes Agent CLI & Kilo Code CLI) & Claude Code Status (`2026-11-30`)
+
+Verified live headless execution of user-owned **Hermes Agent CLI** and **Kilo Code CLI** through Mayasaba's production Layer 4 adapter (`CliAdapters::InvokeHeadlessTurn`) and Layer 9 `ExecutionKernel` anonymous-pipe stdin path, and updated Hermes `stream-json` parsing + bounded live verification in `turn_orchestration_tests.cpp`:
+
+1. **Hermes `stream-json` Delta Support (`CliAdapters.cpp`)**:
+   - Observed live `hermes.exe chat --in <dir> --ignore-rules --oneshot -Q --format stream-json --query-file -` emitting `"type": "text"` delta events before the final `"type": "result"` record.
+   - Updated `ParseCliOutput` (`CliAdapters.cpp`) to accumulate `"type": "text"` chunks (`streamText`) as a fallback if `"result"` omits `"text"`, while preserving authoritative `"result.text"` when present; added regression case in `turn_orchestration_tests.cpp` `T-2`.
+2. **Live Machine CLI Results (`turn_orchestration_tests.exe`, `MAYASABA_REQUIRE_LIVE_HERMES_KILO=1`) — T-1..T-7 PASS**:
+   - **Hermes Agent CLI (`C:\Users\pavan\AppData\Local\hermes\bin\hermes.exe`)**: Gateway discovery correctly holds `CHECKING` under D-11 because both `hermes.cmd` and `hermes.exe` exist in `AppData\Local\hermes\bin\` requiring explicit selection. With `hermes.exe` explicitly selected against the test project directory, live `CliAdapters::InvokeHeadlessTurn` succeeded in `40473 ms` (`session=local-986db7ea9018559472e6dd60bf68619b883a77e2fa086660e45183a5c1698258`, reply `"READY"`), and live second-turn `--resume` succeeded in `46210 ms` retaining the identical project session ID (`reply="RESUMED"`).
+   - **Kilo Code CLI (`C:\Users\pavan\AppData\Local\hermes\node\kilo.cmd`, `7.8.40`)**: Gateway `READY`. Live `CliAdapters::InvokeHeadlessTurn` succeeded in `17560 ms` (`session=ses_dd4a588b0ffeetlvZ3tuQIlziQ`, reply `"READY"`), and live second-turn `-s` session resume succeeded in `16319 ms` retaining the identical session ID (`reply="RESUMED"`).
+   - **Claude Code CLI (`2.1.332`)**: Still externally blocked from participating in a three-agent turn on this machine for two user-owned reasons: (a) D-11 duplicate install tie (`C:\nvm4w\nodejs\claude.cmd` and `C:\Users\pavan\AppData\Local\hermes\node\claude.cmd`), and (b) `~/.claude/settings.json` points to `http://127.0.0.1:4000` with `ANTHROPIC_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1017`, where direct headless invocation emitted `[claude-code:unrecognized_model] {"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","query_source":"sdk"}` and did not complete within 60+ seconds.
+   - Because Mayasaba strictly requires all three CLIs for conversational turns (`0` fallback to 1 or 2 agents), `ExplicitStart` refuses live unpinned startup (`T-7` and `verify_turn_native.py` Test 2 PASS).
+3. **Post-Final-Edit Artifacts & Regressions**:
+   - `Mayasaba.exe` SHA-256: `89E471F0181E68A4E0171B93EB291363B4A8F72FB3E3B6E647947256D6511B9D` (`0` warnings, `0` errors)
+   - `MainWindow.xbf` SHA-256: `99CEF2AFA95C9BE4E65CCCBCAC7705DD3D9D339DE5E093B1921952854E596953`
+   - Production store (`%LOCALAPPDATA%\Mayasaba\mayasaba.db`) SHA-256: `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` (strictly untouched)
+   - `execution_tests.exe`: 11/11 PASS
+   - `gateway_tests.exe`: 13/13 PASS
+   - `storage_tests.exe`: 117/117 PASS
+   - `turn_orchestration_tests.exe` (`MAYASABA_REQUIRE_LIVE_HERMES_KILO=1`): T-1..T-7 PASS (live Hermes + resume, live Kilo + resume, live D-11 Start gate)
+   - `layout_budget_tests.exe`: 9/9 PASS
+   - `validate_contract_registry.py`: 124/124 PASS
+   - `test_harness_oracles.py`: 0 failures
+   - `verify_turn_native.py`: 3/3 PASS
+   - `verify_phase4a_native.py`: 9/9 PASS (failed: 0)
+
+
