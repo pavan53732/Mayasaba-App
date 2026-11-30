@@ -113,11 +113,12 @@ namespace mayasaba::ui
                 toggle.Content(box_value(hstring{L"Hide details"}));
                 Automation::AutomationProperties::SetName(toggle, hideName);
             }
-            auto weakHost = make_weak(host);
+            // `host` is a sibling/external container that holds no reference to `toggle`,
+            // so capturing `host` avoids a WinUI `weak_ref<FrameworkElement>` null-resolve
+            // while keeping `weakToggle` weak to prevent self-cycle on `toggle.Click`.
             auto weakToggle = make_weak(toggle);
-            toggle.Click([motion, weakHost, weakToggle, showName, hideName, report, identity](auto const&, auto const&)
+            toggle.Click([motion, detail = host, weakToggle, showName, hideName, report, identity](auto const&, auto const&)
             {
-                auto const detail = weakHost.get();
                 auto const button = weakToggle.get();
                 if (!detail || !button) return;
                 bool const showing = detail.Visibility() == Visibility::Visible;

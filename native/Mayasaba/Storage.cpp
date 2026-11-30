@@ -315,8 +315,10 @@ namespace mayasaba
             }
             return hex;
         }
+#endif
 
-        inline bool IsEnglishSafeText(std::string_view text)
+        inline bool IsEnglishSafeImpl(std::string_view text, bool allowAgentTokens,
+                                      std::vector<std::string> const& extraTokens)
         {
             if (text.empty()) return false;
 
@@ -830,6 +832,33 @@ namespace mayasaba
                     continue;
                 }
 
+                if (allowAgentTokens)
+                {
+                    bool allowedExact = false;
+                    for (auto const& allowed : extraTokens)
+                    {
+                        if (!allowed.empty() && core == allowed)
+                        {
+                            allowedExact = true;
+                            break;
+                        }
+                    }
+                    if (!allowedExact && core.size() == 64)
+                    {
+                        allowedExact = std::all_of(core.begin(), core.end(), [](unsigned char c) {
+                            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                        });
+                    }
+                    if (!allowedExact && IsUuid(core))
+                    {
+                        allowedExact = true;
+                    }
+                    if (allowedExact)
+                    {
+                        continue;
+                    }
+                }
+
                 // If token contains letters mixed with digits, underscores, or punctuation
                 // (e.g. "hola1", "hola_mundo", "test_1"), it cannot bypass language verification
                 // based solely on token shape.
@@ -895,7 +924,26 @@ namespace mayasaba
 
                 // EVERY prose word must be recognized by the English lexicon or standard morphological stem.
                 // If any prose word cannot be positively verified, fail closed (withhold content preview).
-                if (!isRecognizedEnglishWord(word))
+                bool recognized = isRecognizedEnglishWord(word);
+                if (!recognized && allowAgentTokens)
+                {
+                    static constexpr std::string_view agentExtras =
+                        "hermes kilo claude mayasaba cli clis bind bound hi hey hello thanks ok okay sure certainly "
+                        "greeting greetings perspectives perspective consolidated consolidation reviewer "
+                        "reviewers concise brief confirm confirmed confirmation waiting pending blocked "
+                        "stopped ready missing unavailable diagnostic diagnostics turn ordinal engineering "
+                        "unified faithfully clarification consensus disagreement leakage feedback revision "
+                        "revisions approval approvals verification verified independently covers";
+                    std::size_t idx = 0;
+                    while (idx < agentExtras.size())
+                    {
+                        while (idx < agentExtras.size() && agentExtras[idx] == ' ') ++idx;
+                        std::size_t const s = idx;
+                        while (idx < agentExtras.size() && agentExtras[idx] != ' ') ++idx;
+                        if (idx > s && word == agentExtras.substr(s, idx - s)) { recognized = true; break; }
+                    }
+                }
+                if (!recognized)
                 {
                     return false;
                 }
@@ -906,7 +954,16 @@ namespace mayasaba
             // Must contain at least one recognized English word
             return verifiedEnglishCount > 0;
         }
-#endif
+
+        inline bool IsEnglishSafeText(std::string_view text)
+        {
+            return IsEnglishSafeImpl(text, false, {});
+        }
+    }
+
+    bool IsEnglishAgentProse(std::string_view text, std::vector<std::string> const& allowedTechnicalTokens)
+    {
+        return IsEnglishSafeImpl(text, true, allowedTechnicalTokens);
     }
 
     void Storage::Check(int rc, sqlite3* db)
@@ -3615,7 +3672,7 @@ namespace mayasaba
                 Statement version(db_, "PRAGMA user_version;");
                 Check(sqlite3_step(version.value), db_);
                 schemaVersion = sqlite3_column_int(version.value, 0);
-                if (schemaVersion > 4) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
+                if (schemaVersion > 5) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
             }
             Exec("PRAGMA foreign_keys=ON;");
             Exec("PRAGMA journal_mode=WAL;");
@@ -3657,7 +3714,7 @@ namespace mayasaba
             }
 
             // If migration is needed, perform consistent verified pre-migration online backup first
-            if (hasProjectsTable && schemaVersion < 3)
+            if (hasProjectsTable && schemaVersion < 5)
             {
                 auto backupPath = file.wstring() + L".pre_migration.bak";
                 if (std::filesystem::exists(backupPath)) backupPath += L".v2." + Utf8ToWide(NewUuid());
@@ -3972,7 +4029,104 @@ namespace mayasaba
                  "UNIQUE(receipt_id));");
             Exec("CREATE INDEX IF NOT EXISTS receipt_operation ON command_receipts(operation_id);");
 
-            Exec("PRAGMA user_version=4;");
+            Exec("CREATE TABLE IF NOT EXISTS cli_pins("
+                 "cli_key TEXT PRIMARY KEY,"
+                 "canonical_path TEXT NOT NULL,"
+                 "stable_identity TEXT NOT NULL,"
+                 "sha256 TEXT NOT NULL,"
+                 "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+
+            Exec("CREATE TABLE IF NOT EXISTS agent_sessions("
+                 "session_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "cli_key TEXT NOT NULL,"
+                 "state TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "pinned_path TEXT NOT NULL,"
+                 "pinned_sha256 TEXT NOT NULL,"
+                 "cli_session_ref TEXT NOT NULL DEFAULT '',"
+                 "workspace_root TEXT NOT NULL,"
+                 "stop_hold INTEGER NOT NULL DEFAULT 0,"
+                 "last_error TEXT NOT NULL DEFAULT '',"
+                 "started_at TEXT NOT NULL,"
+                 "updated_at TEXT NOT NULL,"
+                 "UNIQUE(project_id, cli_key));");
+            Exec("CREATE INDEX IF NOT EXISTS agent_sessions_project ON agent_sessions(project_id);");
+
+            Exec("CREATE TABLE IF NOT EXISTS chat_turns("
+                 "turn_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "contribution_id TEXT NOT NULL UNIQUE,"
+                 "submission_id TEXT NOT NULL UNIQUE,"
+                 "turn_ordinal INTEGER NOT NULL,"
+                 "writer_cli TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "context_digest TEXT NOT NULL,"
+                 "state TEXT NOT NULL,"
+                 "failure_reason TEXT NOT NULL DEFAULT '',"
+                 "revision_count INTEGER NOT NULL DEFAULT 0,"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(project_id, turn_ordinal));");
+
+            Exec("CREATE TABLE IF NOT EXISTS agent_chat_responses("
+                 "response_id TEXT PRIMARY KEY,"
+                 "turn_id TEXT NOT NULL REFERENCES chat_turns(turn_id),"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "cli_key TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "body TEXT NOT NULL,"
+                 "body_digest TEXT NOT NULL,"
+                 "status TEXT NOT NULL,"
+                 "error_message TEXT NOT NULL DEFAULT '',"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(turn_id, cli_key));");
+
+            Exec("CREATE TABLE IF NOT EXISTS chat_reply_drafts("
+                 "draft_id TEXT PRIMARY KEY,"
+                 "turn_id TEXT NOT NULL REFERENCES chat_turns(turn_id),"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "revision_num INTEGER NOT NULL,"
+                 "writer_cli TEXT NOT NULL,"
+                 "body TEXT NOT NULL,"
+                 "body_digest TEXT NOT NULL,"
+                 "response_ids_json TEXT NOT NULL,"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(turn_id, revision_num));");
+
+            Exec("CREATE TABLE IF NOT EXISTS chat_reply_reviews("
+                 "review_id TEXT PRIMARY KEY,"
+                 "turn_id TEXT NOT NULL REFERENCES chat_turns(turn_id),"
+                 "draft_id TEXT NOT NULL REFERENCES chat_reply_drafts(draft_id),"
+                 "draft_digest TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "reviewer_cli TEXT NOT NULL,"
+                 "disposition TEXT NOT NULL,"
+                 "concerns TEXT NOT NULL DEFAULT '',"
+                 "blocking_reason TEXT NOT NULL DEFAULT '',"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(draft_id, reviewer_cli));");
+
+            Exec("CREATE TABLE IF NOT EXISTS consolidated_chat_replies("
+                 "reply_id TEXT PRIMARY KEY,"
+                 "turn_id TEXT NOT NULL UNIQUE REFERENCES chat_turns(turn_id),"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "contribution_id TEXT NOT NULL UNIQUE,"
+                 "turn_ordinal INTEGER NOT NULL,"
+                 "writer_cli TEXT NOT NULL,"
+                 "final_draft_id TEXT NOT NULL REFERENCES chat_reply_drafts(draft_id),"
+                 "final_draft_digest TEXT NOT NULL,"
+                 "review_ids_json TEXT NOT NULL,"
+                 "response_ids_json TEXT NOT NULL,"
+                 "body TEXT NOT NULL,"
+                 "attribution TEXT NOT NULL,"
+                 "details_text TEXT NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS consolidated_replies_project ON consolidated_chat_replies(project_id, turn_ordinal);");
+
+            Exec("PRAGMA user_version=5;");
             Exec("COMMIT;");
             ReconcileCrashOperations();
             RecoverInterruptedCleanups();
@@ -5033,12 +5187,23 @@ namespace mayasaba
                 }
                 else
                 {
+                    bool alreadyCommitted = false;
+                    {
+                        Statement chk(db_, "SELECT 1 FROM contributions WHERE submission_id=?1;");
+                        Bind(chk.value, 1, proposed);
+                        alreadyCommitted = (sqlite3_step(chk.value) == SQLITE_ROW);
+                    }
                     Statement add(db_, "INSERT INTO pending_submissions(project_id,submission_id,body,attachment_manifest) VALUES(?1,?2,?3,?4);");
                     Bind(add.value,1,id);Bind(add.value,2,proposed);Bind(add.value,3,ProtectDraft(body));Bind(add.value,4,currentManifest);
                     Check(sqlite3_step(add.value),db_);
-                    Statement draft(db_, "UPDATE projects SET draft=?2 WHERE id=?1;");
-                    Bind(draft.value,1,id);Bind(draft.value,2,ProtectDraft(body));
-                    Check(sqlite3_step(draft.value),db_);
+                    // Do not resurrect an already-cleared (or overwrite a newer) project draft
+                    // when staging a replay of a submission that is already committed.
+                    if (!alreadyCommitted)
+                    {
+                        Statement draft(db_, "UPDATE projects SET draft=?2 WHERE id=?1;");
+                        Bind(draft.value,1,id);Bind(draft.value,2,ProtectDraft(body));
+                        Check(sqlite3_step(draft.value),db_);
+                    }
                 }
             }
             Exec("COMMIT;");
@@ -7319,5 +7484,912 @@ namespace mayasaba
         result.inspection.previewContent = std::move(previewContent);
 
         return result;
+    }
+
+    // ----------------------------------------------------------------------
+    // Three-CLI Pins, Project-Scoped Sessions & Conversational Turns
+    // ----------------------------------------------------------------------
+
+    std::string Storage::WriterCliForOrdinal(std::uint64_t turnOrdinal)
+    {
+        switch (turnOrdinal % 3)
+        {
+        case 0: return "hermes";
+        case 1: return "kilo-code";
+        default: return "claude-code";
+        }
+    }
+
+    namespace
+    {
+        std::string CliDisplayForKey(std::string const& key)
+        {
+            if (key == "hermes") return "Hermes Agent CLI";
+            if (key == "kilo-code") return "Kilo Code CLI";
+            if (key == "claude-code") return "Claude Code CLI";
+            return key;
+        }
+
+        bool IsValidCliKey(std::string const& key)
+        {
+            return key == "hermes" || key == "kilo-code" || key == "claude-code";
+        }
+
+        std::string ComputeUtf8Sha256Hex(std::string_view input)
+        {
+            return mayasaba::Sha256Hex(input).value_or(std::string{});
+        }
+    }
+
+    void Storage::SaveCliPin(CliPinRecord const& pin)
+    {
+        if (!IsValidCliKey(pin.cliKey) || pin.canonicalPath.empty())
+            throw std::runtime_error("Invalid CLI pin record");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement stmt(db_,
+                "INSERT INTO cli_pins(cli_key, canonical_path, stable_identity, sha256, updated_at) "
+                "VALUES(?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(cli_key) DO UPDATE SET canonical_path=excluded.canonical_path,"
+                "stable_identity=excluded.stable_identity,sha256=excluded.sha256,updated_at=excluded.updated_at;");
+            Bind(stmt.value, 1, pin.cliKey);
+            Bind(stmt.value, 2, pin.canonicalPath);
+            Bind(stmt.value, 3, pin.stableIdentity);
+            Bind(stmt.value, 4, pin.sha256);
+            Check(sqlite3_step(stmt.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::ClearCliPin(std::string const& cliKey)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement stmt(db_, "DELETE FROM cli_pins WHERE cli_key=?1;");
+            Bind(stmt.value, 1, cliKey);
+            Check(sqlite3_step(stmt.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<CliPinRecord> Storage::LoadCliPins()
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<CliPinRecord> out;
+        Statement stmt(db_, "SELECT cli_key, canonical_path, stable_identity, sha256, updated_at FROM cli_pins ORDER BY cli_key;");
+        int rc{};
+        while ((rc = sqlite3_step(stmt.value)) == SQLITE_ROW)
+        {
+            CliPinRecord r;
+            r.cliKey = Text(stmt.value, 0);
+            r.canonicalPath = Text(stmt.value, 1);
+            r.stableIdentity = Text(stmt.value, 2);
+            r.sha256 = Text(stmt.value, 3);
+            r.updatedAt = Text(stmt.value, 4);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpsertAgentSession(AgentSessionRecord const& session)
+    {
+        if (session.sessionId.empty() || session.projectId.empty() || !IsValidCliKey(session.cliKey))
+            throw std::runtime_error("Invalid agent session record");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement stmt(db_,
+                "INSERT INTO agent_sessions(session_id, project_id, cli_key, state, approved_epoch, "
+                "pinned_path, pinned_sha256, cli_session_ref, workspace_root, stop_hold, last_error, started_at, updated_at) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(project_id, cli_key) DO UPDATE SET "
+                "session_id=excluded.session_id,state=excluded.state,approved_epoch=excluded.approved_epoch,"
+                "pinned_path=excluded.pinned_path,pinned_sha256=excluded.pinned_sha256,"
+                "cli_session_ref=excluded.cli_session_ref,workspace_root=excluded.workspace_root,"
+                "stop_hold=excluded.stop_hold,last_error=excluded.last_error,"
+                "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(stmt.value, 1, session.sessionId);
+            Bind(stmt.value, 2, session.projectId);
+            Bind(stmt.value, 3, session.cliKey);
+            Bind(stmt.value, 4, session.state);
+            sqlite3_bind_int64(stmt.value, 5, static_cast<sqlite3_int64>(session.approvedEpoch));
+            Bind(stmt.value, 6, session.pinnedPath);
+            Bind(stmt.value, 7, session.pinnedSha256);
+            Bind(stmt.value, 8, session.cliSessionRef);
+            Bind(stmt.value, 9, session.workspaceRoot);
+            sqlite3_bind_int(stmt.value, 10, session.stopHold ? 1 : 0);
+            Bind(stmt.value, 11, session.lastError);
+            Check(sqlite3_step(stmt.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<AgentSessionRecord> Storage::LoadAgentSessions(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<AgentSessionRecord> out;
+        Statement stmt(db_,
+            "SELECT session_id, project_id, cli_key, state, approved_epoch, pinned_path, pinned_sha256, "
+            "cli_session_ref, workspace_root, stop_hold, last_error, started_at, updated_at "
+            "FROM agent_sessions WHERE project_id=?1 ORDER BY cli_key;");
+        Bind(stmt.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(stmt.value)) == SQLITE_ROW)
+        {
+            AgentSessionRecord r;
+            r.sessionId = Text(stmt.value, 0);
+            r.projectId = Text(stmt.value, 1);
+            r.cliKey = Text(stmt.value, 2);
+            r.state = Text(stmt.value, 3);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.value, 4));
+            r.pinnedPath = Text(stmt.value, 5);
+            r.pinnedSha256 = Text(stmt.value, 6);
+            r.cliSessionRef = Text(stmt.value, 7);
+            r.workspaceRoot = Text(stmt.value, 8);
+            r.stopHold = sqlite3_column_int(stmt.value, 9) != 0;
+            r.lastError = Text(stmt.value, 10);
+            r.startedAt = Text(stmt.value, 11);
+            r.updatedAt = Text(stmt.value, 12);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SetProjectStopHold(std::string const& projectId, bool stopHold,
+                                     std::string const& sessionStateOnHold, std::string const& reason)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement stmt(db_,
+                "UPDATE agent_sessions SET stop_hold=?2, "
+                "state=CASE WHEN ?3<>'' AND state IN ('STARTING','IDLE','BUSY','PAUSING','PAUSED','STOPPING') THEN ?3 ELSE state END, "
+                "last_error=CASE WHEN ?4<>'' THEN ?4 ELSE last_error END, "
+                "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE project_id=?1;");
+            Bind(stmt.value, 1, projectId);
+            sqlite3_bind_int(stmt.value, 2, stopHold ? 1 : 0);
+            Bind(stmt.value, 3, sessionStateOnHold);
+            Bind(stmt.value, 4, reason);
+            Check(sqlite3_step(stmt.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::size_t Storage::ReconcileSessionsOnLaunch()
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // Non-terminal sessions from a previous application process cannot remain
+            // live across process termination: mark BUSY/PAUSING/STOPPING as UNKNOWN
+            // and STARTING/IDLE/PAUSED as STOPPED so fresh Start is always required.
+            Statement q(db_, "SELECT COUNT(*) FROM agent_sessions WHERE state IN ('STARTING','IDLE','BUSY','PAUSING','PAUSED','STOPPING');");
+            Check(sqlite3_step(q.value), db_);
+            std::size_t const affected = static_cast<std::size_t>(sqlite3_column_int64(q.value, 0));
+            if (affected > 0)
+            {
+                Exec("UPDATE agent_sessions SET state='UNKNOWN', last_error='Application restarted while session operation was active; reconcile and Start fresh.', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('BUSY','PAUSING','STOPPING');");
+                Exec("UPDATE agent_sessions SET state='STOPPED', last_error='Previous application run ended; fresh explicit Start required.', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('STARTING','IDLE','PAUSED');");
+                Exec("UPDATE chat_turns SET state='STOPPED', failure_reason='Application restarted before turn finalized; Start to resume.', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('COLLECTING_RESPONSES','DRAFTING','REVIEWING','REVISING');");
+            }
+            Exec("COMMIT;");
+            return affected;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    ChatTurnRecord Storage::AllocateChatTurn(std::string const& projectId,
+                                             std::string const& contributionId,
+                                             std::string const& submissionId,
+                                             std::uint64_t approvedEpoch,
+                                             std::string const& contextDigest)
+    {
+        if (projectId.empty() || contributionId.empty() || submissionId.empty() || contextDigest.empty())
+            throw std::runtime_error("Invalid parameters for AllocateChatTurn");
+
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // Idempotent return on submission_id
+            {
+                Statement existing(db_,
+                    "SELECT turn_id, project_id, contribution_id, submission_id, turn_ordinal, writer_cli, "
+                    "approved_epoch, context_digest, state, failure_reason, revision_count, created_at, updated_at "
+                    "FROM chat_turns WHERE submission_id=?1;");
+                Bind(existing.value, 1, submissionId);
+                if (sqlite3_step(existing.value) == SQLITE_ROW)
+                {
+                    ChatTurnRecord r;
+                    r.turnId = Text(existing.value, 0);
+                    r.projectId = Text(existing.value, 1);
+                    r.contributionId = Text(existing.value, 2);
+                    r.submissionId = Text(existing.value, 3);
+                    r.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(existing.value, 4));
+                    r.writerCli = Text(existing.value, 5);
+                    r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(existing.value, 6));
+                    r.contextDigest = Text(existing.value, 7);
+                    r.state = Text(existing.value, 8);
+                    r.failureReason = Text(existing.value, 9);
+                    r.revisionCount = sqlite3_column_int(existing.value, 10);
+                    r.createdAt = Text(existing.value, 11);
+                    r.updatedAt = Text(existing.value, 12);
+                    Exec("COMMIT;");
+                    return r;
+                }
+            }
+
+            // Verify project exists and is open, and contribution is persisted
+            {
+                Statement p(db_, "SELECT closed FROM projects WHERE id=?1;");
+                Bind(p.value, 1, projectId);
+                int const prc = sqlite3_step(p.value);
+                if (prc == SQLITE_DONE) throw std::runtime_error("Missing project");
+                Check(prc, db_);
+                if (sqlite3_column_int(p.value, 0) != 0)
+                    throw std::runtime_error("Project is closed; explicit Reopen Project required before allocating a turn");
+            }
+            {
+                Statement c(db_, "SELECT project_id FROM contributions WHERE submission_id=?1;");
+                Bind(c.value, 1, submissionId);
+                int const crc = sqlite3_step(c.value);
+                if (crc == SQLITE_DONE || Text(c.value, 0) != projectId)
+                    throw std::runtime_error("Cannot allocate turn before persisted contribution exists for this project");
+            }
+
+            std::uint64_t ordinal = 0;
+            {
+                Statement qOrd(db_, "SELECT COALESCE(MAX(turn_ordinal) + 1, 0) FROM chat_turns WHERE project_id=?1;");
+                Bind(qOrd.value, 1, projectId);
+                Check(sqlite3_step(qOrd.value), db_);
+                ordinal = static_cast<std::uint64_t>(sqlite3_column_int64(qOrd.value, 0));
+            }
+
+            std::string const turnId = NewUuid();
+            std::string const writerCli = WriterCliForOrdinal(ordinal);
+            Statement ins(db_,
+                "INSERT INTO chat_turns(turn_id, project_id, contribution_id, submission_id, turn_ordinal, "
+                "writer_cli, approved_epoch, context_digest, state, failure_reason, revision_count) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'WAITING','',0);");
+            Bind(ins.value, 1, turnId);
+            Bind(ins.value, 2, projectId);
+            Bind(ins.value, 3, contributionId);
+            Bind(ins.value, 4, submissionId);
+            sqlite3_bind_int64(ins.value, 5, static_cast<sqlite3_int64>(ordinal));
+            Bind(ins.value, 6, writerCli);
+            sqlite3_bind_int64(ins.value, 7, static_cast<sqlite3_int64>(approvedEpoch));
+            Bind(ins.value, 8, contextDigest);
+            Check(sqlite3_step(ins.value), db_);
+
+            Statement fetch(db_,
+                "SELECT turn_id, project_id, contribution_id, submission_id, turn_ordinal, writer_cli, "
+                "approved_epoch, context_digest, state, failure_reason, revision_count, created_at, updated_at "
+                "FROM chat_turns WHERE turn_id=?1;");
+            Bind(fetch.value, 1, turnId);
+            Check(sqlite3_step(fetch.value), db_);
+            ChatTurnRecord created;
+            created.turnId = Text(fetch.value, 0);
+            created.projectId = Text(fetch.value, 1);
+            created.contributionId = Text(fetch.value, 2);
+            created.submissionId = Text(fetch.value, 3);
+            created.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(fetch.value, 4));
+            created.writerCli = Text(fetch.value, 5);
+            created.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(fetch.value, 6));
+            created.contextDigest = Text(fetch.value, 7);
+            created.state = Text(fetch.value, 8);
+            created.failureReason = Text(fetch.value, 9);
+            created.revisionCount = sqlite3_column_int(fetch.value, 10);
+            created.createdAt = Text(fetch.value, 11);
+            created.updatedAt = Text(fetch.value, 12);
+            Exec("COMMIT;");
+            return created;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<ChatTurnRecord> Storage::LoadChatTurnBySubmission(std::string const& submissionId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT turn_id, project_id, contribution_id, submission_id, turn_ordinal, writer_cli, "
+            "approved_epoch, context_digest, state, failure_reason, revision_count, created_at, updated_at "
+            "FROM chat_turns WHERE submission_id=?1;");
+        Bind(q.value, 1, submissionId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        ChatTurnRecord r;
+        r.turnId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.contributionId = Text(q.value, 2);
+        r.submissionId = Text(q.value, 3);
+        r.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+        r.writerCli = Text(q.value, 5);
+        r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 6));
+        r.contextDigest = Text(q.value, 7);
+        r.state = Text(q.value, 8);
+        r.failureReason = Text(q.value, 9);
+        r.revisionCount = sqlite3_column_int(q.value, 10);
+        r.createdAt = Text(q.value, 11);
+        r.updatedAt = Text(q.value, 12);
+        return r;
+    }
+
+    std::vector<ChatTurnRecord> Storage::LoadChatTurns(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ChatTurnRecord> out;
+        Statement q(db_,
+            "SELECT turn_id, project_id, contribution_id, submission_id, turn_ordinal, writer_cli, "
+            "approved_epoch, context_digest, state, failure_reason, revision_count, created_at, updated_at "
+            "FROM chat_turns WHERE project_id=?1 ORDER BY turn_ordinal ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ChatTurnRecord r;
+            r.turnId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.contributionId = Text(q.value, 2);
+            r.submissionId = Text(q.value, 3);
+            r.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.writerCli = Text(q.value, 5);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 6));
+            r.contextDigest = Text(q.value, 7);
+            r.state = Text(q.value, 8);
+            r.failureReason = Text(q.value, 9);
+            r.revisionCount = sqlite3_column_int(q.value, 10);
+            r.createdAt = Text(q.value, 11);
+            r.updatedAt = Text(q.value, 12);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpdateChatTurnState(std::string const& turnId, std::string const& newState,
+                                      std::string const& failureReason, int revisionCount)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "UPDATE chat_turns SET state=?2, failure_reason=?3, "
+                "revision_count=CASE WHEN ?4>=0 THEN ?4 ELSE revision_count END, "
+                "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE turn_id=?1;");
+            Bind(q.value, 1, turnId);
+            Bind(q.value, 2, newState);
+            Bind(q.value, 3, failureReason);
+            sqlite3_bind_int(q.value, 4, revisionCount);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::SaveAgentChatResponse(AgentChatResponseRecord const& response,
+                                        std::vector<std::string> const& allowedTokens)
+    {
+        if (response.turnId.empty() || response.projectId.empty() || !IsValidCliKey(response.cliKey))
+            throw std::runtime_error("Invalid agent chat response record");
+        if (response.status == "ACCEPTED" && !IsEnglishAgentProse(response.body, allowedTokens))
+            throw std::runtime_error("Blocked non-English or unverifiable agent response prose");
+
+        std::string const digest = response.bodyDigest.empty()
+            ? ComputeUtf8Sha256Hex(response.body)
+            : response.bodyDigest;
+        if (digest.empty() && !response.body.empty())
+            throw std::runtime_error("Could not compute SHA-256 digest for agent response");
+
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement qt(db_, "SELECT project_id, context_digest FROM chat_turns WHERE turn_id=?1;");
+            Bind(qt.value, 1, response.turnId);
+            int const trc = sqlite3_step(qt.value);
+            if (trc == SQLITE_DONE) throw std::runtime_error("Unknown turn_id for response");
+            Check(trc, db_);
+            if (Text(qt.value, 0) != response.projectId || Text(qt.value, 1) != response.contextDigest)
+                throw std::runtime_error("Stale or cross-project response rejected before persistence");
+
+            std::string const rowId = response.responseId.empty() ? NewUuid() : response.responseId;
+            Statement stmt(db_,
+                "INSERT INTO agent_chat_responses(response_id, turn_id, project_id, cli_key, session_id, "
+                "context_digest, body, body_digest, status, error_message) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) "
+                "ON CONFLICT(turn_id, cli_key) DO UPDATE SET "
+                "session_id=excluded.session_id,context_digest=excluded.context_digest,"
+                "body=excluded.body,body_digest=excluded.body_digest,status=excluded.status,"
+                "error_message=excluded.error_message;");
+            Bind(stmt.value, 1, rowId);
+            Bind(stmt.value, 2, response.turnId);
+            Bind(stmt.value, 3, response.projectId);
+            Bind(stmt.value, 4, response.cliKey);
+            Bind(stmt.value, 5, response.sessionId);
+            Bind(stmt.value, 6, response.contextDigest);
+            Bind(stmt.value, 7, response.body);
+            Bind(stmt.value, 8, digest);
+            Bind(stmt.value, 9, response.status);
+            Bind(stmt.value, 10, response.errorMessage);
+            Check(sqlite3_step(stmt.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<AgentChatResponseRecord> Storage::LoadAgentChatResponses(std::string const& turnId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<AgentChatResponseRecord> out;
+        Statement q(db_,
+            "SELECT response_id, turn_id, project_id, cli_key, session_id, context_digest, "
+            "body, body_digest, status, error_message, created_at "
+            "FROM agent_chat_responses WHERE turn_id=?1 ORDER BY cli_key;");
+        Bind(q.value, 1, turnId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            AgentChatResponseRecord r;
+            r.responseId = Text(q.value, 0);
+            r.turnId = Text(q.value, 1);
+            r.projectId = Text(q.value, 2);
+            r.cliKey = Text(q.value, 3);
+            r.sessionId = Text(q.value, 4);
+            r.contextDigest = Text(q.value, 5);
+            r.body = Text(q.value, 6);
+            r.bodyDigest = Text(q.value, 7);
+            r.status = Text(q.value, 8);
+            r.errorMessage = Text(q.value, 9);
+            r.createdAt = Text(q.value, 10);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveChatReplyDraft(ChatReplyDraftRecord const& draft,
+                                     std::vector<std::string> const& allowedTokens)
+    {
+        if (draft.draftId.empty() || draft.turnId.empty() || draft.projectId.empty())
+            throw std::runtime_error("Invalid chat reply draft record");
+        if (draft.revisionNum < 0 || draft.revisionNum > 1)
+            throw std::runtime_error("Draft revision exceeds turn bound (at most 1 revision permitted)");
+        if (!IsEnglishAgentProse(draft.body, allowedTokens))
+            throw std::runtime_error("Blocked non-English or unverifiable writer draft prose");
+
+        std::string const computedDigest = ComputeUtf8Sha256Hex(draft.body);
+        if (computedDigest.empty())
+            throw std::runtime_error("Failed to compute draft digest");
+        if (!draft.bodyDigest.empty() && draft.bodyDigest != computedDigest)
+            throw std::runtime_error("Draft digest mismatch");
+
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement qt(db_, "SELECT project_id, writer_cli FROM chat_turns WHERE turn_id=?1;");
+            Bind(qt.value, 1, draft.turnId);
+            int const trc = sqlite3_step(qt.value);
+            if (trc == SQLITE_DONE) throw std::runtime_error("Unknown turn_id for draft");
+            Check(trc, db_);
+            if (Text(qt.value, 0) != draft.projectId || Text(qt.value, 1) != draft.writerCli)
+                throw std::runtime_error("Draft writer or project disagrees with immutable turn assignment");
+
+            Statement stmt(db_,
+                "INSERT INTO chat_reply_drafts(draft_id, turn_id, project_id, revision_num, writer_cli, "
+                "body, body_digest, response_ids_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) "
+                "ON CONFLICT(turn_id, revision_num) DO UPDATE SET "
+                "draft_id=excluded.draft_id,body=excluded.body,body_digest=excluded.body_digest,"
+                "response_ids_json=excluded.response_ids_json;");
+            Bind(stmt.value, 1, draft.draftId);
+            Bind(stmt.value, 2, draft.turnId);
+            Bind(stmt.value, 3, draft.projectId);
+            sqlite3_bind_int(stmt.value, 4, draft.revisionNum);
+            Bind(stmt.value, 5, draft.writerCli);
+            Bind(stmt.value, 6, draft.body);
+            Bind(stmt.value, 7, computedDigest);
+            Bind(stmt.value, 8, draft.responseIdsJson);
+            Check(sqlite3_step(stmt.value), db_);
+
+            Statement upd(db_, "UPDATE chat_turns SET revision_count=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE turn_id=?1;");
+            Bind(upd.value, 1, draft.turnId);
+            sqlite3_bind_int(upd.value, 2, draft.revisionNum);
+            Check(sqlite3_step(upd.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<ChatReplyDraftRecord> Storage::LoadChatReplyDrafts(std::string const& turnId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ChatReplyDraftRecord> out;
+        Statement q(db_,
+            "SELECT draft_id, turn_id, project_id, revision_num, writer_cli, body, body_digest, response_ids_json, created_at "
+            "FROM chat_reply_drafts WHERE turn_id=?1 ORDER BY revision_num ASC;");
+        Bind(q.value, 1, turnId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ChatReplyDraftRecord r;
+            r.draftId = Text(q.value, 0);
+            r.turnId = Text(q.value, 1);
+            r.projectId = Text(q.value, 2);
+            r.revisionNum = sqlite3_column_int(q.value, 3);
+            r.writerCli = Text(q.value, 4);
+            r.body = Text(q.value, 5);
+            r.bodyDigest = Text(q.value, 6);
+            r.responseIdsJson = Text(q.value, 7);
+            r.createdAt = Text(q.value, 8);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveChatReplyReview(ChatReplyReviewRecord const& review,
+                                      std::vector<std::string> const& allowedTokens)
+    {
+        if (review.turnId.empty() || review.draftId.empty() || review.draftDigest.empty() ||
+            !IsValidCliKey(review.reviewerCli))
+            throw std::runtime_error("Invalid chat reply review record");
+        if (review.disposition != "APPROVED" && review.disposition != "BLOCKED")
+            throw std::runtime_error("Review disposition must be APPROVED or BLOCKED");
+        if (!review.concerns.empty() && !IsEnglishAgentProse(review.concerns, allowedTokens))
+            throw std::runtime_error("Blocked non-English review concerns");
+        if (!review.blockingReason.empty() && !IsEnglishAgentProse(review.blockingReason, allowedTokens))
+            throw std::runtime_error("Blocked non-English review blocking reason");
+        if (review.disposition == "BLOCKED" && review.blockingReason.empty())
+            throw std::runtime_error("BLOCKED review must record an explicit blocking reason");
+
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement qd(db_, "SELECT project_id, writer_cli, body_digest FROM chat_reply_drafts WHERE draft_id=?1 AND turn_id=?2;");
+            Bind(qd.value, 1, review.draftId);
+            Bind(qd.value, 2, review.turnId);
+            int const drc = sqlite3_step(qd.value);
+            if (drc == SQLITE_DONE) throw std::runtime_error("Draft not found for review");
+            Check(drc, db_);
+            if (Text(qd.value, 0) != review.projectId)
+                throw std::runtime_error("Cross-project review rejected");
+            if (Text(qd.value, 1) == review.reviewerCli)
+                throw std::runtime_error("Writer cannot review its own reply draft");
+            if (Text(qd.value, 2) != review.draftDigest)
+                throw std::runtime_error("Peer review must match exact final draft digest");
+
+            std::string const rowId = review.reviewId.empty() ? NewUuid() : review.reviewId;
+            Statement stmt(db_,
+                "INSERT INTO chat_reply_reviews(review_id, turn_id, draft_id, draft_digest, project_id, "
+                "reviewer_cli, disposition, concerns, blocking_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) "
+                "ON CONFLICT(draft_id, reviewer_cli) DO UPDATE SET "
+                "draft_digest=excluded.draft_digest,disposition=excluded.disposition,"
+                "concerns=excluded.concerns,blocking_reason=excluded.blocking_reason;");
+            Bind(stmt.value, 1, rowId);
+            Bind(stmt.value, 2, review.turnId);
+            Bind(stmt.value, 3, review.draftId);
+            Bind(stmt.value, 4, review.draftDigest);
+            Bind(stmt.value, 5, review.projectId);
+            Bind(stmt.value, 6, review.reviewerCli);
+            Bind(stmt.value, 7, review.disposition);
+            Bind(stmt.value, 8, review.concerns);
+            Bind(stmt.value, 9, review.blockingReason);
+            Check(sqlite3_step(stmt.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<ChatReplyReviewRecord> Storage::LoadChatReplyReviews(std::string const& draftId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ChatReplyReviewRecord> out;
+        Statement q(db_,
+            "SELECT review_id, turn_id, draft_id, draft_digest, project_id, reviewer_cli, "
+            "disposition, concerns, blocking_reason, created_at "
+            "FROM chat_reply_reviews WHERE draft_id=?1 ORDER BY reviewer_cli;");
+        Bind(q.value, 1, draftId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ChatReplyReviewRecord r;
+            r.reviewId = Text(q.value, 0);
+            r.turnId = Text(q.value, 1);
+            r.draftId = Text(q.value, 2);
+            r.draftDigest = Text(q.value, 3);
+            r.projectId = Text(q.value, 4);
+            r.reviewerCli = Text(q.value, 5);
+            r.disposition = Text(q.value, 6);
+            r.concerns = Text(q.value, 7);
+            r.blockingReason = Text(q.value, 8);
+            r.createdAt = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    ConsolidatedChatReplyRecord Storage::FinalizeConsolidatedReply(
+        std::string const& turnId, std::vector<std::string> const& allowedTokens)
+    {
+        if (turnId.empty()) throw std::runtime_error("Missing turnId");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // Idempotent read if already finalized
+            {
+                Statement ex(db_,
+                    "SELECT reply_id, turn_id, project_id, contribution_id, turn_ordinal, writer_cli, "
+                    "final_draft_id, final_draft_digest, review_ids_json, response_ids_json, body, "
+                    "attribution, details_text, context_digest, created_at "
+                    "FROM consolidated_chat_replies WHERE turn_id=?1;");
+                Bind(ex.value, 1, turnId);
+                if (sqlite3_step(ex.value) == SQLITE_ROW)
+                {
+                    ConsolidatedChatReplyRecord r;
+                    r.replyId = Text(ex.value, 0);
+                    r.turnId = Text(ex.value, 1);
+                    r.projectId = Text(ex.value, 2);
+                    r.contributionId = Text(ex.value, 3);
+                    r.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(ex.value, 4));
+                    r.writerCli = Text(ex.value, 5);
+                    r.finalDraftId = Text(ex.value, 6);
+                    r.finalDraftDigest = Text(ex.value, 7);
+                    r.reviewIdsJson = Text(ex.value, 8);
+                    r.responseIdsJson = Text(ex.value, 9);
+                    r.body = Text(ex.value, 10);
+                    r.attribution = Text(ex.value, 11);
+                    r.detailsText = Text(ex.value, 12);
+                    r.contextDigest = Text(ex.value, 13);
+                    r.createdAt = Text(ex.value, 14);
+                    Exec("COMMIT;");
+                    return r;
+                }
+            }
+
+            ChatTurnRecord turn;
+            {
+                Statement qt(db_,
+                    "SELECT project_id, contribution_id, submission_id, turn_ordinal, writer_cli, approved_epoch, context_digest, state "
+                    "FROM chat_turns WHERE turn_id=?1;");
+                Bind(qt.value, 1, turnId);
+                int const rc = sqlite3_step(qt.value);
+                if (rc == SQLITE_DONE) throw std::runtime_error("Turn not found for finalization");
+                Check(rc, db_);
+                turn.turnId = turnId;
+                turn.projectId = Text(qt.value, 0);
+                turn.contributionId = Text(qt.value, 1);
+                turn.submissionId = Text(qt.value, 2);
+                turn.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 3));
+                turn.writerCli = Text(qt.value, 4);
+                turn.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 5));
+                turn.contextDigest = Text(qt.value, 6);
+                turn.state = Text(qt.value, 7);
+            }
+            if (turn.state == "STOPPED")
+                throw std::runtime_error("Cannot finalize a stopped turn without resuming under fresh Start");
+
+            // 1. Verify all 3 isolated ACCEPTED responses exist matching contextDigest
+            std::vector<AgentChatResponseRecord> responses;
+            {
+                Statement qr(db_,
+                    "SELECT response_id, cli_key, body, body_digest, context_digest, status "
+                    "FROM agent_chat_responses WHERE turn_id=?1 ORDER BY cli_key;");
+                Bind(qr.value, 1, turnId);
+                int rc{};
+                while ((rc = sqlite3_step(qr.value)) == SQLITE_ROW)
+                {
+                    AgentChatResponseRecord rec;
+                    rec.responseId = Text(qr.value, 0);
+                    rec.cliKey = Text(qr.value, 1);
+                    rec.body = Text(qr.value, 2);
+                    rec.bodyDigest = Text(qr.value, 3);
+                    rec.contextDigest = Text(qr.value, 4);
+                    rec.status = Text(qr.value, 5);
+                    if (rec.status == "ACCEPTED" && rec.contextDigest == turn.contextDigest)
+                        responses.push_back(std::move(rec));
+                }
+                Check(rc, db_);
+            }
+            if (responses.size() != 3)
+                throw std::runtime_error("Cannot finalize consolidated reply without all three current-context independent responses");
+
+            // 2. Load latest ChatReplyDraft
+            ChatReplyDraftRecord finalDraft;
+            {
+                Statement qd(db_,
+                    "SELECT draft_id, revision_num, writer_cli, body, body_digest, response_ids_json "
+                    "FROM chat_reply_drafts WHERE turn_id=?1 ORDER BY revision_num DESC LIMIT 1;");
+                Bind(qd.value, 1, turnId);
+                int const rc = sqlite3_step(qd.value);
+                if (rc == SQLITE_DONE) throw std::runtime_error("Cannot finalize turn without writer reply draft");
+                Check(rc, db_);
+                finalDraft.draftId = Text(qd.value, 0);
+                finalDraft.turnId = turnId;
+                finalDraft.projectId = turn.projectId;
+                finalDraft.revisionNum = sqlite3_column_int(qd.value, 1);
+                finalDraft.writerCli = Text(qd.value, 2);
+                finalDraft.body = Text(qd.value, 3);
+                finalDraft.bodyDigest = Text(qd.value, 4);
+                finalDraft.responseIdsJson = Text(qd.value, 5);
+            }
+            if (!IsEnglishAgentProse(finalDraft.body, allowedTokens))
+                throw std::runtime_error("Blocked non-English final draft prose");
+
+            // 3. Verify BOTH non-writer peer reviews approved this exact draft_digest
+            std::vector<ChatReplyReviewRecord> reviews;
+            std::vector<std::string> expectedReviewers;
+            for (char const* key : { "hermes", "kilo-code", "claude-code" })
+            {
+                if (turn.writerCli != key) expectedReviewers.emplace_back(key);
+            }
+            {
+                Statement qrev(db_,
+                    "SELECT review_id, reviewer_cli, draft_digest, disposition, concerns "
+                    "FROM chat_reply_reviews WHERE draft_id=?1 ORDER BY reviewer_cli;");
+                Bind(qrev.value, 1, finalDraft.draftId);
+                int rc{};
+                while ((rc = sqlite3_step(qrev.value)) == SQLITE_ROW)
+                {
+                    ChatReplyReviewRecord rev;
+                    rev.reviewId = Text(qrev.value, 0);
+                    rev.reviewerCli = Text(qrev.value, 1);
+                    rev.draftDigest = Text(qrev.value, 2);
+                    rev.disposition = Text(qrev.value, 3);
+                    rev.concerns = Text(qrev.value, 4);
+                    if (rev.draftDigest == finalDraft.bodyDigest && rev.disposition == "APPROVED")
+                        reviews.push_back(std::move(rev));
+                }
+                Check(rc, db_);
+            }
+            if (reviews.size() != 2)
+                throw std::runtime_error("Cannot finalize reply without both non-writer peer approvals matching exact final draft digest");
+            for (auto const& exp : expectedReviewers)
+            {
+                bool found = std::any_of(reviews.begin(), reviews.end(),
+                    [&](ChatReplyReviewRecord const& r) { return r.reviewerCli == exp; });
+                if (!found)
+                    throw std::runtime_error("Missing required peer approval from " + exp);
+            }
+
+            // Build attribution and full provenance details
+            std::string const attribution =
+                "Turn " + std::to_string(turn.turnOrdinal) +
+                " · Writer: " + CliDisplayForKey(turn.writerCli) +
+                " · Peer reviewers: " + CliDisplayForKey(expectedReviewers[0]) +
+                " & " + CliDisplayForKey(expectedReviewers[1]);
+
+            std::string responseIdsJson = "[";
+            std::string reviewIdsJson = "[";
+            std::ostringstream details;
+            details << "### Turn provenance\n"
+                    << "- Turn ordinal: " << turn.turnOrdinal << "\n"
+                    << "- Rotating writer: " << CliDisplayForKey(turn.writerCli) << "\n"
+                    << "- Final draft digest (sha256): " << finalDraft.bodyDigest << "\n"
+                    << "- Context digest (sha256): " << turn.contextDigest << "\n\n"
+                    << "### Independent responses\n";
+            for (std::size_t i = 0; i < responses.size(); ++i)
+            {
+                if (i > 0) responseIdsJson += ",";
+                responseIdsJson += "\"" + responses[i].responseId + "\"";
+                details << "**" << CliDisplayForKey(responses[i].cliKey) << "** (" << responses[i].responseId << "):\n"
+                        << responses[i].body << "\n\n";
+            }
+            responseIdsJson += "]";
+
+            details << "### Peer reviews of exact final draft\n";
+            for (std::size_t i = 0; i < reviews.size(); ++i)
+            {
+                if (i > 0) reviewIdsJson += ",";
+                reviewIdsJson += "\"" + reviews[i].reviewId + "\"";
+                details << "- **" << CliDisplayForKey(reviews[i].reviewerCli) << "**: "
+                        << reviews[i].disposition
+                        << (reviews[i].concerns.empty() ? "" : (" — " + reviews[i].concerns))
+                        << "\n";
+            }
+            reviewIdsJson += "]";
+
+            std::string const replyId = NewUuid();
+            Statement ins(db_,
+                "INSERT INTO consolidated_chat_replies(reply_id, turn_id, project_id, contribution_id, turn_ordinal, "
+                "writer_cli, final_draft_id, final_draft_digest, review_ids_json, response_ids_json, "
+                "body, attribution, details_text, context_digest) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14);");
+            Bind(ins.value, 1, replyId);
+            Bind(ins.value, 2, turnId);
+            Bind(ins.value, 3, turn.projectId);
+            Bind(ins.value, 4, turn.contributionId);
+            sqlite3_bind_int64(ins.value, 5, static_cast<sqlite3_int64>(turn.turnOrdinal));
+            Bind(ins.value, 6, turn.writerCli);
+            Bind(ins.value, 7, finalDraft.draftId);
+            Bind(ins.value, 8, finalDraft.bodyDigest);
+            Bind(ins.value, 9, reviewIdsJson);
+            Bind(ins.value, 10, responseIdsJson);
+            Bind(ins.value, 11, finalDraft.body);
+            Bind(ins.value, 12, attribution);
+            Bind(ins.value, 13, details.str());
+            Bind(ins.value, 14, turn.contextDigest);
+            Check(sqlite3_step(ins.value), db_);
+
+            Statement upd(db_, "UPDATE chat_turns SET state='COMPLETED', failure_reason='', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE turn_id=?1;");
+            Bind(upd.value, 1, turnId);
+            Check(sqlite3_step(upd.value), db_);
+
+            Statement fetch(db_, "SELECT created_at FROM consolidated_chat_replies WHERE reply_id=?1;");
+            Bind(fetch.value, 1, replyId);
+            Check(sqlite3_step(fetch.value), db_);
+
+            ConsolidatedChatReplyRecord out;
+            out.replyId = replyId;
+            out.turnId = turnId;
+            out.projectId = turn.projectId;
+            out.contributionId = turn.contributionId;
+            out.turnOrdinal = turn.turnOrdinal;
+            out.writerCli = turn.writerCli;
+            out.finalDraftId = finalDraft.draftId;
+            out.finalDraftDigest = finalDraft.bodyDigest;
+            out.reviewIdsJson = reviewIdsJson;
+            out.responseIdsJson = responseIdsJson;
+            out.body = finalDraft.body;
+            out.attribution = attribution;
+            out.detailsText = details.str();
+            out.contextDigest = turn.contextDigest;
+            out.createdAt = Text(fetch.value, 0);
+            Exec("COMMIT;");
+            return out;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<ConsolidatedChatReplyRecord> Storage::LoadConsolidatedReplies(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ConsolidatedChatReplyRecord> out;
+        Statement q(db_,
+            "SELECT reply_id, turn_id, project_id, contribution_id, turn_ordinal, writer_cli, "
+            "final_draft_id, final_draft_digest, review_ids_json, response_ids_json, "
+            "body, attribution, details_text, context_digest, created_at "
+            "FROM consolidated_chat_replies WHERE project_id=?1 ORDER BY turn_ordinal ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ConsolidatedChatReplyRecord r;
+            r.replyId = Text(q.value, 0);
+            r.turnId = Text(q.value, 1);
+            r.projectId = Text(q.value, 2);
+            r.contributionId = Text(q.value, 3);
+            r.turnOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.writerCli = Text(q.value, 5);
+            r.finalDraftId = Text(q.value, 6);
+            r.finalDraftDigest = Text(q.value, 7);
+            r.reviewIdsJson = Text(q.value, 8);
+            r.responseIdsJson = Text(q.value, 9);
+            r.body = Text(q.value, 10);
+            r.attribution = Text(q.value, 11);
+            r.detailsText = Text(q.value, 12);
+            r.contextDigest = Text(q.value, 13);
+            r.createdAt = Text(q.value, 14);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
     }
 }

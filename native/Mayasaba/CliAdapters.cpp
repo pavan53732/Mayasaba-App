@@ -1,0 +1,801 @@
+#include "CliAdapters.h"
+#include "Sha256Hex.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace mayasaba::adapters
+{
+    namespace
+    {
+        std::wstring Utf8ToWide(std::string_view value)
+        {
+            if (value.empty()) return {};
+            int const needed = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+            if (needed <= 0) return {};
+            std::wstring out(static_cast<std::size_t>(needed), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), needed);
+            return out;
+        }
+
+        std::string WideToUtf8(std::wstring_view value)
+        {
+            if (value.empty()) return {};
+            int const needed = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                nullptr, 0, nullptr, nullptr);
+            if (needed <= 0) return {};
+            std::string out(static_cast<std::size_t>(needed), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                out.data(), needed, nullptr, nullptr);
+            return out;
+        }
+
+        std::string TrimUtf8(std::string value)
+        {
+            auto const notSpace = [](unsigned char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n'; };
+            auto const first = std::find_if(value.begin(), value.end(), notSpace);
+            auto const last = std::find_if(value.rbegin(), value.rend(), notSpace).base();
+            if (first >= last) return {};
+            return std::string(first, last);
+        }
+
+        std::wstring FoldCase(std::wstring value)
+        {
+            std::transform(value.begin(), value.end(), value.begin(), towlower);
+            return value;
+        }
+
+        bool ResolveCanonicalDirectory(std::wstring const& path, std::wstring& canonicalOut)
+        {
+            if (path.empty()) return false;
+            HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            BY_HANDLE_FILE_INFORMATION info{};
+            bool const isDir = GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            DWORD const needed = isDir ? GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED) : 0;
+            std::wstring resolved;
+            if (isDir && needed > 0)
+            {
+                resolved.resize(needed + 1);
+                DWORD const got = GetFinalPathNameByHandleW(h, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED);
+                if (got > 0 && got < resolved.size())
+                {
+                    resolved.resize(got);
+                    if (resolved.rfind(L"\\\\?\\", 0) == 0) resolved.erase(0, 4);
+                }
+                else
+                {
+                    resolved.clear();
+                }
+            }
+            CloseHandle(h);
+            if (!isDir || resolved.empty()) return false;
+            while (resolved.size() > 3 && (resolved.back() == L'\\' || resolved.back() == L'/'))
+                resolved.pop_back();
+            canonicalOut = std::move(resolved);
+            return true;
+        }
+
+        bool IsSubpathOrEqual(std::wstring const& parentDir, std::wstring const& childDir)
+        {
+            std::wstring const p = FoldCase(parentDir);
+            std::wstring const c = FoldCase(childDir);
+            if (c.size() < p.size()) return false;
+            if (c.compare(0, p.size(), p) != 0) return false;
+            return c.size() == p.size() || c[p.size()] == L'\\' || c[p.size()] == L'/';
+        }
+
+        bool ContainsForbiddenSwitch(std::wstring const& args)
+        {
+            std::wstring const lower = FoldCase(args);
+            for (wchar_t const* bad : {
+                L"--yolo",
+                L"--auto",
+                L"--dangerously-skip-permissions",
+                L"--allow-dangerously-skip-permissions",
+                L"--provider",
+                L"--model",
+                L" -m ",
+                L"--api-key",
+                L"--base-url"
+            })
+            {
+                if (lower.find(bad) != std::wstring::npos) return true;
+            }
+            return false;
+        }
+
+        bool IsSafeSessionToken(std::string const& s)
+        {
+            if (s.empty() || s.size() > 128) return false;
+            return std::all_of(s.begin(), s.end(), [](unsigned char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '-' || c == '_';
+            });
+        }
+
+        // Bounded recursive JSON value parser for parsing native CLI stdout events.
+        struct JsonValue;
+        using JsonObject = std::map<std::string, JsonValue>;
+        using JsonArray = std::vector<JsonValue>;
+        struct JsonValue
+        {
+            std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject> data;
+
+            bool IsObject() const { return std::holds_alternative<JsonObject>(data); }
+            bool IsString() const { return std::holds_alternative<std::string>(data); }
+            bool IsBool() const { return std::holds_alternative<bool>(data); }
+            bool IsNumber() const { return std::holds_alternative<double>(data); }
+            bool IsArray() const { return std::holds_alternative<JsonArray>(data); }
+
+            JsonValue const* Get(std::string const& key) const
+            {
+                if (!IsObject()) return nullptr;
+                auto const& obj = std::get<JsonObject>(data);
+                auto const it = obj.find(key);
+                return it == obj.end() ? nullptr : &it->second;
+            }
+
+            std::string AsString(std::string const& def = {}) const
+            {
+                return IsString() ? std::get<std::string>(data) : def;
+            }
+
+            bool AsBool(bool def = false) const
+            {
+                return IsBool() ? std::get<bool>(data) : def;
+            }
+
+            double AsNumber(double def = 0.0) const
+            {
+                return IsNumber() ? std::get<double>(data) : def;
+            }
+        };
+
+        class JsonParser
+        {
+        public:
+            explicit JsonParser(std::string_view src) : src_(src) {}
+
+            bool Parse(JsonValue& out)
+            {
+                SkipWs();
+                if (!ParseValue(out, 0)) return false;
+                SkipWs();
+                return pos_ == src_.size();
+            }
+
+        private:
+            std::string_view src_;
+            std::size_t pos_{ 0 };
+
+            void SkipWs()
+            {
+                while (pos_ < src_.size())
+                {
+                    char const c = src_[pos_];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos_;
+                    else break;
+                }
+            }
+
+            bool ParseValue(JsonValue& out, int depth)
+            {
+                if (depth > 32) return false;
+                SkipWs();
+                if (pos_ >= src_.size()) return false;
+                char const c = src_[pos_];
+                if (c == '{') return ParseObject(out, depth + 1);
+                if (c == '[') return ParseArray(out, depth + 1);
+                if (c == '"')
+                {
+                    std::string s;
+                    if (!ParseString(s)) return false;
+                    out.data = std::move(s);
+                    return true;
+                }
+                if (c == 't' && src_.substr(pos_, 4) == "true") { pos_ += 4; out.data = true; return true; }
+                if (c == 'f' && src_.substr(pos_, 5) == "false") { pos_ += 5; out.data = false; return true; }
+                if (c == 'n' && src_.substr(pos_, 4) == "null") { pos_ += 4; out.data = nullptr; return true; }
+                if (c == '-' || (c >= '0' && c <= '9')) return ParseNumber(out);
+                return false;
+            }
+
+            bool ParseString(std::string& out)
+            {
+                if (pos_ >= src_.size() || src_[pos_] != '"') return false;
+                ++pos_;
+                out.clear();
+                while (pos_ < src_.size())
+                {
+                    char const c = src_[pos_++];
+                    if (c == '"') return true;
+                    if (c == '\\')
+                    {
+                        if (pos_ >= src_.size()) return false;
+                        char const esc = src_[pos_++];
+                        switch (esc)
+                        {
+                        case '"': out.push_back('"'); break;
+                        case '\\': out.push_back('\\'); break;
+                        case '/': out.push_back('/'); break;
+                        case 'b': out.push_back('\b'); break;
+                        case 'f': out.push_back('\f'); break;
+                        case 'n': out.push_back('\n'); break;
+                        case 'r': out.push_back('\r'); break;
+                        case 't': out.push_back('\t'); break;
+                        case 'u':
+                        {
+                            if (pos_ + 4 > src_.size()) return false;
+                            unsigned int cp = 0;
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                char h = src_[pos_++];
+                                cp <<= 4;
+                                if (h >= '0' && h <= '9') cp |= static_cast<unsigned int>(h - '0');
+                                else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned int>(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned int>(h - 'A' + 10);
+                                else return false;
+                            }
+                            if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                            else if (cp < 0x800)
+                            {
+                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            else
+                            {
+                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            break;
+                        }
+                        default: return false;
+                        }
+                    }
+                    else
+                    {
+                        out.push_back(c);
+                    }
+                }
+                return false;
+            }
+
+            bool ParseNumber(JsonValue& out)
+            {
+                std::size_t const start = pos_;
+                if (src_[pos_] == '-') ++pos_;
+                while (pos_ < src_.size() && ((src_[pos_] >= '0' && src_[pos_] <= '9') ||
+                       src_[pos_] == '.' || src_[pos_] == 'e' || src_[pos_] == 'E' ||
+                       src_[pos_] == '+' || src_[pos_] == '-'))
+                {
+                    ++pos_;
+                }
+                try
+                {
+                    out.data = std::stod(std::string(src_.substr(start, pos_ - start)));
+                    return true;
+                }
+                catch (...) { return false; }
+            }
+
+            bool ParseObject(JsonValue& out, int depth)
+            {
+                ++pos_; // skip '{'
+                JsonObject obj;
+                SkipWs();
+                if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; out.data = std::move(obj); return true; }
+                for (;;)
+                {
+                    SkipWs();
+                    std::string key;
+                    if (!ParseString(key)) return false;
+                    SkipWs();
+                    if (pos_ >= src_.size() || src_[pos_] != ':') return false;
+                    ++pos_;
+                    JsonValue val;
+                    if (!ParseValue(val, depth)) return false;
+                    obj[std::move(key)] = std::move(val);
+                    SkipWs();
+                    if (pos_ >= src_.size()) return false;
+                    if (src_[pos_] == '}') { ++pos_; out.data = std::move(obj); return true; }
+                    if (src_[pos_] != ',') return false;
+                    ++pos_;
+                }
+            }
+
+            bool ParseArray(JsonValue& out, int depth)
+            {
+                ++pos_; // skip '['
+                JsonArray arr;
+                SkipWs();
+                if (pos_ < src_.size() && src_[pos_] == ']') { ++pos_; out.data = std::move(arr); return true; }
+                for (;;)
+                {
+                    JsonValue val;
+                    if (!ParseValue(val, depth)) return false;
+                    arr.push_back(std::move(val));
+                    SkipWs();
+                    if (pos_ >= src_.size()) return false;
+                    if (src_[pos_] == ']') { ++pos_; out.data = std::move(arr); return true; }
+                    if (src_[pos_] != ',') return false;
+                    ++pos_;
+                }
+            }
+        };
+
+        std::string ComputeFileSha256(std::wstring const& path)
+        {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) return {};
+            std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            return mayasaba::Sha256Hex(bytes).value_or(std::string{});
+        }
+    }
+
+    SessionAdmissionCheck VerifySessionAdmissionAndConfinement(
+        gateway::Cli cli,
+        std::wstring const& executablePath,
+        std::string const& expectedSha256,
+        std::wstring const& projectRoot,
+        std::wstring const& executionDirectory)
+    {
+        SessionAdmissionCheck result;
+        if (executablePath.empty())
+        {
+            result.reasonEn = "No pinned executable path was supplied for this CLI.";
+            return result;
+        }
+        DWORD const attr = GetFileAttributesW(executablePath.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        {
+            result.reasonEn = "The pinned CLI executable does not exist on disk.";
+            return result;
+        }
+        if (!expectedSha256.empty())
+        {
+            std::string const actualSha = ComputeFileSha256(executablePath);
+            if (actualSha.empty() || actualSha != expectedSha256)
+            {
+                result.reasonEn = "The CLI executable changed on disk since its pin; re-probe before starting sessions.";
+                return result;
+            }
+        }
+
+        std::wstring canonicalRoot;
+        if (!ResolveCanonicalDirectory(projectRoot, canonicalRoot))
+        {
+            result.reasonEn = "The bound project root does not exist or could not be canonicalized.";
+            return result;
+        }
+        std::wstring canonicalExec;
+        if (!ResolveCanonicalDirectory(executionDirectory, canonicalExec))
+        {
+            result.reasonEn = "The session working directory does not exist or could not be canonicalized.";
+            return result;
+        }
+        if (!IsSubpathOrEqual(canonicalRoot, canonicalExec))
+        {
+            result.reasonEn = "Session working directory escapes the authorized project root boundary.";
+            return result;
+        }
+
+        std::wstring testArgs;
+        std::string testStdin;
+        std::string argErr;
+        if (!BuildSafeArguments(cli, canonicalExec, "", "admission-check", testArgs, testStdin, argErr))
+        {
+            result.reasonEn = argErr;
+            return result;
+        }
+
+        result.admitted = true;
+        switch (cli)
+        {
+        case gateway::Cli::Hermes:
+            result.observedCapabilities = "chat --in <root> --ignore-rules --oneshot -Q --format stream-json --query-file - (stdin prompt, no --yolo)";
+            break;
+        case gateway::Cli::KiloCode:
+            result.observedCapabilities = "run --dir <root> --format json --pure (stdin prompt, no --auto)";
+            break;
+        case gateway::Cli::ClaudeCode:
+            result.observedCapabilities = "-p --output-format json --permission-mode plan --tools \"\" --setting-sources local (stdin prompt, no bypass)";
+            break;
+        }
+        result.reasonEn = "Project-scoped session admission and directory confinement verified.";
+        return result;
+    }
+
+    bool BuildSafeArguments(
+        gateway::Cli cli,
+        std::wstring const& executionDirectory,
+        std::string const& sessionRef,
+        std::string const& prompt,
+        std::wstring& argsOut,
+        std::string& stdinOut,
+        std::string& errorOut)
+    {
+        argsOut.clear();
+        stdinOut = prompt;
+        errorOut.clear();
+
+        if (executionDirectory.empty())
+        {
+            errorOut = "Execution directory is required for project-scoped CLI invocation.";
+            return false;
+        }
+
+        auto quoteDir = [](std::wstring const& dir)
+        {
+            std::wstring out = L"\"";
+            for (wchar_t c : dir)
+            {
+                if (c != L'"') out.push_back(c);
+            }
+            out.push_back(L'"');
+            return out;
+        };
+
+        switch (cli)
+        {
+        case gateway::Cli::Hermes:
+            argsOut = L"chat --in " + quoteDir(executionDirectory) +
+                      L" --ignore-rules --oneshot -Q --format stream-json --query-file -";
+            if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
+            {
+                argsOut += L" --resume " + Utf8ToWide(sessionRef);
+            }
+            break;
+
+        case gateway::Cli::KiloCode:
+            argsOut = L"run --dir " + quoteDir(executionDirectory) + L" --format json --pure";
+            if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
+            {
+                argsOut += L" -s " + Utf8ToWide(sessionRef);
+            }
+            break;
+
+        case gateway::Cli::ClaudeCode:
+            argsOut = L"-p --output-format json --permission-mode plan --tools \"\" --setting-sources local";
+            if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
+            {
+                argsOut += L" --resume " + Utf8ToWide(sessionRef);
+            }
+            break;
+        }
+
+        if (ContainsForbiddenSwitch(argsOut))
+        {
+            argsOut.clear();
+            errorOut = "Forbidden approval-bypass or model/provider flag detected in CLI arguments.";
+            return false;
+        }
+        return true;
+    }
+
+    InvocationOutcome ParseCliOutput(
+        gateway::Cli cli,
+        std::string const& stdoutBytes,
+        std::string const& stderrBytes,
+        std::uint32_t exitCode)
+    {
+        InvocationOutcome outcome;
+        outcome.exitCode = exitCode;
+
+        auto fallbackError = [&]() -> std::string
+        {
+            std::string err = TrimUtf8(stderrBytes);
+            if (err.empty()) err = TrimUtf8(stdoutBytes);
+            if (err.size() > 500) err.resize(500);
+            if (err.empty()) err = "CLI exited with code " + std::to_string(exitCode) + " without structured JSON output.";
+            return err;
+        };
+
+        if (cli == gateway::Cli::Hermes)
+        {
+            bool sawResult = false;
+            bool resultError = false;
+            std::string accumulatedText;
+            std::istringstream lines(stdoutBytes);
+            std::string line;
+            while (std::getline(lines, line))
+            {
+                std::string const trimmed = TrimUtf8(line);
+                if (trimmed.empty() || trimmed.front() != '{') continue;
+                JsonValue doc;
+                if (!JsonParser(trimmed).Parse(doc) || !doc.IsObject()) continue;
+
+                if (auto const* sid = doc.Get("session_id"))
+                {
+                    std::string const s = sid->AsString();
+                    if (!s.empty()) outcome.observedSessionRef = s;
+                }
+                std::string const type = doc.Get("type") ? doc.Get("type")->AsString() : "";
+                if (type == "result")
+                {
+                    sawResult = true;
+                    int const resCode = doc.Get("exit_code") ? static_cast<int>(doc.Get("exit_code")->AsNumber(0.0)) : static_cast<int>(exitCode);
+                    std::string const errField = doc.Get("error") ? doc.Get("error")->AsString() : "";
+                    std::string const txtField = doc.Get("text") ? doc.Get("text")->AsString() : "";
+                    if (resCode != 0 || !errField.empty())
+                    {
+                        resultError = true;
+                        outcome.errorMessage = !txtField.empty() ? txtField : errField;
+                    }
+                    else
+                    {
+                        accumulatedText = txtField;
+                    }
+                }
+                else if (type == "assistant" || type == "message")
+                {
+                    if (auto const* txt = doc.Get("text"))
+                    {
+                        if (!txt->AsString().empty()) accumulatedText = txt->AsString();
+                    }
+                    else if (auto const* content = doc.Get("content"))
+                    {
+                        if (!content->AsString().empty()) accumulatedText = content->AsString();
+                    }
+                }
+            }
+
+            if (resultError || exitCode != 0)
+            {
+                outcome.ok = false;
+                if (outcome.errorMessage.empty()) outcome.errorMessage = fallbackError();
+                return outcome;
+            }
+            std::string const clean = TrimUtf8(accumulatedText);
+            if (!clean.empty() && sawResult)
+            {
+                outcome.ok = true;
+                outcome.responseText = clean;
+                return outcome;
+            }
+            if (!clean.empty())
+            {
+                outcome.ok = true;
+                outcome.responseText = clean;
+                return outcome;
+            }
+            outcome.ok = false;
+            outcome.errorMessage = fallbackError();
+            return outcome;
+        }
+
+        if (cli == gateway::Cli::KiloCode)
+        {
+            std::string accumulatedText;
+            std::string lastError;
+            std::istringstream lines(stdoutBytes);
+            std::string line;
+            while (std::getline(lines, line))
+            {
+                std::string const trimmed = TrimUtf8(line);
+                if (trimmed.empty() || trimmed.front() != '{') continue;
+                JsonValue doc;
+                if (!JsonParser(trimmed).Parse(doc) || !doc.IsObject()) continue;
+
+                if (auto const* sid = doc.Get("sessionID"))
+                {
+                    std::string const s = sid->AsString();
+                    if (!s.empty()) outcome.observedSessionRef = s;
+                }
+                std::string const type = doc.Get("type") ? doc.Get("type")->AsString() : "";
+                if (type == "error")
+                {
+                    if (auto const* errObj = doc.Get("error"))
+                    {
+                        if (auto const* dataObj = errObj->Get("data"))
+                        {
+                            if (auto const* msg = dataObj->Get("message")) lastError = msg->AsString();
+                        }
+                        if (lastError.empty())
+                        {
+                            if (auto const* msg = errObj->Get("message")) lastError = msg->AsString();
+                        }
+                    }
+                }
+                else if (type == "text")
+                {
+                    std::string chunk;
+                    if (auto const* part = doc.Get("part"))
+                    {
+                        if (auto const* txt = part->Get("text")) chunk = txt->AsString();
+                    }
+                    if (chunk.empty())
+                    {
+                        if (auto const* txt = doc.Get("text")) chunk = txt->AsString();
+                    }
+                    if (!chunk.empty()) accumulatedText += chunk;
+                }
+            }
+
+            if (!lastError.empty() || exitCode != 0)
+            {
+                outcome.ok = false;
+                outcome.errorMessage = !lastError.empty() ? lastError : fallbackError();
+                return outcome;
+            }
+            std::string const clean = TrimUtf8(accumulatedText);
+            if (!clean.empty())
+            {
+                outcome.ok = true;
+                outcome.responseText = clean;
+                return outcome;
+            }
+            outcome.ok = false;
+            outcome.errorMessage = fallbackError();
+            return outcome;
+        }
+
+        // Claude Code CLI (`--output-format json`)
+        {
+            std::istringstream lines(stdoutBytes);
+            std::string line;
+            bool parsedDoc = false;
+            while (std::getline(lines, line))
+            {
+                std::string const trimmed = TrimUtf8(line);
+                if (trimmed.empty() || trimmed.front() != '{') continue;
+                JsonValue doc;
+                if (!JsonParser(trimmed).Parse(doc) || !doc.IsObject()) continue;
+                parsedDoc = true;
+
+                if (auto const* sid = doc.Get("session_id"))
+                {
+                    std::string const s = sid->AsString();
+                    if (!s.empty()) outcome.observedSessionRef = s;
+                }
+                bool const isErr = doc.Get("is_error") && doc.Get("is_error")->AsBool(false);
+                std::string const resText = doc.Get("result") ? doc.Get("result")->AsString() : "";
+                if (isErr || exitCode != 0)
+                {
+                    outcome.ok = false;
+                    outcome.errorMessage = !resText.empty() ? resText : fallbackError();
+                    return outcome;
+                }
+                std::string const clean = TrimUtf8(resText);
+                if (!clean.empty())
+                {
+                    outcome.ok = true;
+                    outcome.responseText = clean;
+                    return outcome;
+                }
+            }
+            // Also try parsing whole stdout if multi-line formatted JSON
+            if (!parsedDoc)
+            {
+                std::string const whole = TrimUtf8(stdoutBytes);
+                JsonValue doc;
+                if (!whole.empty() && whole.front() == '{' && JsonParser(whole).Parse(doc) && doc.IsObject())
+                {
+                    if (auto const* sid = doc.Get("session_id")) outcome.observedSessionRef = sid->AsString();
+                    bool const isErr = doc.Get("is_error") && doc.Get("is_error")->AsBool(false);
+                    std::string const resText = doc.Get("result") ? doc.Get("result")->AsString() : "";
+                    if (!isErr && exitCode == 0 && !TrimUtf8(resText).empty())
+                    {
+                        outcome.ok = true;
+                        outcome.responseText = TrimUtf8(resText);
+                        return outcome;
+                    }
+                    outcome.ok = false;
+                    outcome.errorMessage = !resText.empty() ? resText : fallbackError();
+                    return outcome;
+                }
+            }
+            outcome.ok = false;
+            outcome.errorMessage = fallbackError();
+            return outcome;
+        }
+    }
+
+    InvocationOutcome InvokeHeadlessTurn(InvocationRequest const& request)
+    {
+        InvocationOutcome outcome;
+
+        auto const admission = VerifySessionAdmissionAndConfinement(
+            request.cli, request.executablePath, request.expectedSha256,
+            request.projectRoot, request.executionDirectory);
+        if (!admission.admitted)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = admission.reasonEn;
+            return outcome;
+        }
+
+        std::wstring args;
+        std::string stdinPayload;
+        std::string argErr;
+        if (!BuildSafeArguments(request.cli, request.executionDirectory, request.sessionRef, request.prompt,
+                                args, stdinPayload, argErr))
+        {
+            outcome.ok = false;
+            outcome.errorMessage = argErr;
+            return outcome;
+        }
+
+        kernel::Spec launch;
+        std::wstring ext;
+        auto const dot = request.executablePath.find_last_of(L'.');
+        if (dot != std::wstring::npos) ext = FoldCase(request.executablePath.substr(dot));
+
+        if (ext == L".cmd" || ext == L".bat")
+        {
+            wchar_t sysDir[MAX_PATH]{};
+            UINT const len = GetSystemDirectoryW(sysDir, static_cast<UINT>(std::size(sysDir)));
+            if (len == 0 || len >= std::size(sysDir))
+            {
+                outcome.errorMessage = "Could not locate system command processor for CLI shim.";
+                return outcome;
+            }
+            launch.applicationPath = std::wstring(sysDir, len) + L"\\cmd.exe";
+            launch.arguments = L"/d /s /c \"\"" + request.executablePath + L"\" " + args + L"\"";
+        }
+        else
+        {
+            launch.applicationPath = request.executablePath;
+            launch.arguments = args;
+        }
+        launch.workingDirectory = request.executionDirectory;
+        launch.standardInput = std::move(stdinPayload);
+
+        kernel::Limits limits;
+        limits.wallClock = request.wallClock;
+        limits.maxCaptureBytes = request.maxCaptureBytes;
+
+        auto proc = std::make_shared<kernel::Process>(kernel::Launch(launch, limits));
+        if (request.onProcessLaunched) request.onProcessLaunched(proc);
+
+        auto const kOutcome = proc->wait();
+        outcome.exitCode = kOutcome.exitCode;
+        outcome.processId = kOutcome.processId;
+        outcome.peakTreeProcesses = kOutcome.peakTreeProcesses;
+        outcome.elapsed = kOutcome.elapsed;
+        outcome.cancelled = kOutcome.cancelled;
+        outcome.timedOut = kOutcome.timedOut;
+
+        if (kOutcome.cancelled)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "Operation cancelled immediately by explicit Stop.";
+            return outcome;
+        }
+        if (kOutcome.timedOut)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "CLI invocation exceeded its wall-clock bound (" +
+                std::to_string(request.wallClock.count()) + " ms) and its process tree was terminated.";
+            return outcome;
+        }
+        if (kOutcome.error != kernel::Error::None)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "Process launch failed: " + std::string(kernel::ErrorText(kOutcome.error)) +
+                (kOutcome.diagnostic.empty() ? "" : (" " + WideToUtf8(kOutcome.diagnostic)));
+            return outcome;
+        }
+
+        InvocationOutcome parsed = ParseCliOutput(request.cli, kOutcome.standardOutput, kOutcome.standardError, kOutcome.exitCode);
+        parsed.processId = kOutcome.processId;
+        parsed.peakTreeProcesses = kOutcome.peakTreeProcesses;
+        parsed.elapsed = kOutcome.elapsed;
+        parsed.cancelled = kOutcome.cancelled;
+        parsed.timedOut = kOutcome.timedOut;
+        return parsed;
+    }
+}

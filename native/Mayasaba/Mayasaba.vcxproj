@@ -129,6 +129,8 @@
     <ClInclude Include="Sha256Hex.h" />
     <ClInclude Include="ExecutionKernel.h" />
     <ClInclude Include="AgentGateway.h" />
+    <ClInclude Include="CliAdapters.h" />
+    <ClInclude Include="TurnOrchestrator.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
@@ -151,6 +153,8 @@
          native/tests link directly, so they must build without a WinUI header. -->
     <ClCompile Include="ExecutionKernel.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="AgentGateway.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="CliAdapters.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="TurnOrchestrator.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

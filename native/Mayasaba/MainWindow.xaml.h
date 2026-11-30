@@ -12,6 +12,7 @@
 #include "SearchController.h"
 #include "ActionCenterPresenter.h"
 #include "AgentGateway.h"
+#include "TurnOrchestrator.h"
 #include "TimelineScrollPolicy.h"
 #include "UiTraceBudget.h"
 #include <array>
@@ -128,6 +129,15 @@ namespace winrt::Mayasaba::implementation
             Switching
         };
 
+        struct TurnTimelineBundle
+        {
+            mayasaba::ChatTurnRecord turn;
+            std::vector<mayasaba::AgentChatResponseRecord> responses;
+            std::vector<mayasaba::ChatReplyDraftRecord> drafts;
+            std::vector<mayasaba::ChatReplyReviewRecord> reviews;
+            std::optional<mayasaba::ConsolidatedChatReplyRecord> reply;
+        };
+
     private:
         std::unique_ptr<mayasaba::Storage> storage_;
         mayasaba::SerialQueue selectorQueue_;
@@ -232,6 +242,7 @@ namespace winrt::Mayasaba::implementation
         std::string pendingAttemptProject_;
         std::string pendingAttemptBody_;
         Microsoft::UI::Xaml::DispatcherTimer draftTimer_{nullptr};
+        std::atomic<uint64_t> draftGeneration_{0};
         // Ongoing application maintenance workflow (D06).
         Microsoft::UI::Xaml::DispatcherTimer maintenanceTimer_{nullptr};
         std::atomic<bool> maintenanceInFlight_{false};
@@ -510,7 +521,7 @@ namespace winrt::Mayasaba::implementation
         void ShowChat();
         winrt::fire_and_forget LoadChatAsync(std::string id, uint64_t gen);
         winrt::fire_and_forget InitializeStoreAsync();
-        winrt::fire_and_forget SaveProjectDraftAsync(std::string id, std::string text);
+        winrt::fire_and_forget SaveProjectDraftAsync(std::string id, std::string text, uint64_t draftGen);
         // Rebuilds or extends the timeline from historyCache_. `dockTransition` is
         // true only for the first confirmed save, which animates the connected Dock.
         void RenderHistory(bool dockTransition = false);
@@ -568,6 +579,22 @@ namespace winrt::Mayasaba::implementation
         // unchanged condition does not rebuild its card and close an open detail.
         int ConditionKind() const;
         std::vector<mayasaba::Contribution> historyCache_;
+        std::vector<TurnTimelineBundle> turnBundles_;
+        std::vector<mayasaba::AgentSessionRecord> sessionCache_;
+        std::string renderedTurnSignature_;
+        std::string ComputeTurnRenderSignature() const;
+
+        std::unique_ptr<mayasaba::orchestrator::TurnOrchestrator> orchestrator_;
+        mayasaba::SerialQueue orchestratorQueue_;
+        bool startInFlight_{false};
+        std::atomic<bool> turnRunInFlight_{false};
+        std::mutex testHookMutex_;
+        std::string oneShotWithholdReceiptMatch_;
+
+        winrt::fire_and_forget StartSessionsAsync(std::string projectId, uint64_t gen);
+        winrt::fire_and_forget StopSessionsAsync(std::string projectId, uint64_t gen);
+        winrt::fire_and_forget RunTurnsForProjectAsync(std::string projectId, uint64_t gen);
+        winrt::fire_and_forget RefreshTurnsOnlyAsync(std::string projectId, uint64_t gen);
         // Neither returns a result: queuing a save is not a persistence receipt, so no
         // caller may treat a `true` as confirmed preservation. Failures surface through
         // ShowNotice from the background completion instead.

@@ -186,6 +186,7 @@ namespace mayasaba::kernel
         Outcome result;
         StreamCapture out;
         StreamCapture err;
+        std::thread stdinWriter;
     };
 
     Process::Process(Process&& other) noexcept : impl_(std::exchange(other.impl_, nullptr)) {}
@@ -209,6 +210,7 @@ namespace mayasaba::kernel
         // reading them is a use-after-close.
         if (impl_->job) TerminateJobObject(impl_->job.value, 1);
         if (impl_->process) WaitForSingleObject(impl_->process.value, 5000);
+        if (impl_->stdinWriter.joinable()) impl_->stdinWriter.join();
         impl_->out.Join(std::chrono::milliseconds(1000));
         impl_->err.Join(std::chrono::milliseconds(1000));
         delete impl_;
@@ -345,6 +347,7 @@ namespace mayasaba::kernel
         // buffers: a buffer read from another thread is a data race. The join is
         // bounded, because a grandchild that outlived the terminated tree can
         // still hold the write end and must not extend the bound indefinitely.
+        if (state.stdinWriter.joinable()) state.stdinWriter.join();
         state.out.Join(std::chrono::milliseconds(2000));
         state.err.Join(std::chrono::milliseconds(2000));
 
@@ -442,10 +445,28 @@ namespace mayasaba::kernel
             return fail(Error::PipeFailed, L"Restricting pipe inheritance failed" + Win32Message(GetLastError()));
         }
 
-        UniqueHandle nulDevice(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr));
-        if (!nulDevice)
-            return fail(Error::PipeFailed, L"Opening the null device for standard input failed" + Win32Message(GetLastError()));
+        UniqueHandle childStdinRead, childStdinWrite;
+        HANDLE stdinHandle = nullptr;
+        if (!spec.standardInput.empty())
+        {
+            HANDLE sr = nullptr, sw = nullptr;
+            if (!CreatePipe(&sr, &sw, &inheritable, 0))
+                return fail(Error::PipeFailed, L"Creating the standard input pipe failed" + Win32Message(GetLastError()));
+            childStdinRead.reset(sr);
+            childStdinWrite.reset(sw);
+            if (!SetHandleInformation(childStdinWrite.value, HANDLE_FLAG_INHERIT, 0))
+                return fail(Error::PipeFailed, L"Restricting standard input handle failed" + Win32Message(GetLastError()));
+            stdinHandle = childStdinRead.value;
+        }
+        else
+        {
+            UniqueHandle nul(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr));
+            if (!nul)
+                return fail(Error::PipeFailed, L"Opening the null device for standard input failed" + Win32Message(GetLastError()));
+            childStdinRead = std::move(nul);
+            stdinHandle = childStdinRead.value;
+        }
 
         // ---- restricted handle inheritance -------------------------------
         //
@@ -453,7 +474,7 @@ namespace mayasaba::kernel
         // PROC_THREAD_ATTRIBUTE_HANDLE_LIST is the restriction; setting
         // bInheritHandles alone would hand the child every inheritable handle in
         // the process, which on a WinUI process is a large and growing set.
-        HANDLE const inherited[] = { nulDevice.value, childStdoutWrite.value, childStderrWrite.value };
+        HANDLE const inherited[] = { stdinHandle, childStdoutWrite.value, childStderrWrite.value };
 
         SIZE_T attributeBytes = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
@@ -502,7 +523,7 @@ namespace mayasaba::kernel
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof(startup);
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = nulDevice.value;
+        startup.StartupInfo.hStdInput = stdinHandle;
         startup.StartupInfo.hStdOutput = childStdoutWrite.value;
         startup.StartupInfo.hStdError = childStderrWrite.value;
         startup.lpAttributeList = attributeList;
@@ -528,8 +549,9 @@ namespace mayasaba::kernel
         state->process = std::move(processHandle);
         state->processId = info.dwProcessId;
 
-        // The child holds the write ends now. Our copies must close immediately,
-        // or the capture threads never see EOF even after the tree exits.
+        // The child holds the read end of stdin and write ends of stdout/stderr now.
+        // Closing our copies immediately ensures EOF works cleanly on all pipes.
+        childStdinRead = UniqueHandle{};
         childStdoutWrite = UniqueHandle{};
         childStderrWrite = UniqueHandle{};
 
@@ -540,6 +562,7 @@ namespace mayasaba::kernel
             // Refuse the launch: a process we cannot supervise must not run.
             TerminateProcess(state->process.value, 1);
             WaitForSingleObject(state->process.value, 5000);
+            childStdinWrite = UniqueHandle{};
             childStdoutRead = UniqueHandle{};
             childStderrRead = UniqueHandle{};
             return fail(Error::JobAssignFailed,
@@ -562,6 +585,7 @@ namespace mayasaba::kernel
             DWORD const error = GetLastError();
             TerminateJobObject(state->job.value, 1);
             WaitForSingleObject(state->process.value, 5000);
+            childStdinWrite = UniqueHandle{};
             childStdoutRead = UniqueHandle{};
             childStderrRead = UniqueHandle{};
             return fail(Error::ResumeFailed, L"Resuming the process failed" + Win32Message(error));
@@ -573,6 +597,25 @@ namespace mayasaba::kernel
         state->err.maxBytes = limits.maxCaptureBytes;
         state->out.Start(childStdoutRead.release());
         state->err.Start(childStderrRead.release());
+
+        if (childStdinWrite)
+        {
+            HANDLE writeHandle = childStdinWrite.release();
+            std::string payload = spec.standardInput;
+            state->stdinWriter = std::thread([writeHandle, payload = std::move(payload)]() mutable
+            {
+                std::size_t offset = 0;
+                while (offset < payload.size())
+                {
+                    DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(payload.size() - offset, 65536));
+                    DWORD written = 0;
+                    if (!WriteFile(writeHandle, payload.data() + offset, chunk, &written, nullptr) || written == 0)
+                        break;
+                    offset += written;
+                }
+                CloseHandle(writeHandle);
+            });
+        }
 
         Process process;
         process.impl_ = state.release();

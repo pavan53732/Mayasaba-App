@@ -7382,3 +7382,69 @@ Phase 4A verifies the full native lifecycle of the Chat first message, single-co
    - Agent three-way council and rotating reply generation (`UX-14`): `NOT_RUN`.
    - Live OS display scaling changes (`150%`/`200%`): `NOT_RUN` / `INCONCLUSIVE`.
 5. **Phase 4A Scope Boundary**: Phase 4A boundaries documented above (excluding live mid-flight post-commit receipt loss) are verified; whole-product certification remains open.
+
+## 34. Live Post-Commit Receipt Loss & End-to-End Three-CLI Conversation Integration (2026-11-30)
+
+### 34.1 Scope & Architectural Summary
+
+Implemented and integrated the real post-commit receipt-loss recovery verification alongside the end-to-end three-agent conversational turn slice (`Project binding -> explicit Start -> three project-scoped CLI sessions -> persisted contribution -> three isolated independent responses -> rotating writer (ordinal % 3) -> dual exact-digest peer reviews (<= 1 revision) -> one durable consolidated reply -> explicit Stop cancellation & restart reconciliation`):
+
+1. **Execution Kernel (`ExecutionKernel.h`, `ExecutionKernel.cpp`)**:
+   - Added bounded anonymous-pipe `standardInput` delivery (`std::string standardInput`) with worker-thread write/EOF close joined cleanly on `wait()` and `~Process()`, keeping prompts off Windows `cmd.exe` shell command lines.
+2. **Storage Schema v5 & Durable Records (`Storage.h`, `Storage.cpp`)**:
+   - Migrated `PRAGMA user_version` `4 -> 5` (backed by pre-migration verified backup trigger) adding `cli_pins`, `agent_sessions`, `chat_turns`, `agent_chat_responses`, `chat_reply_drafts`, `chat_reply_reviews`, and `consolidated_chat_replies`.
+   - Added `WriterCliForOrdinal` (`0=hermes`, `1=kilo-code`, `2=claude-code`), `ReconcileSessionsOnLaunch`, `SetProjectStopHold`, `IsEnglishAgentProse` (shared fail-closed English prose gate for accepted CLI outputs, drafts, and peer review fields), and `StageSubmission` replay guard so staging a replay of an already-committed `submission_id` no longer overwrites or resurrects `projects.draft`.
+3. **Layer 4 Native Protocol Adapters (`CliAdapters.h`, `CliAdapters.cpp`)**:
+   - Implemented headless non-bypass argument builders, SHA-256 + canonical-directory confinement checks (`VerifySessionAdmissionAndConfinement`), and native JSON/JSONL parsers (`ParseCliOutput`) for Hermes (`stream-json`), Kilo Code (`run --format json --pure`), and Claude Code (`-p --output-format json --permission-mode plan --tools "" --setting-sources local`), strictly omitting `--yolo`/`--auto`/`--model`/`--provider`/`--api-key` flags.
+4. **Coordinator & WinUI Integration (`TurnOrchestrator.h/.cpp`, `MainWindow.xaml/.h/.cpp`, `Timeline.cpp`)**:
+   - Enforced per-run per-project `ExplicitStart`, immediate `Process::cancel()` + durable `stop_hold` on `ExplicitStop` (retaining `stopHold = true` across cancelled turn cleanup), `ReconcileOnLaunch` session invalidation on restart, `OneShot` post-commit receipt withhold verification hook (`MAYASABA_TEST_WITHHOLD_RECEIPT_ONCE`), `draftGeneration_` fence on `PersistDraft`/`SaveProjectDraftAsync`, `WireDetails` sibling container capture fix (`host` instead of `weak_ref<FrameworkElement>` null-resolve), and populated-timeline floor reservation in `ApplyResponsiveLayout` so dual header problem cards do not squeeze `HistoryScroller` below ~20 DIPs.
+
+### 34.2 Concrete External Machine CLI Dependencies Observed (No Fabrication)
+
+- **Hermes Agent CLI**: Gateway D-11 probe observed `CHECKING` (multiple installations discovered requiring explicit user selection; direct headless test invocation observed `Gateway draining: update_paused` / `HTTP 401: Your authentication token is invalid`).
+- **Kilo Code CLI (`7.8.40`)**: Gateway observed `READY`; live headless invocation observed `Model not found: kilo/kilo-auto/free. Failed to load the Kilo model catalog (HTTP 401). Check your connection and credentials.`
+- **Claude Code CLI**: Gateway observed `CHECKING` (D-11 tie across multiple installations; direct model inference outside Mayasaba previously returned `HTTP 400 Invalid model name`).
+- Live provider inference across all three user-owned CLIs remains blocked on external user CLI selection/authentication and is reported truthfully without fallback to 1–2 agents or fabricated replies.
+
+### 34.3 Verified Build Artifacts & Production Store Integrity
+
+| Artifact | Path | Verified SHA-256 |
+|---|---|---|
+| **Application Binary** | `native/Mayasaba/bin/x64/Release/Mayasaba.exe` | `D43D836C6CAC4910BD18F0EF64C7B53408A8CEF9292C7450EC336B9321B40B4F` |
+| **Compiled MainWindow XAML** | `native/Mayasaba/bin/x64/Release/MainWindow.xbf` | `99CEF2AFA95C9BE4E65CCCBCAC7705DD3D9D339DE5E093B1921952854E596953` |
+| **Production Store** | `%LOCALAPPDATA%\Mayasaba\mayasaba.db` | `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` (strictly untouched) |
+
+### 34.4 Executed Verification Suites (Post-Final-Edit)
+
+1. **Live WinUI Integration Suite (`verify_turn_native.py`) — 3/3 PASS (0 failures)**:
+   - `live_post_commit_receipt_loss_reconciliation` [PASS]: Launched `Mayasaba.exe` with `MAYASABA_TEST_WITHHOLD_RECEIPT_ONCE=1`; verified SQLite committed 1 `contributions` row while withholding confirmation receipt before UI adoption; verified un-docked centered composer + read-only draft + `Reconcile Send` -> clicked `Reconcile Send` -> verified `Duplicate` replay, strictly 1 DB contribution row, cleared `ComposerBox`, docked timeline (`01_live_post_commit_receipt_withheld.png`, `02_reconciled_after_post_commit_loss.png`).
+   - `live_machine_cli_start_refusal` [PASS]: Launched against isolated store with unpinned machine discovery -> clicked `Start` -> verified truthful refusal notice (`Start incomplete: Hermes Agent CLI requires explicit executable selection before Start. | Claude Code CLI requires explicit executable selection before Start.`) with 0 consolidated replies and zero 1/2-agent fallback (`03_live_cli_start_blocked_d11.png`).
+   - `controlled_cli_e2e_conversation_stop_restart` [PASS]: Pinned three controlled local CLI executables (`mock_cli.exe` copies) via SQLite `cli_pins` in v5-migrated isolated store -> `Explicit Start` admitted 3 `IDLE` sessions -> Turn 0 finalized (`writer_cli='hermes'`, 3 `ACCEPTED` responses, 2 `APPROVED` exact-digest reviews) + expanded `Show reply details` inline -> Turn 1 finalized (`writer_cli='kilo-code'`) -> Turn 2 (`TRIGGER_HANG`) halted in `2.12s` via `Stop` (`chat_turns.state='STOPPED'`, `agent_sessions.stop_hold=1`, 0 reply for Turn 2) -> process restart restored 2 replies + `STOPPED` Turn 2 and required fresh explicit `Start` (`04_e2e_turn0_hermes_writer_details.png`, `05_e2e_turn1_kilo_writer.png`, `06_e2e_stop_cancelled_hang.png`, `07_e2e_restart_restored_history.png`).
+2. **C++ Adapter & Orchestrator Suite (`turn_orchestration_tests.exe`) — T-1..T-7 PASS**:
+   - `T-1`: Session admission, SHA-256 lock, and project-root directory confinement (escape & SHA mismatch refused).
+   - `T-2`: Hermes/Kilo/Claude native JSON & JSONL parsing for success and `HTTP 400`/`HTTP 401` error events.
+   - `T-3`: 3 sequential turns (`hermes -> kilo-code -> claude-code`) with zero cross-agent prompt leakage and dual exact-digest reviews.
+   - `T-4`: Blocking peer review on revision 0 -> full feedback routed to writer -> revision 1 approved.
+   - `T-5`: Fail-closed English language gate blocking Turn on non-English output without fallback.
+   - `T-6`: Immediate Stop child-tree cancellation (`21 ms`), `stopHold = true`, and restart recovery.
+   - `T-7`: Authentic live machine CLI probe (`Kilo` live invocation observed `HTTP 401` catalog auth failure; D-11 admission gate refused live unpinned `Start`).
+3. **Phase 4A Regression (`verify_phase4a_native.py`) — 9/9 PASS (0 failures)**.
+4. **C++ Storage & Attachment Suite (`storage_tests.exe`) — 117/117 PASS (0 failures, including v3->v5 migration backup)**.
+5. **Execution Kernel & Agent Gateway (`execution_tests.exe` 11/11 PASS, `gateway_tests.exe` 13/13 PASS)**.
+6. **Layout Budget & Contract Registry (`layout_budget_tests.exe` 9/9 PASS, `validate_contract_registry.py` 124/124 checks PASS, `test_harness_oracles.py` 0 failures)**.
+
+### 34.5 Screenshots (`_ui-verify/run_turn_verification/screenshots/`)
+
+- `01_live_post_commit_receipt_withheld.png` (`7D0A9267BCA15FBFF4962D6CD8A48164F93E1F7F94E9CD50491F6C3CE91620B7`)
+- `02_reconciled_after_post_commit_loss.png` (`B2A99C743F9641090E729AA1602B18EA93E15257361AB26464E1AD16CD04FD37`)
+- `03_live_cli_start_blocked_d11.png` (`9B1617495B038FF4772FBF121DAD4F7A775773B486F2B2DFFC24D9A5B8F93A10`)
+- `04_e2e_turn0_hermes_writer_details.png` (`A1034B063FF53E57DAE4EBC7204936878D2B59DACBD62FC889C1249B74565768`)
+- `05_e2e_turn1_kilo_writer.png` (`0947C1BD187133D54DB61EC54EB26FDC113E47C18DDA3F65D0898CF0690209CE`)
+- `06_e2e_stop_cancelled_hang.png` (`A82F0B4357858EDC30CB54D76801660484F297037960BD0414634AA12E228446`)
+- `07_e2e_restart_restored_history.png` (`D91345CEFB48543A18D320DD6C5E8EED9A27DDD64D5BDCD32BF3D8EA58DF3A3C`)
+
+### 34.6 Explicitly Open / Uncertified Boundaries
+
+- **Live-Provider Three-Agent Inference (`BLOCKED_EXTERNAL_AUTH`)**: End-to-end WinUI/turn-orchestration execution is proven with controlled local CLI harness binaries pinned in `cli_pins`; real remote inference across Hermes, Kilo Code, and Claude Code awaits user-owned CLI credential/model configuration outside Mayasaba.
+- **Physical & Stimulus Limits**: Interactive physical checks `P01`–`P06`, OLE drag/drop `C11`/`C12` (`INCONCLUSIVE`), and whole-product certification remain open.
+

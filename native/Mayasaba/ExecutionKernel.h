@@ -75,6 +75,9 @@ namespace mayasaba::kernel
         std::wstring arguments;
         // Empty means "the image's own directory".
         std::wstring workingDirectory;
+        // Optional UTF-8 bytes fed to standard input, followed by EOF.
+        // Empty uses NUL so interactive CLIs never stall waiting on a pipe.
+        std::string standardInput;
     };
 
     struct Outcome

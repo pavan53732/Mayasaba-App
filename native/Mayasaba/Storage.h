@@ -97,6 +97,115 @@ namespace mayasaba
     };
     struct PendingSubmission { std::string id; std::string body; std::string attachmentManifest{}; };
 
+    // Fail-closed English prose admission check for agent-authored outputs (C06 D6 / U2).
+    // Rejects non-Latin scripts, BOM/non-ASCII non-typography bytes, and non-English tokens
+    // while allowing exact registered technical identities (`allowedTechnicalTokens`).
+    bool IsEnglishAgentProse(std::string_view text, std::vector<std::string> const& allowedTechnicalTokens = {});
+
+    struct CliPinRecord
+    {
+        std::string cliKey;        // "hermes" | "kilo-code" | "claude-code"
+        std::string canonicalPath;
+        std::string stableIdentity;
+        std::string sha256;
+        std::string updatedAt;
+    };
+
+    struct AgentSessionRecord
+    {
+        std::string sessionId;
+        std::string projectId;
+        std::string cliKey;
+        std::string state;         // ABSENT | STARTING | IDLE | BUSY | PAUSING | PAUSED | STOPPING | STOPPED | FAILED | UNKNOWN | RETIRED
+        std::uint64_t approvedEpoch{0};
+        std::string pinnedPath;
+        std::string pinnedSha256;
+        std::string cliSessionRef; // CLI's own session ID when observed
+        std::string workspaceRoot;
+        bool stopHold{false};
+        std::string lastError;
+        std::string startedAt;
+        std::string updatedAt;
+    };
+
+    struct ChatTurnRecord
+    {
+        std::string turnId;
+        std::string projectId;
+        std::string contributionId;
+        std::string submissionId;
+        std::uint64_t turnOrdinal{0};
+        std::string writerCli;     // WriterCliForOrdinal(turnOrdinal)
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string state;         // WAITING | COLLECTING_RESPONSES | DRAFTING | REVIEWING | REVISING | COMPLETED | BLOCKED | STOPPED
+        std::string failureReason;
+        int revisionCount{0};
+        std::string createdAt;
+        std::string updatedAt;
+    };
+
+    struct AgentChatResponseRecord
+    {
+        std::string responseId;
+        std::string turnId;
+        std::string projectId;
+        std::string cliKey;
+        std::string sessionId;
+        std::string contextDigest;
+        std::string body;
+        std::string bodyDigest;
+        std::string status;        // ACCEPTED | FAILED | LANGUAGE_BLOCKED
+        std::string errorMessage;
+        std::string createdAt;
+    };
+
+    struct ChatReplyDraftRecord
+    {
+        std::string draftId;
+        std::string turnId;
+        std::string projectId;
+        int revisionNum{0};        // 0 = initial draft, 1 = revised draft
+        std::string writerCli;
+        std::string body;
+        std::string bodyDigest;
+        std::string responseIdsJson;
+        std::string createdAt;
+    };
+
+    struct ChatReplyReviewRecord
+    {
+        std::string reviewId;
+        std::string turnId;
+        std::string draftId;
+        std::string draftDigest;
+        std::string projectId;
+        std::string reviewerCli;
+        std::string disposition;   // APPROVED | BLOCKED
+        std::string concerns;
+        std::string blockingReason;
+        std::string createdAt;
+    };
+
+    struct ConsolidatedChatReplyRecord
+    {
+        std::string replyId;
+        std::string turnId;
+        std::string projectId;
+        std::string contributionId;
+        std::uint64_t turnOrdinal{0};
+        std::string writerCli;
+        std::string finalDraftId;
+        std::string finalDraftDigest;
+        std::string reviewIdsJson;
+        std::string responseIdsJson;
+        std::string body;
+        std::string attribution;
+        std::string detailsText;
+        std::string contextDigest;
+        std::string createdAt;
+    };
+
     enum class ProjectStatusFilter { All = 0, Open = 1, Closed = 2 };
 
     struct CrossProjectRecentProjectsQuery
@@ -651,6 +760,49 @@ namespace mayasaba
 
         // The highest sequence delivered in an ordering scope, for gap detection.
         std::uint64_t LastDeliveredSequence(std::string const& orderingScope);
+
+        // ------------------------------------------------------------------
+        // Three-CLI Pins, Project-Scoped Sessions & Conversational Turns
+        // ------------------------------------------------------------------
+        static std::string WriterCliForOrdinal(std::uint64_t turnOrdinal);
+        void SaveCliPin(CliPinRecord const& pin);
+        void ClearCliPin(std::string const& cliKey);
+        std::vector<CliPinRecord> LoadCliPins();
+
+        void UpsertAgentSession(AgentSessionRecord const& session);
+        std::vector<AgentSessionRecord> LoadAgentSessions(std::string const& projectId);
+        void SetProjectStopHold(std::string const& projectId, bool stopHold,
+                                std::string const& sessionStateOnHold = "STOPPED",
+                                std::string const& reason = "");
+        std::size_t ReconcileSessionsOnLaunch();
+
+        ChatTurnRecord AllocateChatTurn(std::string const& projectId,
+                                        std::string const& contributionId,
+                                        std::string const& submissionId,
+                                        std::uint64_t approvedEpoch,
+                                        std::string const& contextDigest);
+        std::optional<ChatTurnRecord> LoadChatTurnBySubmission(std::string const& submissionId);
+        std::vector<ChatTurnRecord> LoadChatTurns(std::string const& projectId);
+        void UpdateChatTurnState(std::string const& turnId,
+                                 std::string const& newState,
+                                 std::string const& failureReason = "",
+                                 int revisionCount = -1);
+
+        void SaveAgentChatResponse(AgentChatResponseRecord const& response,
+                                   std::vector<std::string> const& allowedTokens = {});
+        std::vector<AgentChatResponseRecord> LoadAgentChatResponses(std::string const& turnId);
+
+        void SaveChatReplyDraft(ChatReplyDraftRecord const& draft,
+                                std::vector<std::string> const& allowedTokens = {});
+        std::vector<ChatReplyDraftRecord> LoadChatReplyDrafts(std::string const& turnId);
+
+        void SaveChatReplyReview(ChatReplyReviewRecord const& review,
+                                 std::vector<std::string> const& allowedTokens = {});
+        std::vector<ChatReplyReviewRecord> LoadChatReplyReviews(std::string const& draftId);
+
+        ConsolidatedChatReplyRecord FinalizeConsolidatedReply(std::string const& turnId,
+                                                              std::vector<std::string> const& allowedTokens = {});
+        std::vector<ConsolidatedChatReplyRecord> LoadConsolidatedReplies(std::string const& projectId);
 
 
         // Testing hooks for race and concurrency verification

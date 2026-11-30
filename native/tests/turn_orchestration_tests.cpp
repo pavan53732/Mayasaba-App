@@ -1,0 +1,424 @@
+#include "CliAdapters.h"
+#include "TurnOrchestrator.h"
+#include "AgentGateway.h"
+#include "ExecutionKernel.h"
+#include "Sha256Hex.h"
+#include "Storage.h"
+
+#include <windows.h>
+
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace mayasaba;
+
+namespace
+{
+    void Require(bool cond, char const* msg)
+    {
+        if (!cond)
+        {
+            std::cerr << "FAIL: " << msg << "\n";
+            std::exit(1);
+        }
+    }
+
+    std::wstring ExeDirectory()
+    {
+        wchar_t buf[MAX_PATH]{};
+        DWORD const len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        Require(len > 0 && len < MAX_PATH, "GetModuleFileNameW failed");
+        return fs::path(std::wstring(buf, len)).parent_path().wstring();
+    }
+
+    fs::path MakeTempDir(std::wstring const& tag)
+    {
+        wchar_t tmp[MAX_PATH]{};
+        DWORD const len = GetTempPathW(MAX_PATH, tmp);
+        Require(len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        fs::path dir = fs::path(std::wstring(tmp, len)) /
+            (L"mayasaba_orch_" + tag + L"_" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        Require(!ec, "Failed to create temp directory");
+        return dir;
+    }
+
+    struct ScopedDirCleanup
+    {
+        fs::path path;
+        ~ScopedDirCleanup()
+        {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    };
+
+    struct ScopedEnvVar
+    {
+        std::string name;
+        ScopedEnvVar(std::string n, std::string const& v) : name(std::move(n))
+        {
+            SetEnvironmentVariableA(name.c_str(), v.c_str());
+        }
+        ~ScopedEnvVar()
+        {
+            SetEnvironmentVariableA(name.c_str(), nullptr);
+        }
+    };
+
+    std::string Utf8(std::wstring const& w)
+    {
+        if (w.empty()) return {};
+        int const n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        std::string out(static_cast<std::size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+        return out;
+    }
+
+    Contribution PersistUserMessage(Storage& store, std::string const& projectId, std::string const& subId, std::string const& text)
+    {
+        std::string const staged = store.StageSubmission(projectId, subId, text);
+        SaveContributionDetail detail;
+        auto const disp = store.SaveContribution(projectId, staged, text, {}, detail);
+        Require(disp == SaveDisposition::Saved, "SaveContribution must succeed");
+        ContributionsQuery q;
+        q.projectId = projectId;
+        q.limit = 50;
+        auto const page = store.ContributionsPaged(q);
+        for (auto const& c : page.items)
+        {
+            if (c.submissionId == staged) return c;
+        }
+        Require(false, "Saved contribution not found in ContributionsPaged");
+        return {};
+    }
+}
+
+int wmain()
+try
+{
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+    std::cout << "Mayasaba Layer 4 Adapters & TurnOrchestrator Verification\n";
+
+    fs::path const root = MakeTempDir(L"suite");
+    ScopedDirCleanup cleanup{ root };
+
+    fs::path const mockSrc = fs::path(ExeDirectory()) / L"mock_cli.exe";
+    Require(fs::exists(mockSrc), "mock_cli.exe must be built alongside turn_orchestration_tests.exe");
+
+    fs::path const cliDir = root / L"clis";
+    fs::path const projDir = root / L"workspace_a";
+    fs::path const escapeDir = root / L"outside_dir";
+    fs::create_directories(cliDir);
+    fs::create_directories(projDir);
+    fs::create_directories(escapeDir);
+
+    fs::path const hermesExe = cliDir / L"hermes_ctrl.exe";
+    fs::path const kiloExe = cliDir / L"kilo_ctrl.exe";
+    fs::path const claudeExe = cliDir / L"claude_ctrl.exe";
+    fs::copy_file(mockSrc, hermesExe, fs::copy_options::overwrite_existing);
+    fs::copy_file(mockSrc, kiloExe, fs::copy_options::overwrite_existing);
+    fs::copy_file(mockSrc, claudeExe, fs::copy_options::overwrite_existing);
+
+    // ------------------------------------------------------------------
+    // T-1: Session admission, SHA verification, confinement & switch guard
+    // ------------------------------------------------------------------
+    auto detH = gateway::Detect(gateway::Cli::Hermes, hermesExe.wstring());
+    auto detK = gateway::Detect(gateway::Cli::KiloCode, kiloExe.wstring());
+    auto detC = gateway::Detect(gateway::Cli::ClaudeCode, claudeExe.wstring());
+    Require(detH.readiness == gateway::Readiness::Ready && detH.pinned.has_value(), "Hermes harness READY");
+    Require(detK.readiness == gateway::Readiness::Ready && detK.pinned.has_value(), "Kilo harness READY");
+    Require(detC.readiness == gateway::Readiness::Ready && detC.pinned.has_value(), "Claude harness READY");
+
+    auto okAdm = adapters::VerifySessionAdmissionAndConfinement(
+        gateway::Cli::Hermes, detH.pinned->canonicalPath, detH.pinned->sha256,
+        projDir.wstring(), projDir.wstring());
+    Require(okAdm.admitted, "Same canonical root must be admitted");
+
+    auto subAdm = adapters::VerifySessionAdmissionAndConfinement(
+        gateway::Cli::KiloCode, detK.pinned->canonicalPath, detK.pinned->sha256,
+        projDir.wstring(), (projDir / L"sub").wstring());
+    Require(!subAdm.admitted, "Non-existent execution subdir fails closed");
+
+    auto escAdm = adapters::VerifySessionAdmissionAndConfinement(
+        gateway::Cli::ClaudeCode, detC.pinned->canonicalPath, detC.pinned->sha256,
+        projDir.wstring(), escapeDir.wstring());
+    Require(!escAdm.admitted, "Execution outside bound project root must be refused");
+
+    auto shaMismatch = adapters::VerifySessionAdmissionAndConfinement(
+        gateway::Cli::Hermes, detH.pinned->canonicalPath, std::string(64, '0'),
+        projDir.wstring(), projDir.wstring());
+    Require(!shaMismatch.admitted, "SHA-256 mismatch must be refused");
+
+    std::cout << "  T-1 Session admission, SHA lock, and directory confinement ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-2: Real native CLI output parsing (Hermes / Kilo / Claude)
+    // ------------------------------------------------------------------
+    {
+        auto hOk = adapters::ParseCliOutput(
+            gateway::Cli::Hermes,
+            "{\"type\":\"assistant\",\"session_id\":\"s1\",\"text\":\"Hello\nworld\"}\n"
+            "{\"type\":\"result\",\"session_id\":\"s1\",\"exit_code\":0,\"text\":\"Final Hermes English reply.\"}",
+            "", 0);
+        Require(hOk.ok && hOk.responseText == "Final Hermes English reply." && hOk.observedSessionRef == "s1",
+            "Hermes stream-json parse");
+
+        auto hErr = adapters::ParseCliOutput(
+            gateway::Cli::Hermes,
+            "{\"type\":\"result\",\"exit_code\":1,\"error\":\"HTTP 401: Your authentication token is invalid\"}",
+            "", 1);
+        Require(!hErr.ok && hErr.errorMessage.find("401") != std::string::npos,
+            "Hermes error preservation");
+
+        auto kOk = adapters::ParseCliOutput(
+            gateway::Cli::KiloCode,
+            "{\"type\":\"step_start\",\"sessionID\":\"ses_k\"}\n"
+            "{\"type\":\"text\",\"sessionID\":\"ses_k\",\"part\":{\"text\":\"Kilo reply body\"}}",
+            "", 0);
+        Require(kOk.ok && kOk.responseText == "Kilo reply body" && kOk.observedSessionRef == "ses_k",
+            "Kilo JSONL parse");
+
+        auto kErr = adapters::ParseCliOutput(
+            gateway::Cli::KiloCode,
+            "{\"type\":\"error\",\"sessionID\":\"ses_k\",\"error\":{\"data\":{\"message\":\"Failed catalog HTTP 401\"}}}",
+            "", 0);
+        Require(!kErr.ok && kErr.errorMessage.find("401") != std::string::npos,
+            "Kilo error event must override exit 0");
+
+        auto cOk = adapters::ParseCliOutput(
+            gateway::Cli::ClaudeCode,
+            "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"cl_9\",\"result\":\"Claude response\"}",
+            "", 0);
+        Require(cOk.ok && cOk.responseText == "Claude response" && cOk.observedSessionRef == "cl_9",
+            "Claude JSON parse");
+
+        auto cErr = adapters::ParseCliOutput(
+            gateway::Cli::ClaudeCode,
+            "{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 400 Invalid model name\"}",
+            "", 1);
+        Require(!cErr.ok && cErr.errorMessage.find("400") != std::string::npos,
+            "Claude error parse");
+    }
+    std::cout << "  T-2 Native CLI JSON/JSONL error & success parsing ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-3: End-to-end 3 turns -> rotation (Hermes -> Kilo -> Claude), isolation & peer reviews
+    // ------------------------------------------------------------------
+    fs::path const dbPath = root / L"store.db";
+    fs::path const traceLog = root / L"mock_cli_trace.jsonl";
+    ScopedEnvVar traceEnv("MAYASABA_MOCK_CLI_LOG", Utf8(traceLog.wstring()));
+
+    Storage store(dbPath);
+    std::string const projectId = store.BindProject(
+        "00000000-0000-4000-8000-000000000001",
+        "workspace_a",
+        Utf8(projDir.wstring()));
+    Require(!projectId.empty() && store.Project(projectId).has_value(), "BindProject must succeed");
+
+    std::array<std::optional<gateway::Detection>, gateway::kCliCount> detections = { detH, detK, detC };
+    orchestrator::TurnOrchestrator orch(store);
+
+    // Before Start: ExecuteTurn must fail closed and wait for explicit Start
+    Contribution c0 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000101", "First prompt before Start.");
+    auto preStart = orch.ExecuteTurn(projectId, c0, detections);
+    Require(!preStart.completed && preStart.waitingForStart, "Turn before Start must hold");
+
+    auto startOut = orch.ExplicitStart(projectId, detections);
+    Require(startOut.ok && orch.IsProjectStarted(projectId) && startOut.sessions.size() == 3,
+        "ExplicitStart must admit 3 IDLE project-scoped sessions");
+
+    // Turn 0 (Writer: hermes)
+    auto t0 = orch.ExecuteTurn(projectId, c0, detections);
+    if (!t0.completed || !t0.reply.has_value())
+    {
+        std::cerr << "T0 blockedReasonEn=" << t0.blockedReasonEn
+                  << " statusEn=" << t0.statusEn
+                  << " turn.state=" << t0.turn.state
+                  << " turn.failureReason=" << t0.turn.failureReason << "\n";
+    }
+    Require(t0.completed && t0.reply.has_value(), "Turn 0 must finalize");
+    Require(t0.turn.turnOrdinal == 0 && t0.turn.writerCli == "hermes" && t0.reply->writerCli == "hermes",
+        "Turn 0 rotating writer must be hermes");
+
+    // Verify zero cross-disclosure on Turn 0's first 3 lines of trace log
+    {
+        std::ifstream tf(traceLog);
+        std::string line;
+        int respCount = 0;
+        while (std::getline(tf, line))
+        {
+            if (line.find("You are answering independently inside Mayasaba") != std::string::npos)
+            {
+                Require(line.find("===") == std::string::npos,
+                    "Isolated response prompt must not contain other agents' replies");
+                ++respCount;
+            }
+        }
+        Require(respCount == 3, "Turn 0 must run 3 isolated response invocations");
+    }
+
+    // Turn 1 (Writer: kilo-code)
+    Contribution c1 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000102", "Second prompt checking writer rotation.");
+    auto t1 = orch.ExecuteTurn(projectId, c1, detections);
+    Require(t1.completed && t1.turn.turnOrdinal == 1 && t1.turn.writerCli == "kilo-code" && t1.reply->writerCli == "kilo-code",
+        "Turn 1 rotating writer must be kilo-code");
+
+    // Turn 2 (Writer: claude-code)
+    Contribution c2 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000103", "Third prompt checking third writer slot.");
+    auto t2 = orch.ExecuteTurn(projectId, c2, detections);
+    Require(t2.completed && t2.turn.turnOrdinal == 2 && t2.turn.writerCli == "claude-code" && t2.reply->writerCli == "claude-code",
+        "Turn 2 rotating writer must be claude-code");
+    Require(store.LoadConsolidatedReplies(projectId).size() == 3, "Exactly 3 durable consolidated replies stored");
+
+    std::cout << "  T-3 Three-turn rotation (Hermes -> Kilo -> Claude), isolation, & dual review ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-4: Peer review BLOCK rev 0 -> full feedback routed -> rev 1 APPROVED
+    // ------------------------------------------------------------------
+    Contribution c3 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000104",
+        "Check revision flow TRIGGER_BLOCK_REV0 cleanly.");
+    auto t3 = orch.ExecuteTurn(projectId, c3, detections);
+    if (!t3.completed || !t3.reply.has_value())
+    {
+        std::cerr << "T3 blockedReasonEn=" << t3.blockedReasonEn << " state=" << t3.turn.state << "\n";
+    }
+    Require(t3.completed && t3.reply.has_value(), "Revision 1 turn must succeed after peer approval");
+    Require(t3.turn.turnOrdinal == 3 && t3.turn.writerCli == "hermes" && t3.turn.revisionCount == 1,
+        "Turn 3 must rotate back to hermes and record revisionCount=1");
+    auto drafts3 = store.LoadChatReplyDrafts(t3.turn.turnId);
+    Require(drafts3.size() == 2, "Must record rev 0 and rev 1 drafts");
+    Require(t3.reply->finalDraftId == drafts3[1].draftId && t3.reply->finalDraftDigest == drafts3[1].bodyDigest,
+        "Final reply must bind strictly to revision 1 draft digest");
+
+    std::cout << "  T-4 Peer review BLOCK on rev 0 -> writer revision -> rev 1 approval ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-5: English-only fail-closed gate (no partial/2-agent fallback)
+    // ------------------------------------------------------------------
+    Contribution c4 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000105",
+        "Check language gate TRIGGER_NON_ENGLISH rejection.");
+    auto t4 = orch.ExecuteTurn(projectId, c4, detections);
+    Require(!t4.completed && t4.turn.state == "BLOCKED", "Non-English agent output must BLOCK turn");
+    Require(store.LoadChatReplyDrafts(t4.turn.turnId).empty(), "Language-blocked turn must not produce consolidated draft");
+    auto res4 = store.LoadAgentChatResponses(t4.turn.turnId);
+    bool sawLangBlocked = false;
+    for (auto const& r : res4) if (r.status == "LANGUAGE_BLOCKED") sawLangBlocked = true;
+    Require(sawLangBlocked, "Language-blocked status must be durably recorded");
+
+    std::cout << "  T-5 Fail-closed English language gate without fallback ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-6: Explicit Stop immediate tree cancellation & Restart recovery
+    // ------------------------------------------------------------------
+    Contribution c5 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000106",
+        "Check immediate Stop TRIGGER_HANG cancellation.");
+    orchestrator::TurnOutcome hangOut;
+    std::thread worker([&]() {
+        hangOut = orch.ExecuteTurn(projectId, c5, detections);
+    });
+    // Wait briefly until child process registers in activeProcesses_
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    auto const stopStart = std::chrono::steady_clock::now();
+    auto stopOut = orch.ExplicitStop(projectId);
+    worker.join();
+    auto const stopElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stopStart).count();
+
+    Require(stopOut.ok && stopOut.cancelledTrees >= 1, "ExplicitStop must cancel active child tree");
+    Require(hangOut.stopped && !hangOut.completed, "Stopped turn must not finalize");
+    Require(!orch.IsProjectStarted(projectId), "Project Start permission must be revoked on Stop");
+    {
+        auto const postStopSessions = store.LoadAgentSessions(projectId);
+        Require(postStopSessions.size() == 3, "3 sessions recorded after Stop");
+        for (auto const& s : postStopSessions)
+        {
+            Require(s.stopHold && s.state == "STOPPED", "All sessions must retain stopHold=true and STOPPED after cancelled turn");
+        }
+    }
+    Require(stopElapsedMs < 5000, "Stop must terminate child promptly without waiting for hang timeout");
+
+    // Simulate app restart via second TurnOrchestrator instance & ReconcileOnLaunch
+    orchestrator::TurnOrchestrator orchRestarted(store);
+    orchRestarted.ReconcileOnLaunch();
+    Require(!orchRestarted.IsProjectStarted(projectId), "Restarted instance must not retain Start permission");
+    Contribution c6 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000107", "After restart before Start.");
+    auto postRestartHold = orchRestarted.ExecuteTurn(projectId, c6, detections);
+    Require(!postRestartHold.completed && postRestartHold.waitingForStart,
+        "After Stop/restart, turns wait for fresh ExplicitStart");
+
+    auto reStart = orchRestarted.ExplicitStart(projectId, detections);
+    Require(reStart.ok && orchRestarted.IsProjectStarted(projectId), "Fresh ExplicitStart must succeed after restart");
+    auto c6Done = orchRestarted.ExecuteTurn(projectId, c6, detections);
+    Require(c6Done.completed, "Turn completes cleanly after fresh Start");
+
+    std::cout << "  T-6 Immediate Stop cancellation (" << stopElapsedMs << "ms) & restart recovery ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-7: Live machine CLI readiness & authentic diagnostic observation
+    // ------------------------------------------------------------------
+    auto liveH = gateway::Detect(gateway::Cli::Hermes, L"");
+    auto liveK = gateway::Detect(gateway::Cli::KiloCode, L"");
+    auto liveC = gateway::Detect(gateway::Cli::ClaudeCode, L"");
+    std::cout << "  NOTE live-CLI Hermes: " << Utf8(std::wstring(gateway::ReadinessText(liveH.readiness)))
+              << " (" << Utf8(liveH.reason) << ")\n";
+    std::cout << "  NOTE live-CLI Kilo Code: " << Utf8(std::wstring(gateway::ReadinessText(liveK.readiness)))
+              << " (" << Utf8(liveK.reason) << ")\n";
+    std::cout << "  NOTE live-CLI Claude Code: " << Utf8(std::wstring(gateway::ReadinessText(liveC.readiness)))
+              << " (" << Utf8(liveC.reason) << ")\n";
+
+    if (liveH.readiness == gateway::Readiness::Ready && liveH.pinned)
+    {
+        adapters::InvocationRequest req;
+        req.cli = gateway::Cli::Hermes;
+        req.executablePath = liveH.pinned->canonicalPath;
+        req.expectedSha256 = liveH.pinned->sha256;
+        req.projectRoot = projDir.wstring();
+        req.executionDirectory = projDir.wstring();
+        req.projectId = projectId;
+        req.prompt = "Respond with one word: READY";
+        req.wallClock = std::chrono::milliseconds(15000);
+        auto res = adapters::InvokeHeadlessTurn(req);
+        std::cout << "  NOTE live-Hermes headless invoke ok=" << (res.ok ? 1 : 0)
+                  << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+    }
+    if (liveK.readiness == gateway::Readiness::Ready && liveK.pinned)
+    {
+        adapters::InvocationRequest req;
+        req.cli = gateway::Cli::KiloCode;
+        req.executablePath = liveK.pinned->canonicalPath;
+        req.expectedSha256 = liveK.pinned->sha256;
+        req.projectRoot = projDir.wstring();
+        req.executionDirectory = projDir.wstring();
+        req.projectId = projectId;
+        req.prompt = "Respond with one word: READY";
+        req.wallClock = std::chrono::milliseconds(15000);
+        auto res = adapters::InvokeHeadlessTurn(req);
+        std::cout << "  NOTE live-Kilo headless invoke ok=" << (res.ok ? 1 : 0)
+                  << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+    }
+    std::array<std::optional<gateway::Detection>, gateway::kCliCount> liveDets = { liveH, liveK, liveC };
+    auto liveStart = orchRestarted.ExplicitStart(projectId, liveDets);
+    Require(!liveStart.ok, "Live Start must refuse when Claude is unpinned D-11 tie or any CLI is unauthenticated/unselected");
+    std::cout << "  T-7 Live machine CLI D-11 admission gate ... PASS (" << liveStart.failureReasonEn << ")\n";
+
+    std::cout << "\nALL TURN ORCHESTRATION CHECKS PASSED.\n";
+    return 0;
+}
+catch (std::exception const& e)
+{
+    std::cerr << "UNHANDLED EXCEPTION: " << e.what() << "\n";
+    return 1;
+}

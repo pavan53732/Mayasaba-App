@@ -18,6 +18,8 @@
 #include <cwctype>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <sstream>
 #include <unordered_set>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -216,6 +218,7 @@ namespace winrt::Mayasaba::implementation
         {
             if (auto const self = detailWeak.get())
             {
+                self->UiTraceEvent("details-toggle", "id=" + identity + " open=" + std::to_string(open ? 1 : 0));
                 if (identity.rfind("condition:", 0) == 0)
                 {
                     self->conditionDetailsOpen_ = open;
@@ -394,12 +397,26 @@ namespace winrt::Mayasaba::implementation
         auto keepAlive = get_strong();
         auto uiQueue = DispatcherQueue();
         std::unique_ptr<mayasaba::Storage> store;
+        std::vector<mayasaba::CliPinRecord> savedPins;
+        std::string withholdEnv;
+        {
+            char buf[256]{};
+            DWORD const len = GetEnvironmentVariableA("MAYASABA_TEST_WITHHOLD_RECEIPT_ONCE", buf, static_cast<DWORD>(sizeof(buf)));
+            if (len > 0 && len < sizeof(buf))
+            {
+                withholdEnv.assign(buf, len);
+            }
+        }
         bool hasProjects = false;
         std::string error;
         try
         {
             co_await selectorQueue_.Background();
             store = std::make_unique<mayasaba::Storage>(mayasaba::Storage::DefaultFile());
+            // Reconcile any prior crashed/closed run's active session rows so a fresh
+            // launch never auto-resumes unconfirmed Start permission or sessions.
+            store->ReconcileSessionsOnLaunch();
+            savedPins = store->LoadCliPins();
             // 2026-10-18: the Screen 2 pre-binding composer was removed at the user's direction, so no UI
             // path can write, display or transfer a pre-binding draft. A draft written by an OLDER build
             // is still the user's text and must never be deleted by startup. It is only read here; the
@@ -414,6 +431,24 @@ namespace winrt::Mayasaba::implementation
         if (windowClosed_) co_return;
         if (!error.empty()) { ShowFolder(SelectorContext::Startup); RetryStoreButton().Visibility(Visibility::Visible); ShowNotice(L"Store initialization blocked: " + Utf16(error) + L". Retry opening the store or Exit; no empty-list result is claimed.", true); co_return; }
         storage_ = std::move(store);
+        {
+            std::lock_guard lk(testHookMutex_);
+            oneShotWithholdReceiptMatch_ = std::move(withholdEnv);
+        }
+        for (int i = 0; i < mayasaba::gateway::kCliCount; ++i)
+        {
+            std::string const key = mayasaba::gateway::CliKey(static_cast<mayasaba::gateway::Cli>(i));
+            for (auto const& pin : savedPins)
+            {
+                if (pin.cliKey == key && !pin.canonicalPath.empty())
+                {
+                    readinessPinnedPath_[static_cast<std::size_t>(i)] = Utf16(pin.canonicalPath);
+                    break;
+                }
+            }
+        }
+        orchestrator_ = std::make_unique<mayasaba::orchestrator::TurnOrchestrator>(*storage_);
+        orchestrator_->ReconcileOnLaunch();
         storage_->SetMaintenanceCancellation([weak = get_weak()]() {
             if (auto self = weak.get())
             {
@@ -943,6 +978,8 @@ namespace winrt::Mayasaba::implementation
         std::optional<mayasaba::ProjectRecord> project;
         std::optional<mayasaba::PendingSubmission> pending;
         mayasaba::ContributionsPage historyPage;
+        std::vector<TurnTimelineBundle> loadedBundles;
+        std::vector<mayasaba::AgentSessionRecord> loadedSessions;
         std::string error;
         try
         {
@@ -953,6 +990,27 @@ namespace winrt::Mayasaba::implementation
             query.projectId = id;
             query.limit = 50;
             historyPage = storage_->ContributionsPaged(query);
+            loadedSessions = storage_->LoadAgentSessions(id);
+            auto const turns = storage_->LoadChatTurns(id);
+            auto const replies = storage_->LoadConsolidatedReplies(id);
+            std::map<std::string, mayasaba::ConsolidatedChatReplyRecord> replyByTurn;
+            for (auto const& r : replies)
+            {
+                replyByTurn[r.turnId] = r;
+            }
+            for (auto const& t : turns)
+            {
+                TurnTimelineBundle bundle;
+                bundle.turn = t;
+                bundle.responses = storage_->LoadAgentChatResponses(t.turnId);
+                bundle.drafts = storage_->LoadChatReplyDrafts(t.turnId);
+                bundle.reviews = storage_->LoadChatReplyReviews(t.turnId);
+                if (auto it = replyByTurn.find(t.turnId); it != replyByTurn.end())
+                {
+                    bundle.reply = it->second;
+                }
+                loadedBundles.push_back(std::move(bundle));
+            }
         }
         catch (std::exception const& e) { error = e.what(); }
         if (!co_await resume_foreground(uiQueue)) co_return;
@@ -987,6 +1045,8 @@ namespace winrt::Mayasaba::implementation
             history.push_back(std::move(item));
         }
         historyCache_ = std::move(history);
+        turnBundles_ = std::move(loadedBundles);
+        sessionCache_ = std::move(loadedSessions);
 
         historyOldestRowId_ = historyPage.oldestRowId;
         historyHasMore_ = historyPage.hasMore;
@@ -998,6 +1058,7 @@ namespace winrt::Mayasaba::implementation
         historyIsNewestWindow_ = true;
 
         draftTimer_.Stop();
+        ++draftGeneration_;
         motion_.CancelAll();
         bool const chatAlreadyVisible = ChatScreen().Visibility() == Visibility::Visible;
         SetVisible(WelcomeScreen(), false);
@@ -1013,10 +1074,16 @@ namespace winrt::Mayasaba::implementation
         ToolTipService::SetToolTip(ProjectPathLabel(), box_value(Utf16(project->canonicalPath)));
         Automation::AutomationProperties::SetName(ProjectPathLabel(),
             hstring{L"Canonical project path: "} + Utf16(project->canonicalPath));
-        ProjectCondition().Text(project->closed ?
-            L"CLOSED · Explicit Reopen Project required" : L"Bound · No working CLI session admitted");
+        bool const started = orchestrator_ && orchestrator_->IsProjectStarted(id);
+        ProjectCondition().Text(project->closed
+            ? L"CLOSED · Explicit Reopen Project required"
+            : (started
+                ? (turnRunInFlight_.load()
+                    ? L"Started · Running three-CLI turn"
+                    : L"Started · Three project-scoped CLIs idle")
+                : L"Bound · Explicit Start required for three-CLI sessions"));
         ReopenButton().Visibility(project->closed ? Visibility::Visible : Visibility::Collapsed);
-        StartButton().IsEnabled(!project->closed);
+        StartButton().IsEnabled(!project->closed && !startInFlight_);
         PauseButton().IsEnabled(!project->closed);
         StopButton().IsEnabled(!project->closed);
         pendingAttemptId_ = pending ? pending->id : "";
@@ -1660,13 +1727,158 @@ namespace winrt::Mayasaba::implementation
             item, item.createdAt.empty() ? std::string{} : LocalStamp(item.createdAt));
     }
 
+    namespace
+    {
+        std::string CliDisplayNameUtf8(std::string const& key)
+        {
+            if (key == "hermes") return "Hermes Agent CLI";
+            if (key == "kilo-code") return "Kilo Code CLI";
+            if (key == "claude-code") return "Claude Code CLI";
+            return key;
+        }
+
+        std::string BuildTurnDetailsMarkdown(MainWindow::TurnTimelineBundle const& bundle)
+        {
+            std::ostringstream md;
+            md << "### Turn Metadata\n"
+               << "- **Turn ordinal:** #" << bundle.turn.turnOrdinal << "\n"
+               << "- **State:** " << bundle.turn.state << "\n"
+               << "- **Assigned rotating writer:** " << CliDisplayNameUtf8(bundle.turn.writerCli) << "\n"
+               << "- **Context digest:** `" << (bundle.turn.contextDigest.size() > 16 ? bundle.turn.contextDigest.substr(0, 16) : bundle.turn.contextDigest) << "`\n";
+            if (bundle.reply)
+            {
+                md << "- **Revisions executed:** " << bundle.turn.revisionCount << "\n"
+                   << "- **Exact final draft SHA-256:** `" << bundle.reply->finalDraftDigest << "`\n";
+            }
+            if (!bundle.turn.failureReason.empty())
+            {
+                md << "- **Blocker / Stop note:** " << bundle.turn.failureReason << "\n";
+            }
+
+            if (!bundle.responses.empty())
+            {
+                md << "\n### Three Independent Responses (Pre-Disclosure Isolated)\n";
+                for (auto const& r : bundle.responses)
+                {
+                    md << "#### " << CliDisplayNameUtf8(r.cliKey) << " (" << r.status;
+                    if (!r.sessionId.empty())
+                    {
+                        md << ", session `" << r.sessionId.substr(0, r.sessionId.size() > 8 ? 8 : r.sessionId.size()) << "`";
+                    }
+                    md << ")\n";
+                    if (!r.body.empty())
+                    {
+                        md << r.body << "\n\n";
+                    }
+                    else if (!r.errorMessage.empty())
+                    {
+                        md << "_Error:_ " << r.errorMessage << "\n\n";
+                    }
+                }
+            }
+
+            if (!bundle.reviews.empty())
+            {
+                std::map<std::string, int> revByDraftId;
+                for (auto const& d : bundle.drafts)
+                {
+                    revByDraftId[d.draftId] = d.revisionNum;
+                }
+                md << "\n### Peer Reviews (Bound to Exact Draft Digest)\n";
+                for (auto const& rev : bundle.reviews)
+                {
+                    int const revNum = revByDraftId.count(rev.draftId) ? revByDraftId.at(rev.draftId) : 0;
+                    md << "- **Revision " << revNum << " — " << CliDisplayNameUtf8(rev.reviewerCli)
+                       << ":** `" << rev.disposition << "` on digest `"
+                       << (rev.draftDigest.size() > 12 ? rev.draftDigest.substr(0, 12) : rev.draftDigest) << "`";
+                    if (!rev.concerns.empty()) md << " — " << rev.concerns;
+                    if (!rev.blockingReason.empty()) md << " (Block: " << rev.blockingReason << ")";
+                    md << "\n";
+                }
+            }
+            return md.str();
+        }
+    }
+
+    std::string MainWindow::ComputeTurnRenderSignature() const
+    {
+        std::ostringstream sig;
+        sig << (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_) ? "S1|" : "S0|")
+            << (turnRunInFlight_.load() ? "R1|" : "R0|")
+            << turnBundles_.size();
+        for (auto const& b : turnBundles_)
+        {
+            sig << "|" << b.turn.turnId << ":" << b.turn.state
+                << ":" << b.responses.size() << ":" << b.drafts.size() << ":" << b.reviews.size()
+                << ":" << (b.reply ? b.reply->replyId : std::string{"none"});
+        }
+        return sig.str();
+    }
+
     std::vector<mayasaba::ui::TimelineEntry> MainWindow::ProjectHistoryEntries() const
     {
+        std::map<std::string, TurnTimelineBundle const*> bundleBySubmission;
+        for (auto const& b : turnBundles_)
+        {
+            bundleBySubmission[b.turn.submissionId] = &b;
+        }
+
         std::vector<mayasaba::ui::TimelineEntry> entries;
-        entries.reserve(historyCache_.size());
+        entries.reserve(historyCache_.size() * 2);
         for (auto const& item : historyCache_)
         {
             entries.push_back(ContributionEntry(item));
+            auto const it = bundleBySubmission.find(item.submissionId);
+            if (it == bundleBySubmission.end()) continue;
+
+            TurnTimelineBundle const& b = *it->second;
+            if (b.reply)
+            {
+                mayasaba::ui::TimelineEntry rep{};
+                rep.kind = mayasaba::ui::EntryKind::AgentReply;
+                rep.silentInsert = true;
+                rep.identity = "reply:" + b.reply->replyId;
+                rep.state = mayasaba::ui::EntryState::Certified;
+                rep.title = "Mayasaba · Three-Perspective Reply";
+                rep.body = b.reply->body;
+                rep.timestamp = b.reply->createdAt.empty() ? std::string{} : LocalStamp(b.reply->createdAt);
+                std::string const digestShort = b.reply->finalDraftDigest.size() > 12
+                    ? b.reply->finalDraftDigest.substr(0, 12)
+                    : b.reply->finalDraftDigest;
+                rep.attribution = !b.reply->attribution.empty()
+                    ? b.reply->attribution
+                    : ("Writer: " + CliDisplayNameUtf8(b.reply->writerCli) +
+                       " (turn #" + std::to_string(b.turn.turnOrdinal) + ") · Both peer reviews APPROVED · Draft SHA-256 " + digestShort);
+                rep.detailsAvailable = true;
+                rep.details = BuildTurnDetailsMarkdown(b);
+                entries.push_back(std::move(rep));
+            }
+            else if (b.turn.state != "WAITING")
+            {
+                mayasaba::ui::TimelineEntry card{};
+                card.kind = (b.turn.state == "BLOCKED")
+                    ? mayasaba::ui::EntryKind::BlockedCard
+                    : mayasaba::ui::EntryKind::TurnProgress;
+                card.silentInsert = true;
+                card.identity = "turn:" + b.turn.turnId;
+                if (b.turn.state == "BLOCKED") card.state = mayasaba::ui::EntryState::Blocked;
+                else if (b.turn.state == "STOPPED") card.state = mayasaba::ui::EntryState::Stopped;
+                else card.state = mayasaba::ui::EntryState::Running;
+                card.title = "Turn #" + std::to_string(b.turn.turnOrdinal) + " · " + b.turn.state;
+                card.consequence = !b.turn.failureReason.empty()
+                    ? b.turn.failureReason
+                    : "Executing bounded three-agent turn pipeline with isolated initial responses.";
+                card.operation = "Rotating writer: " + CliDisplayNameUtf8(b.turn.writerCli) +
+                    " · State: " + b.turn.state;
+                card.nextAction = (b.turn.state == "STOPPED")
+                    ? "Sessions stopped by user. Press Start when ready to admit fresh project-scoped sessions."
+                    : (b.turn.state == "BLOCKED"
+                        ? "Inspect details for exact CLI / peer review blocker, fix external CLI auth or configuration, then press Start or retry."
+                        : "Waiting for all three CLI stages to finish.");
+                card.detailsAvailable = true;
+                card.details = BuildTurnDetailsMarkdown(b);
+                entries.push_back(std::move(card));
+            }
         }
         return entries;
     }
@@ -1697,32 +1909,43 @@ namespace winrt::Mayasaba::implementation
             entry.operation = "pending submission · " + pendingAttemptId_;
             entry.nextAction = "Use Reconcile Send to resolve the same submission identity. A blind retry is not offered.";
         }
+        else if (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_))
+        {
+            if (turnRunInFlight_.load())
+            {
+                entry.state = mayasaba::ui::EntryState::Running;
+                entry.title = "Sessions started · processing three-CLI turn";
+                entry.consequence = "All three project-scoped CLI sessions are executing isolated turn stages. No reply is presented until both peer reviews approve the exact final draft digest.";
+                entry.operation = "TurnOrchestrator · isolated responses -> rotating writer -> dual peer reviews";
+                entry.nextAction = "Use Stop at any time to terminate running CLI process trees immediately.";
+            }
+            else
+            {
+                entry.state = mayasaba::ui::EntryState::Informational;
+                entry.title = "Sessions started · all three project-scoped CLIs idle";
+                entry.consequence = "Hermes Agent CLI, Kilo Code CLI and Claude Code CLI passed admission and project-root confinement for this application run.";
+                entry.operation = "AgentSession · Hermes IDLE · Kilo Code IDLE · Claude Code IDLE";
+                entry.nextAction = "Send a message to trigger three independent responses, deterministic rotating writer, and peer-reviewed consolidation.";
+            }
+        }
         else
         {
             entry.state = mayasaba::ui::EntryState::Waiting;
-            entry.title = "Saved only · agent replies are unavailable in this build";
-            entry.consequence = "Each message above is durably saved. No three-CLI reply, peer review, work authorization or completion is claimed.";
-            entry.operation = "owner interfaces not implemented · MCF-v2 dispatch, CLI adapters, three-agent turn finalization";
-            entry.nextAction = "Send, drafts, history and project switching remain available.";
+            entry.title = "Saved only · explicit Start required for CLI sessions";
+            entry.consequence = "Each message above is durably saved. No working CLI sessions are running until you click Start for this project and application run.";
+            entry.operation = "controller admission ready · awaiting explicit Start";
+            entry.nextAction = "Verify CLI readiness in the header, then press Start to admit all three project-scoped sessions.";
         }
 
         entry.detailsAvailable = true;
         entry.details =
             "### What exists\n"
-            "- The contribution is durably saved under its immutable submission identity.\n"
-            "- Project identity, drafts, closure state and history are persisted locally.\n"
-            "- CLI detection: each of the three CLIs is discovered on this PC, identified by\n"
-            "  canonical path, stable file identity, SHA-256 and signer observation, and asked\n"
-            "  one bounded `--version` question through the controller-owned kernel.\n\n"
-            "### What does not exist in this build\n"
-            "- Any CLI adapter: no native protocol is translated, so no session exists.\n"
-            "- Safe session admission, per-operation confinement and effect cessation proof.\n"
-            "- Three independent responses, the rotating writer, both peer reviews and turn finalization.\n"
-            "- Work authorization, task leasing, validation and publication.\n\n"
-            "### Consequence\n"
-            "Start is blocked by design rather than simulated. No fixture, mock or placeholder "
-            "reply is ever presented as an agent record, and no progress percentage is invented "
-            "where no measured denominator exists.\n\n"
+            "- Contributions, drafts, closure state and attachments are durably persisted under immutable submission identities.\n"
+            "- CLI detection probes Hermes Agent CLI, Kilo Code CLI and Claude Code CLI by canonical path, SHA-256 and bounded `--version`.\n"
+            "- Layer 4 CLI adapters and TurnOrchestrator enforce explicit per-run Start, Stop cancellation, directory confinement, isolated responses, rotating writer (`ordinal % 3`), exact-digest dual peer reviews and English-only validation.\n\n"
+            "### Current operational boundary\n"
+            "- Sessions run only after explicit Start in this app run (relaunch or Stop requires a fresh Start).\n"
+            "- Council rounds, task leasing, validation and publication remain outside this conversational turn slice.\n\n"
             "### Authority\n"
             "Controller-owned status. This card is not an agent reply and is not a completion claim.";
         return entry;
@@ -1735,6 +1958,10 @@ namespace winrt::Mayasaba::implementation
     {
         if (projectClosed_) return 0;
         if (!pendingAttemptId_.empty()) return 1;
+        if (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_))
+        {
+            return turnRunInFlight_.load() ? 3 : 4;
+        }
         return 2;
     }
 
@@ -1742,7 +1969,10 @@ namespace winrt::Mayasaba::implementation
     // transition; only newly appended conversation receives the insertion motion.
     void MainWindow::RenderHistory(bool dockTransition)
     {
-        bool const rebuild = (activeProject_ != renderedProject_) || (historyCache_.size() < renderedCount_);
+        std::string const currentTurnSig = ComputeTurnRenderSignature();
+        bool const rebuild = (activeProject_ != renderedProject_) ||
+                             (historyCache_.size() < renderedCount_) ||
+                             (currentTurnSig != renderedTurnSignature_);
         UiTraceEvent(rebuild ? "render-rebuild" : "render-increment",
             "cache=" + std::to_string(historyCache_.size()) +
             " rendered=" + std::to_string(renderedCount_) +
@@ -1772,6 +2002,7 @@ namespace winrt::Mayasaba::implementation
             timeline_->ReplaceAll(std::move(entries));
             renderedProject_ = activeProject_;
             renderedCount_ = historyCache_.size();
+            renderedTurnSignature_ = currentTurnSig;
             following_ = true;
             unseen_ = 0;
         }
@@ -1892,6 +2123,13 @@ namespace winrt::Mayasaba::implementation
             if (EmptyChatHero() && EmptyChatHero().Visibility() == Visibility::Visible)
             {
                 conversationContent += EmptyChatHero().ActualHeight();
+            }
+            else if (HistoryScroller() && HistoryScroller().Visibility() == Visibility::Visible)
+            {
+                // Preserve a readable timeline band when Chat is populated so two stacked
+                // CLI problem cards cannot squeeze HistoryScroller down to ~20 DIPs.
+                double const timelineFloor = std::min(220.0, std::max(80.0, chatHeight * 0.35));
+                conversationContent += timelineFloor;
             }
             auto const allocation = mayasaba::ui::AllocateHeaderLayout(
                 chatHeight, headerHeight,
@@ -2665,6 +2903,7 @@ namespace winrt::Mayasaba::implementation
 
     winrt::fire_and_forget MainWindow::LocateCli(int cliIndex)
     {
+        auto alive = get_strong();
         if (windowClosed_ || cliIndex < 0 || cliIndex >= mayasaba::gateway::kCliCount) co_return;
         if (pickerOpen_) co_return;
 
@@ -2712,6 +2951,27 @@ namespace winrt::Mayasaba::implementation
         readinessPinnedPath_[static_cast<std::size_t>(cliIndex)] = chosen.Path().c_str();
         ShowNotice(hstring{ L"Selected " + name + L": " + std::wstring{ chosen.Path().c_str() } + L". Probing it now." });
         co_await DetectReadinessAsync();
+        if (!windowClosed_ && storage_)
+        {
+            auto const det = readiness_[static_cast<std::size_t>(cliIndex)];
+            if (det && det->pinned)
+            {
+                mayasaba::CliPinRecord pin;
+                pin.cliKey = mayasaba::gateway::CliKey(cli);
+                pin.canonicalPath = Utf8(det->pinned->canonicalPath);
+                pin.sha256 = det->pinned->sha256;
+                pin.stableIdentity = Utf8(det->pinned->stableIdentity);
+                try
+                {
+                    co_await selectorQueue_.Background();
+                    if (!windowClosed_ && storage_)
+                    {
+                        storage_->SaveCliPin(pin);
+                    }
+                }
+                catch (...) {}
+            }
+        }
     }
 
     // Bounded hero pointer tilt (+/- 4 degrees). It is optional by construction:
@@ -2743,10 +3003,10 @@ namespace winrt::Mayasaba::implementation
 
     void MainWindow::PersistDraft()
     {
-        if (suppressDraft_ || activeProject_.empty() || !storage_) return;
-        SaveProjectDraftAsync(activeProject_, Utf8(ComposerBox().Text().c_str()));
+        if (suppressDraft_ || busy_ || !pendingAttemptId_.empty() || activeProject_.empty() || !storage_) return;
+        SaveProjectDraftAsync(activeProject_, Utf8(ComposerBox().Text().c_str()), draftGeneration_.load());
     }
-    winrt::fire_and_forget MainWindow::SaveProjectDraftAsync(std::string id, std::string text)
+    winrt::fire_and_forget MainWindow::SaveProjectDraftAsync(std::string id, std::string text, uint64_t draftGen)
     {
         auto keepAlive = get_strong();
         auto uiQueue = DispatcherQueue();
@@ -2754,7 +3014,7 @@ namespace winrt::Mayasaba::implementation
         try
         {
             co_await selectorQueue_.Background();
-            if (!storage_->Pending(id)) storage_->SaveDraft(id, text);
+            if (draftGeneration_.load() == draftGen && !storage_->Pending(id)) storage_->SaveDraft(id, text);
         }
         catch (std::exception const& e) { error = e.what(); }
         if (!co_await resume_foreground(uiQueue)) co_return;
@@ -4010,7 +4270,8 @@ namespace winrt::Mayasaba::implementation
 
     void MainWindow::OnDraftChanged(IInspectable const&, TextChangedEventArgs const&)
     {
-        if (suppressDraft_) return;
+        if (suppressDraft_ || busy_ || !pendingAttemptId_.empty()) return;
+        ++draftGeneration_;
         RecordInputEvent();
         UpdateComposerState();
         bool open = storage_ && !activeProject_.empty() && !projectClosed_;
@@ -4090,7 +4351,7 @@ namespace winrt::Mayasaba::implementation
         }
         auto text = Utf8(ComposerBox().Text().c_str());
         if (text.empty() && draftAttachments_.empty()) return;
-        busy_ = true; draftTimer_.Stop(); ComposerBox().IsReadOnly(true); SendButton().IsEnabled(false); AttachButton().IsEnabled(false);
+        busy_ = true; draftTimer_.Stop(); ++draftGeneration_; ComposerBox().IsReadOnly(true); SendButton().IsEnabled(false); AttachButton().IsEnabled(false);
         SubmitAsync(activeProject_, pendingAttemptId_.empty() ? SubmissionId() : pendingAttemptId_, text);
     }
 
@@ -4133,7 +4394,7 @@ namespace winrt::Mayasaba::implementation
 
         // busy_ is set synchronously, so a second click - including a rapid double click -
         // is refused by the admission above instead of starting a second reconciliation.
-        busy_ = true; draftTimer_.Stop(); ComposerBox().IsReadOnly(true); SendButton().IsEnabled(false); AttachButton().IsEnabled(false);
+        busy_ = true; draftTimer_.Stop(); ++draftGeneration_; ComposerBox().IsReadOnly(true); SendButton().IsEnabled(false); AttachButton().IsEnabled(false);
         SubmitAsync(project, pendingAttemptId_, body);
         return ReconcileOutcome::Started;
     }
@@ -4175,11 +4436,44 @@ namespace winrt::Mayasaba::implementation
             co_return;
         }
 
+        bool withheldReceipt = false;
         try
         {
             co_await selectorQueue_.Background();
             submission = storage_->StageSubmission(id, submission, text);
             result = storage_->SaveContribution(id, submission, text, readyRecords, detail);
+            if (result == mayasaba::SaveDisposition::Saved)
+            {
+                std::lock_guard lk(testHookMutex_);
+                if (!oneShotWithholdReceiptMatch_.empty() &&
+                    (oneShotWithholdReceiptMatch_ == "1" ||
+                     submission.rfind(oneShotWithholdReceiptMatch_, 0) == 0))
+                {
+                    oneShotWithholdReceiptMatch_.clear();
+                    withheldReceipt = true;
+                }
+            }
+            if (withheldReceipt)
+            {
+                result = mayasaba::SaveDisposition::Unknown;
+                detail.reasonEn = "Test fault injection: confirmation receipt withheld after durable commit before UI adoption.";
+            }
+            else if ((result == mayasaba::SaveDisposition::Saved || result == mayasaba::SaveDisposition::Duplicate) &&
+                     orchestrator_ && (!text.empty() || !readyRecords.empty()))
+            {
+                mayasaba::ContributionsQuery q;
+                q.projectId = id;
+                q.limit = 5;
+                auto const recent = storage_->ContributionsPaged(q);
+                for (auto const& c : recent.items)
+                {
+                    if (c.submissionId == submission)
+                    {
+                        orchestrator_->EnsureTurnAllocated(id, c);
+                        break;
+                    }
+                }
+            }
         }
         catch (std::exception const& e)
         {
@@ -4202,8 +4496,17 @@ namespace winrt::Mayasaba::implementation
             // moves only on the first one. Failed or uncertain persistence never
             // reaches here, so the recoverable draft stays centred and unacknowledged.
             showChatDockTransition_ = wasFirstContribution;
+            bool const started = orchestrator_ && orchestrator_->IsProjectStarted(id);
             ShowChat();
-            ShowNotice(L"Message durably saved. Agent replies are unavailable in this build; no interpretation, reply or completion is claimed.");
+            if (started)
+            {
+                ShowNotice(L"Message durably saved. Starting bounded three-CLI turn.");
+                RunTurnsForProjectAsync(id, selectorGeneration_.load());
+            }
+            else
+            {
+                ShowNotice(L"Message durably saved. Explicit Start is required before three-CLI sessions run.");
+            }
         }
         else
         {
@@ -4846,23 +5149,271 @@ namespace winrt::Mayasaba::implementation
 
     void MainWindow::OnStart(IInspectable const&, RoutedEventArgs const&)
     {
-        // Start still does not launch working sessions, and the remaining blockers
-        // are named precisely. The previous text said "three native CLI adapters
-        // ... are not implemented", which stopped being true when the Agent Gateway
-        // landed: detection exists. What does not exist is the part that would
-        // make a session safe and useful -- an adapter that translates a native CLI
-        // protocol, session admission, applied context, and a pre-effect
-        // confinement proof. A blocker list that names a missing layer that is
-        // present is the same defect class as a false pass: it cannot be right.
-        ShowNotice(L"START BLOCKED: no CLI adapter translates a native protocol yet, no session "
-                   L"admission or applied context exists, and no pre-effect confinement proof exists. "
-                   L"No processes launched. CLI readiness in the header is an executable-detection "
-                   L"result and does not authorize a session.", true);
+        if (windowClosed_ || !storage_ || !orchestrator_ || activeProject_.empty())
+        {
+            ShowNotice(L"Bind an open project folder before starting CLI sessions.", true);
+            return;
+        }
+        if (projectClosed_)
+        {
+            ShowNotice(L"Project is closed. Use Reopen Project before starting CLI sessions.", true);
+            return;
+        }
+        StartSessionsAsync(activeProject_, selectorGeneration_.load());
     }
+
     void MainWindow::OnPause(IInspectable const&, RoutedEventArgs const&)
-    { ShowNotice(L"No working CLI sessions were started. No external Pause is claimed."); }
+    {
+        ShowNotice(L"Pause is not supported in this build; use Stop to halt active CLI sessions immediately.");
+    }
+
     void MainWindow::OnStop(IInspectable const&, RoutedEventArgs const&)
-    { ShowNotice(L"No working CLI sessions were started; no external effects are claimed ceased."); }
+    {
+        if (windowClosed_ || !storage_ || !orchestrator_ || activeProject_.empty())
+        {
+            ShowNotice(L"No project is bound; no external effects are claimed ceased.");
+            return;
+        }
+        StopSessionsAsync(activeProject_, selectorGeneration_.load());
+    }
+
+    winrt::fire_and_forget MainWindow::StartSessionsAsync(std::string projectId, uint64_t gen)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (startInFlight_ || windowClosed_ || !storage_ || !orchestrator_ || projectId.empty()) co_return;
+
+        startInFlight_ = true;
+        StartButton().IsEnabled(false);
+        ShowNotice(L"Admitting three project-scoped CLI sessions (Hermes Agent CLI, Kilo Code CLI, Claude Code CLI)...");
+
+        bool needDetect = false;
+        for (int i = 0; i < mayasaba::gateway::kCliCount; ++i)
+        {
+            auto const& det = readiness_[static_cast<std::size_t>(i)];
+            if (!det || det->readiness != mayasaba::gateway::Readiness::Ready || !det->pinned)
+            {
+                needDetect = true;
+                break;
+            }
+        }
+        if (needDetect)
+        {
+            co_await DetectReadinessAsync();
+        }
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen)
+        {
+            startInFlight_ = false;
+            StartButton().IsEnabled(!projectClosed_);
+            co_return;
+        }
+
+        auto const detections = readiness_;
+        mayasaba::orchestrator::StartOutcome outcome;
+        std::string error;
+        try
+        {
+            co_await orchestratorQueue_.Background();
+            outcome = orchestrator_->ExplicitStart(projectId, detections);
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        startInFlight_ = false;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+        StartButton().IsEnabled(!projectClosed_);
+
+        if (!error.empty())
+        {
+            ShowNotice(L"Start failed: " + Utf16(error), true);
+            co_return;
+        }
+
+        sessionCache_ = outcome.sessions;
+        if (!outcome.ok)
+        {
+            ProjectCondition().Text(L"Start incomplete · Inspect blocker details");
+            ShowNotice(Utf16(outcome.summaryEn), true);
+            RenderHistory(false);
+            co_return;
+        }
+
+        ProjectCondition().Text(L"Started · Three project-scoped CLIs idle");
+        ShowNotice(Utf16(outcome.summaryEn));
+        RenderHistory(false);
+        RunTurnsForProjectAsync(projectId, gen);
+    }
+
+    winrt::fire_and_forget MainWindow::StopSessionsAsync(std::string projectId, uint64_t gen)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || !storage_ || !orchestrator_ || projectId.empty()) co_return;
+
+        mayasaba::orchestrator::StopOutcome outcome;
+        std::string error;
+        try
+        {
+            // Run on WinRT background thread immediately (never queued behind
+            // orchestratorQueue_ where ExecuteTurn may be blocking).
+            co_await winrt::resume_background();
+            outcome = orchestrator_->ExplicitStop(projectId);
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+
+        turnRunInFlight_ = false;
+        ProjectCondition().Text(L"Stopped · Explicit Start required for three-CLI sessions");
+        if (!error.empty())
+        {
+            ShowNotice(L"Stop error: " + Utf16(error), true);
+        }
+        else
+        {
+            ShowNotice(Utf16(outcome.summaryEn));
+        }
+        RefreshTurnsOnlyAsync(projectId, gen);
+    }
+
+    winrt::fire_and_forget MainWindow::RunTurnsForProjectAsync(std::string projectId, uint64_t gen)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || !storage_ || !orchestrator_ || projectId.empty()) co_return;
+        if (!orchestrator_->IsProjectStarted(projectId)) co_return;
+
+        auto const detections = readiness_;
+        turnRunInFlight_ = true;
+        ProjectCondition().Text(L"Started · Running three-CLI turn");
+        RenderHistory(false);
+
+        std::string lastStatus;
+        std::string lastBlocked;
+        bool ranAny = false;
+        bool hadStopped = false;
+        std::string error;
+        try
+        {
+            co_await orchestratorQueue_.Background();
+            if (orchestrator_->IsProjectStarted(projectId))
+            {
+                auto const turns = storage_->LoadChatTurns(projectId);
+                mayasaba::ContributionsQuery q;
+                q.projectId = projectId;
+                q.limit = 50;
+                auto const page = storage_->ContributionsPaged(q);
+                std::map<std::string, mayasaba::Contribution> contribBySub;
+                for (auto const& c : page.items)
+                {
+                    contribBySub[c.submissionId] = c;
+                }
+                for (auto const& t : turns)
+                {
+                    if (!orchestrator_->IsProjectStarted(projectId)) break;
+                    if (t.state != "WAITING") continue;
+                    auto const it = contribBySub.find(t.submissionId);
+                    if (it == contribBySub.end()) continue;
+
+                    ranAny = true;
+                    auto const out = orchestrator_->ExecuteTurn(projectId, it->second, detections);
+                    lastStatus = out.statusEn;
+                    lastBlocked = out.blockedReasonEn;
+                    if (out.stopped)
+                    {
+                        hadStopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        turnRunInFlight_ = false;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+
+        if (!error.empty())
+        {
+            ShowNotice(L"Three-CLI turn error: " + Utf16(error), true);
+        }
+        else if (hadStopped)
+        {
+            ShowNotice(Utf16(!lastStatus.empty() ? lastStatus : "Turn halted by explicit Stop."));
+        }
+        else if (!lastBlocked.empty())
+        {
+            ShowNotice(Utf16(lastBlocked), true);
+        }
+        else if (ranAny && !lastStatus.empty())
+        {
+            ShowNotice(Utf16(lastStatus));
+        }
+
+        RefreshTurnsOnlyAsync(projectId, gen);
+    }
+
+    winrt::fire_and_forget MainWindow::RefreshTurnsOnlyAsync(std::string projectId, uint64_t gen)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || !storage_ || projectId.empty()) co_return;
+
+        std::vector<TurnTimelineBundle> loadedBundles;
+        std::vector<mayasaba::AgentSessionRecord> loadedSessions;
+        bool closedNow = projectClosed_;
+        std::string error;
+        try
+        {
+            co_await selectorQueue_.Background();
+            if (auto const proj = storage_->Project(projectId)) closedNow = proj->closed;
+            loadedSessions = storage_->LoadAgentSessions(projectId);
+            auto const turns = storage_->LoadChatTurns(projectId);
+            auto const replies = storage_->LoadConsolidatedReplies(projectId);
+            std::map<std::string, mayasaba::ConsolidatedChatReplyRecord> replyByTurn;
+            for (auto const& r : replies) replyByTurn[r.turnId] = r;
+            for (auto const& t : turns)
+            {
+                TurnTimelineBundle b;
+                b.turn = t;
+                b.responses = storage_->LoadAgentChatResponses(t.turnId);
+                b.drafts = storage_->LoadChatReplyDrafts(t.turnId);
+                b.reviews = storage_->LoadChatReplyReviews(t.turnId);
+                if (auto it = replyByTurn.find(t.turnId); it != replyByTurn.end()) b.reply = it->second;
+                loadedBundles.push_back(std::move(b));
+            }
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+        if (!error.empty()) co_return;
+
+        turnBundles_ = std::move(loadedBundles);
+        sessionCache_ = std::move(loadedSessions);
+        bool const started = orchestrator_ && orchestrator_->IsProjectStarted(projectId);
+        ProjectCondition().Text(closedNow
+            ? L"CLOSED · Explicit Reopen Project required"
+            : (started
+                ? (turnRunInFlight_.load()
+                    ? L"Started · Running three-CLI turn"
+                    : L"Started · Three project-scoped CLIs idle")
+                : L"Bound · Explicit Start required for three-CLI sessions"));
+        RenderHistory(false);
+    }
     // A one-line measured summary of the readiness projection, for the notices
     // that previously asserted the probes did not exist. The statement it
     // replaces ("unsupported because native probes are not implemented") was
@@ -4940,6 +5491,7 @@ namespace winrt::Mayasaba::implementation
         try{co_await selectorQueue_.Background();auto p=storage_->Project(id);
             if(!p)throw std::runtime_error("Project unavailable");
             if(!p->closed && !storage_->Pending(id))storage_->SaveDraft(id,text);
+            if(closed && orchestrator_) orchestrator_->ExplicitStop(id);
             if(!storage_->SetClosure(id,p->version,closed))throw std::runtime_error("Stale project version");}
         catch(std::exception const& e){error=e.what();}
         if(!co_await resume_foreground(ui))co_return;

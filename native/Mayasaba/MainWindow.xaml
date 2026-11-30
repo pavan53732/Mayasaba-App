@@ -968,7 +968,7 @@
                                    Foreground="{ThemeResource MayasabaInkBrush}"
                                    AutomationProperties.HeadingLevel="Level2"/>
                         <TextBlock x:Name="EmptyChatHint"
-                                   Text="Every saved message is independent of CLI readiness. Agent replies are unavailable in this build because no CLI adapter is implemented; CLI detection itself runs and is shown in the header."
+                                   Text="Every saved message is independent of CLI readiness. Press Start when ready to admit all three project-scoped CLIs for peer-reviewed responses."
                                    TextAlignment="Center" TextWrapping="Wrap" MaxWidth="560"
                                    Foreground="{ThemeResource MayasabaMutedBrush}" FontSize="13"/>
                     </StackPanel>
