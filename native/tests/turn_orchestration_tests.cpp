@@ -103,6 +103,19 @@ namespace
         Require(false, "Saved contribution not found in ContributionsPaged");
         return {};
     }
+
+    gateway::Detection PinCliAndDetect(
+        Storage& store, gateway::Cli cli, gateway::ExecutableIdentity const& id)
+    {
+        CliPinRecord pin;
+        pin.cliKey         = std::string(gateway::CliKey(cli));
+        pin.canonicalPath  = Utf8(id.canonicalPath);
+        pin.stableIdentity = Utf8(id.stableIdentity);
+        pin.sha256         = id.sha256;
+        pin.updatedAt      = Utf8(id.observedUtc);
+        store.SaveCliPin(pin);
+        return gateway::Detect(cli, id.canonicalPath);
+    }
 }
 
 int wmain()
@@ -329,6 +342,14 @@ try
     bool sawLangBlocked = false;
     for (auto const& r : res4) if (r.status == "LANGUAGE_BLOCKED") sawLangBlocked = true;
     Require(sawLangBlocked, "Language-blocked status must be durably recorded");
+    Require(IsEnglishAgentProse("Draft accurately reflects unanimous agreement across all three perspectives."),
+        "Ordinary English peer-review prose with unanimous/perspectives must be admitted");
+    Require(IsEnglishAgentProse(
+        "All three independent responses agree that 2 + 2 equals 4. The draft faithfully represents "
+        "the unanimous consensus with no omissions, unsupported claims, or preserved disagreement to surface."),
+        "Ordinary English peer-review prose with consensus/omissions/unsupported/disagreement must be admitted");
+    Require(!IsEnglishAgentProse("hola mundo") && !IsEnglishAgentProse("This is namaste sabko"),
+        "Foreign and mixed-language prose must remain rejected");
 
     std::cout << "  T-5 Fail-closed English language gate without fallback ... PASS\n";
 
@@ -396,6 +417,12 @@ try
         DWORD const n = GetEnvironmentVariableW(L"MAYASABA_REQUIRE_LIVE_HERMES_KILO", buf, static_cast<DWORD>(std::size(buf)));
         return n > 0 && std::wstring_view(buf, n) == L"1";
     }();
+    bool const requireLiveAllThree = []() {
+        wchar_t buf[16]{};
+        DWORD const n = GetEnvironmentVariableW(L"MAYASABA_REQUIRE_LIVE_ALL_THREE", buf, static_cast<DWORD>(std::size(buf)));
+        return n > 0 && std::wstring_view(buf, n) == L"1";
+    }();
+    bool const requireHK = requireLiveHermesKilo || requireLiveAllThree;
 
     // Select a concrete Hermes candidate if D-11 returned a tie (without altering AgentGateway discovery rules).
     std::optional<gateway::ExecutableIdentity> liveHermesId = liveH.pinned;
@@ -428,13 +455,13 @@ try
         req.executionDirectory = projDir.wstring();
         req.projectId = projectId;
         req.prompt = "Reply with one word: READY";
-        req.wallClock = std::chrono::milliseconds(60000);
+        req.wallClock = std::chrono::milliseconds(120000);
         auto res = adapters::InvokeHeadlessTurn(req);
         std::cout << "  NOTE live-Hermes headless invoke ok=" << (res.ok ? 1 : 0)
                   << " elapsed=" << res.elapsed.count() << "ms"
                   << " session=" << res.observedSessionRef
                   << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
-        if (requireLiveHermesKilo)
+        if (requireHK)
         {
             Require(res.ok && !res.responseText.empty() && !res.observedSessionRef.empty(),
                 "Live Hermes headless turn must succeed with response text and session ID");
@@ -459,13 +486,13 @@ try
         req.executionDirectory = projDir.wstring();
         req.projectId = projectId;
         req.prompt = "Reply with one word: READY";
-        req.wallClock = std::chrono::milliseconds(60000);
+        req.wallClock = std::chrono::milliseconds(120000);
         auto res = adapters::InvokeHeadlessTurn(req);
         std::cout << "  NOTE live-Kilo headless invoke ok=" << (res.ok ? 1 : 0)
                   << " elapsed=" << res.elapsed.count() << "ms"
                   << " session=" << res.observedSessionRef
                   << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
-        if (requireLiveHermesKilo)
+        if (requireHK)
         {
             Require(res.ok && !res.responseText.empty() && !res.observedSessionRef.empty(),
                 "Live Kilo headless turn must succeed with response text and session ID");
@@ -480,10 +507,113 @@ try
                 "Live Kilo headless resume must retain the same project session ID");
         }
     }
+    std::optional<gateway::ExecutableIdentity> liveClaudeId = liveC.pinned;
+    if (!liveClaudeId.has_value() && !liveC.candidates.empty())
+    {
+        liveClaudeId = liveC.candidates.front().identity;
+    }
+    if (liveClaudeId.has_value())
+    {
+        adapters::InvocationRequest req;
+        req.cli = gateway::Cli::ClaudeCode;
+        req.executablePath = liveClaudeId->canonicalPath;
+        req.expectedSha256 = liveClaudeId->sha256;
+        req.projectRoot = projDir.wstring();
+        req.executionDirectory = projDir.wstring();
+        req.projectId = projectId;
+        req.prompt = "Reply with one word: READY";
+        req.wallClock = std::chrono::milliseconds(120000);
+        auto res = adapters::InvokeHeadlessTurn(req);
+        std::cout << "  NOTE live-Claude headless invoke ok=" << (res.ok ? 1 : 0)
+                  << " elapsed=" << res.elapsed.count() << "ms"
+                  << " session=" << res.observedSessionRef
+                  << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+        if (requireLiveAllThree)
+        {
+            Require(res.ok && !res.responseText.empty() && !res.observedSessionRef.empty(),
+                "Live Claude headless turn must succeed with response text and session ID");
+            req.sessionRef = res.observedSessionRef;
+            req.prompt = "Reply with one word: RESUMED";
+            auto res2 = adapters::InvokeHeadlessTurn(req);
+            std::cout << "  NOTE live-Claude headless resume ok=" << (res2.ok ? 1 : 0)
+                      << " elapsed=" << res2.elapsed.count() << "ms"
+                      << " session=" << res2.observedSessionRef
+                      << " detail=\"" << (res2.ok ? res2.responseText : res2.errorMessage) << "\"\n";
+            Require(res2.ok && !res2.responseText.empty() && res2.observedSessionRef == res.observedSessionRef,
+                "Live Claude headless resume must retain the same project session ID");
+        }
+    }
+
     std::array<std::optional<gateway::Detection>, gateway::kCliCount> liveDets = { liveH, liveK, liveC };
     auto liveStart = orchRestarted.ExplicitStart(projectId, liveDets);
     Require(!liveStart.ok, "Live Start must refuse when Claude is unpinned D-11 tie or any CLI is unauthenticated/unselected");
     std::cout << "  T-7 Live machine CLI D-11 admission gate ... PASS (" << liveStart.failureReasonEn << ")\n";
+
+    if (requireLiveAllThree)
+    {
+        Require(liveHermesId.has_value() && liveK.pinned.has_value() && liveClaudeId.has_value(),
+            "All three real machine CLI executables must be present for T-8 live E2E turn");
+
+        // Use the same store instance (declared at line 236); orchRestarted is already bound to it.
+        fs::path const liveWorkspace = root / L"live_workspace";
+        fs::create_directories(liveWorkspace);
+        std::string const liveProjId = store.BindProject(
+            "live-e2e", Utf8(liveWorkspace.wstring()), Utf8(liveWorkspace.wstring()), "LIVE-VOL");
+
+        // Pin each CLI identity durably, then re-detect against the pinned path.
+        auto pinH = PinCliAndDetect(store, gateway::Cli::Hermes,     *liveHermesId);
+        auto pinK = PinCliAndDetect(store, gateway::Cli::KiloCode,   *liveK.pinned);
+        auto pinC = PinCliAndDetect(store, gateway::Cli::ClaudeCode, *liveClaudeId);
+        Require(pinH.readiness == gateway::Readiness::Ready &&
+                pinK.readiness == gateway::Readiness::Ready &&
+                pinC.readiness == gateway::Readiness::Ready,
+            "All three pinned real CLIs must probe READY for T-8");
+
+        std::array<std::optional<gateway::Detection>, gateway::kCliCount> pinnedDets = { pinH, pinK, pinC };
+        auto sLive = orchRestarted.ExplicitStart(liveProjId, pinnedDets);
+        Require(sLive.ok, "ExplicitStart with 3 real pinned CLIs must succeed for T-8");
+
+        auto cLive = PersistUserMessage(store, liveProjId, "sub-live-0",
+            "In one concise English sentence, state what 2 + 2 equals.");
+        auto oLive = orchRestarted.ExecuteTurn(liveProjId, cLive, pinnedDets, std::chrono::milliseconds(180000));
+        auto const resps = store.LoadAgentChatResponses(oLive.turn.turnId);
+        auto const drafts = store.LoadChatReplyDrafts(oLive.turn.turnId);
+        std::cout << "  NOTE T-8 turn state=" << oLive.turn.state
+                  << " completed=" << (oLive.completed ? 1 : 0)
+                  << " stopped=" << (oLive.stopped ? 1 : 0)
+                  << " waitingForStart=" << (oLive.waitingForStart ? 1 : 0)
+                  << " blocked=\"" << oLive.blockedReasonEn << "\""
+                  << " resps=" << resps.size()
+                  << " drafts=" << drafts.size() << "\n";
+        for (auto const& r : resps)
+        {
+            std::cout << "    resp [" << r.cliKey << "] status=" << r.status
+                      << " err=\"" << r.errorMessage << "\" body=\"" << r.body << "\"\n";
+        }
+        for (auto const& d : drafts)
+        {
+            std::cout << "    draft rev=" << d.revisionNum << " writer=" << d.writerCli
+                      << " body=\"" << d.body << "\"\n";
+            for (auto const& rv : store.LoadChatReplyReviews(d.draftId))
+            {
+                std::cout << "      review [" << rv.reviewerCli << "] disp=" << rv.disposition
+                          << " concerns=\"" << rv.concerns << "\" block=\"" << rv.blockingReason << "\"\n";
+            }
+        }
+        Require(oLive.completed, "Live three-agent Turn 0 must finalize end-to-end");
+        Require(oLive.reply.has_value(), "Live Turn 0 must produce a consolidated reply");
+        Require(oLive.reply->writerCli == "hermes", "Live Turn 0 writer must be hermes");
+        Require(!oLive.reply->body.empty(), "Live Turn 0 consolidated reply body must be non-empty");
+
+        // Verify durable storage: 3 independent responses and 2 peer reviews.
+        Require(resps.size() == 3, "Live Turn 0 must persist all 3 independent agent responses");
+        Require(!drafts.empty(), "Live Turn 0 must persist at least one reply draft");
+        auto const revs = store.LoadChatReplyReviews(oLive.reply->finalDraftId);
+        Require(revs.size() == 2, "Live Turn 0 must persist 2 peer reviews for final draft");
+        std::cout << "  T-8 Live 3-CLI Turn 0 (Hermes + Kilo + Claude) ... PASS (writer="
+                  << oLive.reply->writerCli << ", ordinal=" << oLive.turn.turnOrdinal
+                  << ", reply=\"" << oLive.reply->body << "\")\n";
+    }
 
     std::cout << "\nALL TURN ORCHESTRATION CHECKS PASSED.\n";
     return 0;

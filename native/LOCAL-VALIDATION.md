@@ -7476,4 +7476,45 @@ Verified live headless execution of user-owned **Hermes Agent CLI** and **Kilo C
    - `verify_turn_native.py`: 3/3 PASS
    - `verify_phase4a_native.py`: 9/9 PASS (failed: 0)
 
+---
+
+## 36. Live Three-CLI End-to-End Turn 0 Verification (`Hermes + Kilo + Claude`) (`2026-11-30`)
+
+Completed the first real end-to-end three-agent conversational turn (`Turn 0`) through Mayasaba's production `TurnOrchestrator`, Layer 4 `CliAdapters`, Layer 9 `ExecutionKernel`, and `Storage` v5 across all three real user-owned machine CLIs (`Hermes Agent CLI`, `Kilo Code CLI`, and `Claude Code CLI`):
+
+1. **User-Owned Claude Code CLI & Adapter Setting Source (`CliAdapters.cpp`)**:
+   - Outside Mayasaba, the user-owned local LiteLLM proxy (`127.0.0.1:4000`, `C:\Users\pavan\litellm-config.yaml`) and `~/.claude/settings.json` were configured for `https://ai-gateway.kilo.ai/api/v1` with model `kilo-auto/free`.
+   - Updated `BuildSafeArguments` and `VerifySessionAdmissionAndConfinement` in `native/Mayasaba/CliAdapters.cpp` for `Cli::ClaudeCode` from `--setting-sources local` to `--setting-sources user,local` so headless project-confined invocations respect the user's own `~/.claude/settings.json` without Mayasaba passing any model, provider, or API-key flags.
+2. **Ordinary English Peer-Review Vocabulary (`Storage.cpp`, `turn_orchestration_tests.cpp`)**:
+   - Observed live peer-review JSON `concerns` from `Kilo Code CLI` (`"Draft accurately reflects unanimous agreement across all three perspectives."`) and `Claude Code CLI` (`"...unanimous consensus with no omissions, unsupported claims, or preserved disagreement..."`) blocking on missing standard English words (`unanimous`, `consensus`, `disagreement`, `omissions`, `unsupported`, etc.) inside `IsEnglishSafeImpl`.
+   - Added standard English peer-review, synthesis, and arithmetic words to `englishVocabulary` in `native/Mayasaba/Storage.cpp`, keeping foreign/mixed-script fail-closed rejection strict (`storage_tests.exe` Case 24b + expanded `turn_orchestration_tests.cpp` `T-5` assertions).
+3. **Live Three-CLI Integration Results (`turn_orchestration_tests.exe`, `MAYASABA_REQUIRE_LIVE_ALL_THREE=1`) — T-1..T-8 PASS (`exit 0`)**:
+   - **T-1..T-6**: All Layer 4 & `TurnOrchestrator` tests PASS (admission/confinement, JSON/JSONL parsing, 3-turn mock rotation, rev 0 BLOCK -> rev 1 APPROVE revision, fail-closed English gate, immediate Stop cancellation `10 ms` & restart recovery).
+   - **T-7 Live Machine CLI Invoke & Resume + D-11 Gate**:
+     - `Hermes Agent CLI` (`C:\Users\pavan\AppData\Local\hermes\bin\hermes.exe`): invoke `33795 ms` (`session=local-84b27293f743eef6ae6b79dc27bde6a533560a682c7b2d38aae5e0009710b390`, `"READY"`), `--resume` `69460 ms` (same session, `"RESUMED"`).
+     - `Kilo Code CLI` (`C:\Users\pavan\AppData\Local\hermes\node\kilo.cmd`, `7.8.40`): invoke `35519 ms` (`session=ses_dd450419fffeinjLXqvt82323I`, `"READY"`), `-s` resume `17527 ms` (same session, `"RESUMED"`).
+     - `Claude Code CLI` (`C:\nvm4w\nodejs\claude.cmd`, `2.1.332`): invoke `8071 ms` (`session=c02f5f6f-76d6-4b9e-9a8b-7d82be11f361`, `"READY"`), `--resume` `14393 ms` (same session, `"RESUMED"`).
+     - Unpinned live `ExplicitStart` refused under D-11 tie rules (`Hermes Agent CLI requires explicit executable selection before Start. | Claude Code CLI requires explicit executable selection before Start.`).
+   - **T-8 Live 3-CLI Turn 0 (`Hermes + Kilo + Claude`)**: Bound live workspace -> durable `cli_pins` -> `ExplicitStart` admitted 3 project-scoped sessions -> persisted contribution (`"In one concise English sentence, state what 2 + 2 equals."`) -> 3 isolated `ACCEPTED` independent responses (`claude-code`, `hermes`, `kilo-code`: `"2 + 2 equals 4."`) -> rotating writer `hermes` (ordinal `0`) drafted revision `0` (`"2 + 2 equals 4."`) -> both real peers (`claude-code` and `kilo-code`) approved (`disp=APPROVED`) -> finalized 1 durable `ConsolidatedChatReply` (`turn.state=COMPLETED`).
+4. **Post-Final-Edit Artifacts & Regressions**:
+   - `Mayasaba.exe` SHA-256: `60D2C02111B8C57E2A011E15BB40ABFBEF7383AD169B1599E98724A769AF69D5` (`0` errors)
+   - `MainWindow.xbf` SHA-256: `99CEF2AFA95C9BE4E65CCCBCAC7705DD3D9D339DE5E093B1921952854E596953`
+   - `turn_orchestration_tests.exe` SHA-256: `63A687C4E7182B24C5BF19690F053891A79CD8CCD7A3A577574650BF34C76C27`
+   - `storage_tests.exe` SHA-256: `CA6936B2B6189136CC742DFA92CE51197E40A23E93492BFB64F59438F4AB6A2B`
+   - `layout_budget_tests.exe` SHA-256: `7FA5C617B9D352ECAA2A1CD9F3A40998BE33856041B4AAADE1F984836361357E`
+   - Production store (`%LOCALAPPDATA%\Mayasaba\mayasaba.db`) SHA-256: `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` (strictly untouched)
+   - `turn_orchestration_tests.exe` (`MAYASABA_REQUIRE_LIVE_ALL_THREE=1`): **T-1..T-8 PASS** (live 3-CLI Turn 0 finalized)
+   - `execution_tests.exe`: **11/11 PASS**
+   - `gateway_tests.exe`: **13/13 PASS**
+   - `storage_tests.exe`: **117/117 PASS**
+   - `layout_budget_tests.exe`: **9/9 PASS**
+   - `canonical_vectors.exe`: **PASS** (10 accepted, 11 rejected vectors)
+   - `validate_contract_registry.py`: **124/124 PASS**
+   - `test_harness_oracles.py`: **0 failures**
+   - `verify_turn_native.py`: **3/3 PASS** (controlled local E2E + live post-commit receipt loss + live D-11 Start refusal against rebuilt `Mayasaba.exe`)
+   - `verify_phase4a_native.py`: **9/9 PASS** (`0` failures)
+5. **Remaining Open Boundaries**:
+   - Full three-CLI live turn driving through the interactive WinUI `Mayasaba.exe` window (after D-11 selection via **Locate executable** for Hermes and Claude) was proven separately across `T-8` (production `TurnOrchestrator` + live CLIs) and `verify_turn_native.py` Test 3 (WinUI + controlled CLIs); interactive `Mayasaba.exe` multi-turn UI run with all 3 live remote providers remains to be exercised manually or in a dedicated UI test.
+   - Physical acceptance checks `P01`–`P06`, synthetic OLE drop `C11`/`C12`, and whole-product certification remain open.
+
 

@@ -685,7 +685,15 @@ namespace mayasaba
                 "verifies verified verifying waited walked wanted war watched water worked "
                 "orchestrator controller agent agents lease leases barrier epoch council "
                 "requirement requirements decision decisions review reviews peer peers "
-                "reply replies response responses";
+                "reply replies response responses "
+                // Peer review, synthesis, and arithmetic English prose vocabulary
+                "unanimous consensus disagreement disagreements omission omissions omit omitted omits "
+                "unsupported unverified unresolved unfounded unrelated unambiguous unchanged unclear "
+                "unexpected incomplete inconsistent incorrect inaccurate insufficient discrepancy contradiction "
+                "clarity completeness conciseness concise faithfulness fidelity synthesis synthesize "
+                "consolidate consolidated consolidation divergence alignment phrasing wording tone "
+                "grammar grammatical spelling typo formatting verbatim arithmetic sum addition "
+                "calculation equation factual nuance caveats caveat substantive minimal trivial nit nits";
 
             static std::unordered_set<std::string_view> const englishLexicon = []()
             {

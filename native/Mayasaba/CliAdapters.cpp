@@ -412,7 +412,7 @@ namespace mayasaba::adapters
             result.observedCapabilities = "run --dir <root> --format json --pure (stdin prompt, no --auto)";
             break;
         case gateway::Cli::ClaudeCode:
-            result.observedCapabilities = "-p --output-format json --permission-mode plan --tools \"\" --setting-sources local (stdin prompt, no bypass)";
+            result.observedCapabilities = "-p --output-format json --permission-mode plan --tools \"\" --setting-sources user,local (stdin prompt, no bypass)";
             break;
         }
         result.reasonEn = "Project-scoped session admission and directory confinement verified.";
@@ -469,7 +469,7 @@ namespace mayasaba::adapters
             break;
 
         case gateway::Cli::ClaudeCode:
-            argsOut = L"-p --output-format json --permission-mode plan --tools \"\" --setting-sources local";
+            argsOut = L"-p --output-format json --permission-mode plan --tools \"\" --setting-sources user,local";
             if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
             {
                 argsOut += L" --resume " + Utf8ToWide(sessionRef);
