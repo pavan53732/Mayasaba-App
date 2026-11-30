@@ -29,3 +29,6 @@
 /native/tests/__pycache__/
 /native/tests/evidence/
 
+# Local-only experimental/historical scratch scripts; maintained equivalents live in native/tests/.
+/scratch/
+
