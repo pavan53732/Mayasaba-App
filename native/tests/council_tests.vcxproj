@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals"><ProjectGuid>{C00C1100-3F58-4A1C-9E62-8C4A0D1E5C11}</ProjectGuid><WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType><PlatformToolset>v143</PlatformToolset><CharacterSet>Unicode</CharacterSet></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup><OutDir>$(MSBuildProjectDirectory)\bin\</OutDir><IntDir>$(MSBuildProjectDirectory)\obj\council_tests\</IntDir><TrackFileAccess>false</TrackFileAccess></PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 /FS %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>NOMINMAX;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>..\Mayasaba;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>winsqlite3.lib;shell32.lib;ole32.lib;bcrypt.lib;crypt32.lib;wintrust.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <StackReserveSize>8388608</StackReserveSize>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="council_tests.cpp" />
+    <ClCompile Include="..\Mayasaba\CouncilEngine.cpp" />
+    <ClCompile Include="..\Mayasaba\PlanSyncService.cpp" />
+    <ClCompile Include="..\Mayasaba\RequirementDecisionService.cpp" />
+    <ClCompile Include="..\Mayasaba\AgentGateway.cpp" />
+    <ClCompile Include="..\Mayasaba\ExecutionKernel.cpp" />
+    <ClCompile Include="..\Mayasaba\Storage.cpp" />
+    <ClCompile Include="..\Mayasaba\DeliveryContract.cpp" />
+    <ClCompile Include="..\Mayasaba\ProjectRoot.cpp" />
+    <ClCompile Include="..\Mayasaba\CanonicalJson.cpp" />
+    <ClCompile Include="..\Mayasaba\Sha256Hex.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

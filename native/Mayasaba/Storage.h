@@ -43,6 +43,9 @@ namespace mayasaba
         std::string lastOpenedAt;
         std::string filesystemIdentity;
         std::string domainId; // canonical UUID; legacy storage keys remain immutable
+        std::uint64_t approvedEpoch{0};
+        std::string closureStatus{"OPEN"}; // OPEN | CLOSING | CLOSED | REOPENING
+        std::uint64_t admissionFenceGeneration{0};
     };
     struct DirectoryOperationRecord
     {
@@ -78,6 +81,7 @@ namespace mayasaba
         std::string body;
         std::string createdAt;
         std::vector<AttachmentRecord> attachments{};
+        bool isControlOnly{false};
     };
     enum class SaveDisposition { Saved, Duplicate, Conflict, RejectedClosed, Unknown };
 
@@ -143,6 +147,7 @@ namespace mayasaba
         int revisionCount{0};
         std::string createdAt;
         std::string updatedAt;
+        bool isControlOnly{false};
     };
 
     struct AgentChatResponseRecord
@@ -204,6 +209,237 @@ namespace mayasaba
         std::string detailsText;
         std::string contextDigest;
         std::string createdAt;
+    };
+
+    // ------------------------------------------------------------------
+    // Schema v6: MCF-v2 Durable Envelope Tracking, Context Synchronizer,
+    // Tasks/Leases, Quiescent Project Closure & Backup Verification
+    // ------------------------------------------------------------------
+
+    struct McfOutboxRecord
+    {
+        delivery::OutboxEnvelope envelope;
+        std::string sessionId;
+        std::string contributionId;
+        std::string contextDigest;
+        int retryCount{0};
+        std::string ackState{"QUEUED"}; // QUEUED | SENDING | RECEIVED | ACKNOWLEDGED | RETRY_WAIT | DEAD_LETTERED | EXPIRED_DISPOSABLE | BLOCKED
+        bool superseded{false};
+        std::string nextRetryAtUtc;
+        std::string lastError;
+        std::string updatedAtUtc;
+    };
+
+    struct McfInboxReceiptRecord
+    {
+        std::string receiptId;
+        std::string envelopeId;
+        std::string projectId;
+        std::string approvedEpoch;
+        std::string sessionId;
+        std::string contributionId;
+        std::string contextDigest;
+        std::string orderingScope;
+        std::uint64_t sequence{0};
+        std::string payloadDigest;
+        std::string ackState{"RECEIVED"}; // RECEIVED | ACKNOWLEDGED | APPLIED
+        std::string receivedAtUtc;
+        std::string acknowledgedAtUtc;
+    };
+
+    struct McfOutboxAttemptRecord
+    {
+        std::string attemptId;
+        std::string envelopeId;
+        int attemptNumber{0};
+        std::string outcome; // SENDING | ACKNOWLEDGED | TIMEOUT | FAILED | DEAD_LETTERED | EXPIRED_DISPOSABLE
+        std::string errorMessage;
+        std::string attemptedAtUtc;
+    };
+
+    struct McfDeadLetterRecord
+    {
+        std::string deadLetterId;
+        std::string envelopeId;
+        std::string projectId;
+        std::string approvedEpoch;
+        std::string messageClass;
+        std::string operationId;
+        std::string effectId;
+        std::string sessionId;
+        std::string contributionId;
+        std::string contextDigest;
+        int retryCount{0};
+        std::string reason;
+        std::string replayedEnvelopeId;
+        bool superseded{false};
+        std::string deadLetteredAtUtc;
+    };
+
+    struct McfInboundExpectation
+    {
+        std::string projectId;
+        std::string approvedEpoch;
+        std::string sessionId;
+        std::string contributionId;
+        std::string contextDigest;
+        bool requireSessionMatch{false};
+        bool requireContributionMatch{false};
+        bool requireContextMatch{false};
+    };
+
+    struct McfInboundResult
+    {
+        bool admitted{false};
+        bool duplicate{false};
+        bool conflict{false};
+        bool heldForGap{false};
+        std::string rejectionCode;
+        std::string reasonEn;
+        std::optional<McfInboxReceiptRecord> receipt;
+    };
+
+    struct ContextSnapshotRecord
+    {
+        std::string snapshotId;
+        std::string projectId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t contextVersion{0};
+        std::uint64_t graphRevision{0};
+        std::string purpose{"TURN"};
+        std::string coverageResult{"COMPLETE"}; // COMPLETE | PARTIAL | UNKNOWN
+        std::string state{"BUILDING"};         // BUILDING | FROZEN | PARTIAL | DELIVERED | APPLIED | STALE | FAILED | BLOCKED
+        std::string canonicalPayload;
+        std::string contextDigest;
+        std::string sourceManifestJson{"[]"};
+        std::string omittedDependenciesJson{"[]"};
+        std::string errorMessage;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct ContextApplicationRecord
+    {
+        std::string applicationId;
+        std::string snapshotId;
+        std::string projectId;
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string cliKey;       // "hermes" | "kilo-code" | "claude-code"
+        std::string sessionId;
+        std::string state;        // BUILDING | FROZEN | DELIVERED | APPLIED | STALE | FAILED | BLOCKED
+        std::string envelopeId;
+        std::string observationMethod;
+        std::string errorMessage;
+        std::string appliedAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct SynchronizationBarrierStatus
+    {
+        bool allApplied{false};
+        bool snapshotFound{false};
+        bool snapshotValid{false};
+        bool completeCoverage{false};
+        std::string snapshotId;
+        std::string projectId;
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::vector<ContextApplicationRecord> applications;
+        std::vector<std::string> missingOrStaleClis;
+        std::string reasonEn;
+    };
+
+    struct ProjectClosureBlocker
+    {
+        std::string owner;      // MESSAGE_CONTRIBUTION_SERVICE | AGENT_GATEWAY | TASK_DAG_ENGINE | PROJECT_SERVICE
+        std::string recordType; // ChatTurn | AgentSession | PendingSubmission | Task | Lease
+        std::string recordId;
+        std::string state;
+        std::string reasonEn;
+    };
+
+    struct ProjectClosureCheck
+    {
+        bool projectFound{false};
+        bool alreadyClosed{false};
+        bool canClose{false};
+        int currentVersion{0};
+        std::uint64_t approvedEpoch{0};
+        std::vector<ProjectClosureBlocker> blockers;
+        std::string summaryEn;
+    };
+
+    struct ProjectClosureOutcome
+    {
+        bool ok{false};
+        bool staleVersion{false};
+        bool alreadyInTargetState{false};
+        bool refusedQuiescence{false};
+        int version{0};
+        std::string closureId;
+        std::vector<ProjectClosureBlocker> blockers;
+        std::string reasonEn;
+    };
+
+    struct ProjectClosureRecord
+    {
+        std::string closureId;
+        std::string projectId;
+        std::string action; // BEGIN_CLOSE | COMMIT_CLOSE | ABORT_CLOSE | REOPEN
+        std::string operationId;
+        int expectedVersion{0};
+        int resultingVersion{0};
+        std::string predecessorClosureId;
+        std::uint64_t fenceGeneration{0};
+        std::string blockersJson{"[]"};
+        std::string reasonEn;
+        std::string recordedAtUtc;
+    };
+
+    struct TaskRecord
+    {
+        std::string taskId;
+        std::string projectId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string taskContractDigest;
+        std::string state{"PROPOSED"}; // PROPOSED | AUTHORIZED | WAITING_DEPENDENCY | READY | RUNNING | VERIFYING | COMPLETED | FAILED | BLOCKED | CANCELLED | INVALIDATED
+        std::string assignedCli;
+        std::uint64_t recordVersion{1};
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct LeaseRecord
+    {
+        std::string leaseId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::string cliKey;
+        std::string sessionId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t fencingVersion{1};
+        std::string state{"REQUESTED"}; // REQUESTED | ACTIVE | EXPIRING | EXPIRED | REVOKING | REVOKED | RELEASED | UNKNOWN | BLOCKED
+        std::uint64_t consumedActiveMs{0};
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct BackupVerificationResult
+    {
+        bool ok{false};
+        bool integrityOk{false};
+        bool schemaCompatible{false};
+        bool manifestComplete{false};
+        bool byteDigestsVerified{false};
+        std::string backupPath;
+        std::string backupSha256;
+        std::uint64_t backupBytes{0};
+        int backupSchemaVersion{0};
+        std::size_t verifiedAttachments{0};
+        std::string reasonEn;
     };
 
     enum class ProjectStatusFilter { All = 0, Open = 1, Closed = 2 };
@@ -495,6 +731,7 @@ namespace mayasaba
         // user or reconciled; the disposition alone cannot distinguish "definitely nothing
         // was written" from "the outcome is unknown".
         SaveDisposition SaveContribution(std::string const& projectId, std::string const& submissionId, std::string const& body, std::vector<AttachmentRecord> const& attachments, SaveContributionDetail& detail);
+        SaveDisposition SaveContribution(std::string const& projectId, std::string const& submissionId, std::string const& body, std::vector<AttachmentRecord> const& attachments, SaveContributionDetail& detail, bool isControlOnly);
         ContributionsPage ContributionsPaged(ContributionsQuery const& query);
         std::vector<Contribution> Contributions(std::string const& projectId); // legacy full-load, kept for compatibility
         // Resolves the storage row identity of one saved contribution inside a
@@ -803,6 +1040,78 @@ namespace mayasaba
         ConsolidatedChatReplyRecord FinalizeConsolidatedReply(std::string const& turnId,
                                                               std::vector<std::string> const& allowedTokens = {});
         std::vector<ConsolidatedChatReplyRecord> LoadConsolidatedReplies(std::string const& projectId);
+
+        // ------------------------------------------------------------------
+        // Schema v6: MCF-v2 Extended Envelope, Retry, ACK, Dead-Letter & Replay
+        // ------------------------------------------------------------------
+        delivery::CommandReceipt EnqueueMcfEnvelope(CommandCommit const& command, McfOutboxRecord const& record);
+        std::optional<McfOutboxRecord> LoadMcfOutboxEnvelope(std::string const& envelopeId);
+        std::vector<McfOutboxRecord> LoadDueMcfOutbox(std::string const& projectId, std::string const& nowUtc = "", std::size_t limit = 100);
+        bool BeginMcfOutboxAttempt(std::string const& envelopeId, std::string const& nowUtc);
+        bool AcknowledgeMcfOutboxEnvelope(std::string const& envelopeId, std::string const& nowUtc);
+        bool RecordMcfOutboxFailure(std::string const& envelopeId, std::string const& outcome,
+                                    std::string const& errorMessage, std::string const& nextRetryAtUtc,
+                                    int maxRetries, std::string const& nowUtc);
+        bool ExpireDisposableMcfEnvelope(std::string const& envelopeId, std::string const& nowUtc);
+        std::optional<McfOutboxRecord> ReplayDeadLetterMcfEnvelope(
+            std::string const& deadLetterEnvelopeId, std::string const& newEnvelopeId,
+            std::string const& currentApprovedEpoch, std::string const& nowUtc);
+        std::vector<McfOutboxAttemptRecord> LoadMcfOutboxAttempts(std::string const& envelopeId);
+        std::vector<McfDeadLetterRecord> LoadMcfDeadLetters(std::string const& projectId);
+        std::optional<McfInboxReceiptRecord> LoadMcfInboxReceipt(std::string const& envelopeId);
+        McfInboundResult AdmitMcfInboxEnvelope(McfOutboxRecord const& incoming,
+                                               McfInboundExpectation const& expected,
+                                               std::string const& nowUtc);
+        std::size_t SupersedeMcfEnvelopes(std::string const& projectId,
+                                          std::string const& reason,
+                                          std::optional<std::string> const& approvedEpoch = std::nullopt,
+                                          std::optional<std::string> const& contextDigest = std::nullopt,
+                                          std::optional<std::string> const& sessionId = std::nullopt);
+        std::uint64_t NextMcfOutboxSequence(std::string const& orderingScope);
+
+        // ------------------------------------------------------------------
+        // Schema v6: Context Synchronizer Persistence & Barrier Queries
+        // ------------------------------------------------------------------
+        ContextSnapshotRecord CreateContextSnapshot(ContextSnapshotRecord const& snapshot);
+        void UpdateContextSnapshotState(std::string const& snapshotId, std::string const& newState,
+                                        std::string const& errorMessage = "");
+        std::optional<ContextSnapshotRecord> LoadContextSnapshot(std::string const& snapshotId);
+        std::optional<ContextSnapshotRecord> LoadContextSnapshotByDigest(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
+        std::vector<ContextSnapshotRecord> LoadContextSnapshots(std::string const& projectId);
+        ContextApplicationRecord UpsertContextApplication(ContextApplicationRecord const& application);
+        std::optional<ContextApplicationRecord> LoadContextApplication(
+            std::string const& snapshotId, std::string const& cliKey, std::string const& sessionId);
+        std::vector<ContextApplicationRecord> LoadContextApplicationsForSnapshot(std::string const& snapshotId);
+        std::size_t InvalidateProjectContexts(std::string const& projectId,
+                                              std::optional<std::uint64_t> approvedEpoch,
+                                              std::string const& reason);
+        SynchronizationBarrierStatus QueryContextBarrier(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
+        bool AllThreeContextApplied(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
+
+        // ------------------------------------------------------------------
+        // Schema v6: Tasks/Leases, Quiescent Closure, Epoch & Backup Verification
+        // ------------------------------------------------------------------
+        void UpsertTask(TaskRecord const& task);
+        std::vector<TaskRecord> LoadTasks(std::string const& projectId);
+        void UpsertLease(LeaseRecord const& lease);
+        std::vector<LeaseRecord> LoadLeases(std::string const& projectId);
+        void SetProjectApprovedEpoch(std::string const& projectId, std::uint64_t approvedEpoch);
+
+        ProjectClosureCheck CanCloseProject(std::string const& projectId);
+        ProjectClosureOutcome CloseProject(std::string const& projectId, int expectedVersion,
+                                           std::string const& operationId = "", std::string const& reason = "");
+        ProjectClosureOutcome ReopenProject(std::string const& projectId, int expectedVersion,
+                                            std::string const& operationId = "", std::string const& reason = "");
+        std::vector<ProjectClosureRecord> LoadProjectClosures(std::string const& projectId);
+
+        BackupVerificationResult CreateAndVerifyBackup(std::filesystem::path const& destDbPath,
+                                                       std::filesystem::path const& verifyTempDir);
+        static BackupVerificationResult VerifyAndRestoreBackup(std::filesystem::path const& backupDbPath,
+                                                               std::filesystem::path const& restoreTargetPath);
+        static int SchemaVersion() noexcept { return 6; }
 
 
         // Testing hooks for race and concurrency verification
@@ -1206,6 +1515,7 @@ namespace mayasaba
             std::string const& newPath);
         // Refuses deleting a draft row that a locked pending submission's manifest covers.
         void RefusePendingManifestDeletion_locked(std::string const& projectId, std::string const& attachmentId);
+        ProjectClosureCheck CanCloseProject_locked(std::string const& projectId);
         static void Bind(sqlite3_stmt* statement, int index, std::string const& value);
         static std::string Text(sqlite3_stmt* statement, int column);
         static void Check(int status, sqlite3* database);

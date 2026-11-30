@@ -596,36 +596,50 @@ namespace mayasaba::gateway
         detection.observedUtc = UtcNow();
 
         // A previously pinned executable is compared to what is on disk now. The
-        // comparison is by stable identity AND digest, because either one alone
-        // can miss a replacement: an in-place rewrite keeps the file id, and a
-        // same-size different build keeps nothing but its name.
+        // comparison is by canonical path, stable identity AND digest, because
+        // any one alone can miss a replacement or retargeting.
         if (input.pinnedIdentity)
         {
             ExecutableIdentity const& pin = *input.pinnedIdentity;
             auto const match = std::find_if(input.candidates.begin(), input.candidates.end(),
                 [&](Candidate const& candidate)
                 {
-                    return !pin.stableIdentity.empty()
-                        && candidate.identity.stableIdentity == pin.stableIdentity;
+                    if (!pin.stableIdentity.empty())
+                        return candidate.identity.stableIdentity == pin.stableIdentity;
+                    return !pin.canonicalPath.empty() &&
+                        _wcsicmp(candidate.identity.canonicalPath.c_str(), pin.canonicalPath.c_str()) == 0;
                 });
 
             if (match == input.candidates.end())
             {
                 // The pinned installation is gone. D-11: readiness becomes
-                // CHECKING and a fresh probe is required; it must never silently
-                // switch to a different installation, even when one was found.
+                // CHECKING and explicit re-selection/recheck is required; it
+                // must never silently switch to a different installation.
                 detection.readiness = Readiness::Checking;
+                detection.requiresSelection = true;
                 detection.reason = L"The previously selected executable is no longer present at " +
-                    pin.canonicalPath + L". A fresh selection and probe are required.";
+                    pin.canonicalPath + L". Explicit selection or recheck is required.";
                 return detection;
             }
 
-            if (!pin.sha256.empty() && !match->identity.sha256.empty() &&
-                pin.sha256 != match->identity.sha256)
+            if (!pin.canonicalPath.empty() &&
+                _wcsicmp(match->identity.canonicalPath.c_str(), pin.canonicalPath.c_str()) != 0)
             {
                 detection.readiness = Readiness::Checking;
+                detection.requiresSelection = true;
+                detection.reason = L"The executable path changed from " + pin.canonicalPath +
+                    L" to " + match->identity.canonicalPath +
+                    L". Explicit re-confirmation and a fresh probe are required.";
+                return detection;
+            }
+
+            if (!pin.sha256.empty() &&
+                (match->identity.sha256.empty() || pin.sha256 != match->identity.sha256))
+            {
+                detection.readiness = Readiness::Checking;
+                detection.requiresSelection = true;
                 detection.reason = L"The executable at " + pin.canonicalPath +
-                    L" changed since it was last observed. A fresh probe is required before any readiness is claimed.";
+                    L" changed since it was last pinned (SHA-256 mismatch). Explicit re-confirmation and a fresh probe are required.";
                 return detection;
             }
 
@@ -673,18 +687,19 @@ namespace mayasaba::gateway
         return detection;
     }
 
-    Detection Detect(Cli cli, std::wstring const& userSelectedPath, ProbeSpec const& spec)
+    Detection Detect(Cli cli, std::wstring const& userSelectedPath, ProbeSpec const& spec,
+        std::optional<ExecutableIdentity> const& previouslyPinned)
     {
         SelectionInput input;
         input.cli = cli;
+        input.pinnedIdentity = previouslyPinned;
 
         auto discovery = Discover(cli, userSelectedPath);
         input.candidates = std::move(discovery.candidates);
         input.diagnostic = std::move(discovery.diagnostic);
 
-        // Selection first, without a probe, so the D-11 refusal is decided before
-        // any process is launched. A tie that requires the user's choice must not
-        // spend two launches to reach that conclusion.
+        // Selection first, without a probe, so the D-11 refusal or changed-pin
+        // check is decided before any process is launched.
         Detection preliminary = Select(input);
         if (preliminary.readiness == Readiness::Missing ||
             preliminary.requiresSelection ||

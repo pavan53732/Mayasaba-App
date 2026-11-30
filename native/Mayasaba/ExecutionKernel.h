@@ -46,9 +46,24 @@ namespace mayasaba::kernel
         TimedOut,
         Cancelled,
         CaptureFailed,
+        UnsafeWorkingDirectory,
     };
 
     char const* ErrorText(Error) noexcept;
+
+    struct DirectorySafetyCheck
+    {
+        bool safe{ false };
+        std::wstring canonicalPath;
+        std::wstring diagnostic;
+    };
+
+    // Validates that `directory` exists, is a real directory, has no
+    // FILE_ATTRIBUTE_REPARSE_POINT on itself or any component beneath
+    // `confinedRoot` (when supplied), and resolves inside `confinedRoot`.
+    DirectorySafetyCheck ValidateExecutionDirectory(
+        std::wstring const& directory,
+        std::wstring const& confinedRoot = {});
 
     // Bounds are parameters, not constants, so a test can prove the bound is
     // enforced at the boundary instead of only somewhere beyond it.
@@ -78,6 +93,11 @@ namespace mayasaba::kernel
         // Optional UTF-8 bytes fed to standard input, followed by EOF.
         // Empty uses NUL so interactive CLIs never stall waiting on a pipe.
         std::string standardInput;
+        // When true (or when `confinedRootDirectory` is non-empty), Launch()
+        // fails closed with UnsafeWorkingDirectory if `workingDirectory` is
+        // missing, contains a reparse point, or escapes `confinedRootDirectory`.
+        bool requireSafeWorkingDirectory{ false };
+        std::wstring confinedRootDirectory;
     };
 
     struct Outcome

@@ -438,10 +438,14 @@ namespace winrt::Mayasaba::implementation
         for (int i = 0; i < mayasaba::gateway::kCliCount; ++i)
         {
             std::string const key = mayasaba::gateway::CliKey(static_cast<mayasaba::gateway::Cli>(i));
+            savedCliPins_[static_cast<std::size_t>(i)].reset();
+            readinessPinnedPath_[static_cast<std::size_t>(i)].clear();
+            cliPinUserConfirmed_[static_cast<std::size_t>(i)] = false;
             for (auto const& pin : savedPins)
             {
                 if (pin.cliKey == key && !pin.canonicalPath.empty())
                 {
+                    savedCliPins_[static_cast<std::size_t>(i)] = pin;
                     readinessPinnedPath_[static_cast<std::size_t>(i)] = Utf16(pin.canonicalPath);
                     break;
                 }
@@ -975,16 +979,26 @@ namespace winrt::Mayasaba::implementation
         auto keepAlive = get_strong();
         auto uiQueue = DispatcherQueue();
         UiTraceEvent("loadchat-begin", "gen=" + std::to_string(gen));
+        auto const detectionsSnapshot = readiness_;
         std::optional<mayasaba::ProjectRecord> project;
         std::optional<mayasaba::PendingSubmission> pending;
         mayasaba::ContributionsPage historyPage;
         std::vector<TurnTimelineBundle> loadedBundles;
         std::vector<mayasaba::AgentSessionRecord> loadedSessions;
+        std::string revalidationNotice;
         std::string error;
         try
         {
             co_await selectorQueue_.Background();
             project = storage_->Project(id);
+            if (orchestrator_ && orchestrator_->IsProjectStarted(id))
+            {
+                auto const reval = orchestrator_->RevalidateProjectSessions(id, detectionsSnapshot);
+                if (!reval.valid && !reval.reasonEn.empty())
+                {
+                    revalidationNotice = reval.reasonEn;
+                }
+            }
             pending = storage_->Pending(id);
             mayasaba::ContributionsQuery query;
             query.projectId = id;
@@ -1074,18 +1088,7 @@ namespace winrt::Mayasaba::implementation
         ToolTipService::SetToolTip(ProjectPathLabel(), box_value(Utf16(project->canonicalPath)));
         Automation::AutomationProperties::SetName(ProjectPathLabel(),
             hstring{L"Canonical project path: "} + Utf16(project->canonicalPath));
-        bool const started = orchestrator_ && orchestrator_->IsProjectStarted(id);
-        ProjectCondition().Text(project->closed
-            ? L"CLOSED · Explicit Reopen Project required"
-            : (started
-                ? (turnRunInFlight_.load()
-                    ? L"Started · Running three-CLI turn"
-                    : L"Started · Three project-scoped CLIs idle")
-                : L"Bound · Explicit Start required for three-CLI sessions"));
-        ReopenButton().Visibility(project->closed ? Visibility::Visible : Visibility::Collapsed);
-        StartButton().IsEnabled(!project->closed && !startInFlight_);
-        PauseButton().IsEnabled(!project->closed);
-        StopButton().IsEnabled(!project->closed);
+        UpdateSessionControlStates();
         pendingAttemptId_ = pending ? pending->id : "";
         pendingAttemptProject_ = pending ? activeProject_ : "";
         pendingAttemptBody_ = pending ? pending->body : "";
@@ -1118,6 +1121,7 @@ namespace winrt::Mayasaba::implementation
         UpdateComposerState();
         RefreshActionCenterAsync(gen);
         if (pending) ShowNotice(L"A previous Send is unresolved. Its exact text and submission identity are locked; use Reconcile Send.");
+        else if (!revalidationNotice.empty()) ShowNotice(Utf16(revalidationNotice), true);
 
         // A restored project opens in its final layout immediately: no entrance
         // replay for retained history, and no Dock transition for a restored dock.
@@ -1863,6 +1867,7 @@ namespace winrt::Mayasaba::implementation
                 card.identity = "turn:" + b.turn.turnId;
                 if (b.turn.state == "BLOCKED") card.state = mayasaba::ui::EntryState::Blocked;
                 else if (b.turn.state == "STOPPED") card.state = mayasaba::ui::EntryState::Stopped;
+                else if (b.turn.state == "PAUSED") card.state = mayasaba::ui::EntryState::Waiting;
                 else card.state = mayasaba::ui::EntryState::Running;
                 card.title = "Turn #" + std::to_string(b.turn.turnOrdinal) + " · " + b.turn.state;
                 card.consequence = !b.turn.failureReason.empty()
@@ -1872,9 +1877,11 @@ namespace winrt::Mayasaba::implementation
                     " · State: " + b.turn.state;
                 card.nextAction = (b.turn.state == "STOPPED")
                     ? "Sessions stopped by user. Press Start when ready to admit fresh project-scoped sessions."
-                    : (b.turn.state == "BLOCKED"
-                        ? "Inspect details for exact CLI / peer review blocker, fix external CLI auth or configuration, then press Start or retry."
-                        : "Waiting for all three CLI stages to finish.");
+                    : (b.turn.state == "PAUSED")
+                        ? "Sessions paused by user. Press Resume or Start (or send /resume) to continue."
+                        : (b.turn.state == "BLOCKED"
+                            ? "Inspect details for exact CLI / peer review blocker, fix external CLI auth or configuration, then press Start or retry."
+                            : "Waiting for all three CLI stages to finish.");
                 card.detailsAvailable = true;
                 card.details = BuildTurnDetailsMarkdown(b);
                 entries.push_back(std::move(card));
@@ -1911,13 +1918,21 @@ namespace winrt::Mayasaba::implementation
         }
         else if (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_))
         {
-            if (turnRunInFlight_.load())
+            if (orchestrator_->IsProjectPaused(activeProject_))
+            {
+                entry.state = mayasaba::ui::EntryState::Waiting;
+                entry.title = "Sessions paused · turn dispatch held";
+                entry.consequence = "All idle project-scoped CLI sessions are paused. Further turn dispatches wait while prior history stays preserved.";
+                entry.operation = "AgentSession · PAUSED (Pause hold active; Stop not asserted)";
+                entry.nextAction = "Use Resume or Start (or send /resume) to revalidate sessions and continue.";
+            }
+            else if (turnRunInFlight_.load())
             {
                 entry.state = mayasaba::ui::EntryState::Running;
                 entry.title = "Sessions started · processing three-CLI turn";
                 entry.consequence = "All three project-scoped CLI sessions are executing isolated turn stages. No reply is presented until both peer reviews approve the exact final draft digest.";
                 entry.operation = "TurnOrchestrator · isolated responses -> rotating writer -> dual peer reviews";
-                entry.nextAction = "Use Stop at any time to terminate running CLI process trees immediately.";
+                entry.nextAction = "Use Stop at any time to terminate running CLI process trees immediately, or Pause to hold after the current invocation.";
             }
             else
             {
@@ -1960,6 +1975,7 @@ namespace winrt::Mayasaba::implementation
         if (!pendingAttemptId_.empty()) return 1;
         if (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_))
         {
+            if (orchestrator_->IsProjectPaused(activeProject_)) return 5;
             return turnRunInFlight_.load() ? 3 : 4;
         }
         return 2;
@@ -2786,15 +2802,61 @@ namespace winrt::Mayasaba::implementation
 
                 TextBlock impact{};
                 impact.Text(tieNeedsDecision
-                    ? L"Chat, folder selection and every existing project are unaffected. "
-                      L"Mayasaba will not pick between installations for you, and no candidate is "
-                      L"preferred by path order, discovery time or version."
+                    ? (detection->candidates.size() > 1
+                        ? L"Chat, folder selection and every existing project are unaffected. "
+                          L"Mayasaba will not pick between installations for you, and no candidate is "
+                          L"preferred by path order, discovery time or version."
+                        : L"Chat, folder selection and every existing project are unaffected. "
+                          L"Confirm the executable with Recheck or choose another executable before starting CLI sessions.")
                     : L"Chat, folder selection and every existing project are unaffected. "
                       L"Operations that need this CLI stay unavailable until it is resolved.");
                 impact.FontSize(12);
                 impact.TextWrapping(TextWrapping::Wrap);
                 impact.Foreground(Token(L"MayasabaSoftBrush"));
                 body.Children().Append(impact);
+
+                if (detection->requiresSelection && !detection->candidates.empty())
+                {
+                    StackPanel candidatesPanel{};
+                    candidatesPanel.Spacing(4);
+                    for (auto const& cand : detection->candidates)
+                    {
+                        std::wstring const& candPath = cand.identity.canonicalPath;
+                        auto const slash = candPath.find_last_of(L"\\/");
+                        std::wstring const basename = (slash == std::wstring::npos)
+                            ? candPath
+                            : candPath.substr(slash + 1);
+
+                        StackPanel row{};
+                        row.Orientation(Orientation::Horizontal);
+                        row.Spacing(8);
+
+                        Button chooseBtn{};
+                        chooseBtn.Content(winrt::box_value(hstring{ L"Choose " + basename }));
+                        chooseBtn.Padding(Thickness{10, 4, 10, 4});
+                        chooseBtn.CornerRadius(CornerRadius{9});
+                        chooseBtn.SetValue(Automation::AutomationProperties::NameProperty(),
+                            winrt::box_value(hstring{ L"Choose " + basename + L" (" + candPath + L")" }));
+                        ToolTipService::SetToolTip(chooseBtn, winrt::box_value(hstring{ candPath }));
+                        chooseBtn.Click([weak = get_weak(), i, candPath](auto const&, RoutedEventArgs const&)
+                        {
+                            if (auto const self = weak.get()) self->SelectCliCandidate(i, candPath);
+                        });
+                        row.Children().Append(chooseBtn);
+
+                        TextBlock pathLabel{};
+                        pathLabel.Text(hstring{ candPath });
+                        pathLabel.FontFamily(Media::FontFamily{ L"Cascadia Mono" });
+                        pathLabel.FontSize(11);
+                        pathLabel.TextWrapping(TextWrapping::Wrap);
+                        pathLabel.Foreground(Token(L"MayasabaMutedBrush"));
+                        pathLabel.VerticalAlignment(VerticalAlignment::Center);
+                        row.Children().Append(pathLabel);
+
+                        candidatesPanel.Children().Append(row);
+                    }
+                    body.Children().Append(candidatesPanel);
+                }
 
                 StackPanel actions{};
                 actions.Orientation(Orientation::Horizontal);
@@ -2849,6 +2911,8 @@ namespace winrt::Mayasaba::implementation
 
         std::array<std::optional<mayasaba::gateway::Detection>, mayasaba::gateway::kCliCount> observed{};
         std::array<std::wstring, mayasaba::gateway::kCliCount> pinned = readinessPinnedPath_;
+        std::array<std::optional<mayasaba::CliPinRecord>, mayasaba::gateway::kCliCount> savedPins = savedCliPins_;
+        std::array<bool, mayasaba::gateway::kCliCount> confirmed = cliPinUserConfirmed_;
 
         // Its own lane, not the store lane: see the readinessQueue_ comment in the
         // header. Detection reads no store state, and holding the store lane for
@@ -2858,12 +2922,25 @@ namespace winrt::Mayasaba::implementation
         for (int i = 0; i < mayasaba::gateway::kCliCount; ++i)
         {
             auto const cli = static_cast<mayasaba::gateway::Cli>(i);
+            std::optional<mayasaba::gateway::ExecutableIdentity> priorPin;
+            if (savedPins[static_cast<std::size_t>(i)] && !confirmed[static_cast<std::size_t>(i)])
+            {
+                auto const& sp = *savedPins[static_cast<std::size_t>(i)];
+                mayasaba::gateway::ExecutableIdentity id;
+                id.cli = cli;
+                id.canonicalPath = Utf16(sp.canonicalPath);
+                id.stableIdentity = Utf16(sp.stableIdentity);
+                id.sha256 = sp.sha256;
+                priorPin = std::move(id);
+            }
             try
             {
                 // A user-selected path is authoritative and is passed through, so a
                 // re-detection of a chosen installation probes that one and no other.
+                // When an unconfirmed saved pin exists, `priorPin` forces CHECKING
+                // if the binary's disk SHA-256 or canonical path changed.
                 observed[static_cast<std::size_t>(i)] =
-                    mayasaba::gateway::Detect(cli, pinned[static_cast<std::size_t>(i)]);
+                    mayasaba::gateway::Detect(cli, pinned[static_cast<std::size_t>(i)], {}, priorPin);
             }
             catch (std::exception const&)
             {
@@ -2893,12 +2970,121 @@ namespace winrt::Mayasaba::implementation
         co_await DetectReadinessAsync();
     }
 
+    winrt::Windows::Foundation::IAsyncAction MainWindow::PersistCliPinAfterDetectionAsync(int cliIndex)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || !storage_ || cliIndex < 0 || cliIndex >= mayasaba::gateway::kCliCount) co_return;
+
+        auto const cli = static_cast<mayasaba::gateway::Cli>(cliIndex);
+        std::string const key = mayasaba::gateway::CliKey(cli);
+        auto const det = readiness_[static_cast<std::size_t>(cliIndex)];
+        if (det && det->pinned)
+        {
+            mayasaba::CliPinRecord pin;
+            pin.cliKey = key;
+            pin.canonicalPath = Utf8(det->pinned->canonicalPath);
+            pin.sha256 = det->pinned->sha256;
+            pin.stableIdentity = Utf8(det->pinned->stableIdentity);
+            try
+            {
+                co_await selectorQueue_.Background();
+                if (!windowClosed_ && storage_)
+                {
+                    storage_->SaveCliPin(pin);
+                }
+            }
+            catch (...) {}
+            if (!co_await resume_foreground(ui)) co_return;
+            if (!windowClosed_)
+            {
+                savedCliPins_[static_cast<std::size_t>(cliIndex)] = pin;
+            }
+        }
+        else if (savedCliPins_[static_cast<std::size_t>(cliIndex)])
+        {
+            try
+            {
+                co_await selectorQueue_.Background();
+                if (!windowClosed_ && storage_)
+                {
+                    storage_->ClearCliPin(key);
+                }
+            }
+            catch (...) {}
+            if (!co_await resume_foreground(ui)) co_return;
+            if (!windowClosed_)
+            {
+                savedCliPins_[static_cast<std::size_t>(cliIndex)].reset();
+            }
+        }
+    }
+
     winrt::fire_and_forget MainWindow::RecheckCli(int cliIndex)
     {
-        // Recheck is the same detection pass. It is a separate entry point only so
-        // the card's button can name the CLI it belongs to in its own label.
-        (void)cliIndex;
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || cliIndex < 0 || cliIndex >= mayasaba::gateway::kCliCount)
+        {
+            co_await DetectReadinessAsync();
+            co_return;
+        }
+
+        auto const idx = static_cast<std::size_t>(cliIndex);
+        auto const& currentDet = readiness_[idx];
+        bool const awaitingReconfirm = savedCliPins_[idx].has_value() &&
+            currentDet && currentDet->readiness == mayasaba::gateway::Readiness::Checking &&
+            !currentDet->pinned.has_value();
+
+        if (awaitingReconfirm)
+        {
+            std::wstring const& pinnedPath = readinessPinnedPath_[idx];
+            DWORD const attr = pinnedPath.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(pinnedPath.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            {
+                // Pinned file is gone on disk: explicit Recheck clears the stale pin so PATH discovery runs fresh.
+                readinessPinnedPath_[idx].clear();
+                savedCliPins_[idx].reset();
+                cliPinUserConfirmed_[idx] = false;
+                if (storage_)
+                {
+                    std::string const key = mayasaba::gateway::CliKey(static_cast<mayasaba::gateway::Cli>(cliIndex));
+                    try
+                    {
+                        co_await selectorQueue_.Background();
+                        if (!windowClosed_ && storage_) storage_->ClearCliPin(key);
+                    }
+                    catch (...) {}
+                    if (!co_await resume_foreground(ui)) co_return;
+                    if (windowClosed_) co_return;
+                }
+            }
+            else
+            {
+                // Explicit Recheck confirmation of an updated binary on disk.
+                cliPinUserConfirmed_[idx] = true;
+            }
+        }
+
         co_await DetectReadinessAsync();
+        if (!windowClosed_ && cliPinUserConfirmed_[idx])
+        {
+            co_await PersistCliPinAfterDetectionAsync(cliIndex);
+        }
+    }
+
+    winrt::fire_and_forget MainWindow::SelectCliCandidate(int cliIndex, std::wstring canonicalPath)
+    {
+        auto alive = get_strong();
+        if (windowClosed_ || cliIndex < 0 || cliIndex >= mayasaba::gateway::kCliCount || canonicalPath.empty()) co_return;
+
+        auto const cli = static_cast<mayasaba::gateway::Cli>(cliIndex);
+        auto const name = std::wstring{ mayasaba::gateway::CliDisplayName(cli) };
+        readinessPinnedPath_[static_cast<std::size_t>(cliIndex)] = canonicalPath;
+        cliPinUserConfirmed_[static_cast<std::size_t>(cliIndex)] = true;
+        ShowNotice(hstring{ L"Selected " + name + L": " + canonicalPath + L". Probing it now." });
+        co_await DetectReadinessAsync();
+        co_await PersistCliPinAfterDetectionAsync(cliIndex);
     }
 
     winrt::fire_and_forget MainWindow::LocateCli(int cliIndex)
@@ -2949,29 +3135,10 @@ namespace winrt::Mayasaba::implementation
         // whether this file actually answers, and a file that does not becomes
         // PROBE_FAILED with its own cause rather than being silently replaced.
         readinessPinnedPath_[static_cast<std::size_t>(cliIndex)] = chosen.Path().c_str();
+        cliPinUserConfirmed_[static_cast<std::size_t>(cliIndex)] = true;
         ShowNotice(hstring{ L"Selected " + name + L": " + std::wstring{ chosen.Path().c_str() } + L". Probing it now." });
         co_await DetectReadinessAsync();
-        if (!windowClosed_ && storage_)
-        {
-            auto const det = readiness_[static_cast<std::size_t>(cliIndex)];
-            if (det && det->pinned)
-            {
-                mayasaba::CliPinRecord pin;
-                pin.cliKey = mayasaba::gateway::CliKey(cli);
-                pin.canonicalPath = Utf8(det->pinned->canonicalPath);
-                pin.sha256 = det->pinned->sha256;
-                pin.stableIdentity = Utf8(det->pinned->stableIdentity);
-                try
-                {
-                    co_await selectorQueue_.Background();
-                    if (!windowClosed_ && storage_)
-                    {
-                        storage_->SaveCliPin(pin);
-                    }
-                }
-                catch (...) {}
-            }
-        }
+        co_await PersistCliPinAfterDetectionAsync(cliIndex);
     }
 
     // Bounded hero pointer tilt (+/- 4 degrees). It is optional by construction:
@@ -5147,6 +5314,57 @@ namespace winrt::Mayasaba::implementation
     }
 
 
+    void MainWindow::UpdateSessionControlStates()
+    {
+        if (projectClosed_)
+        {
+            ProjectCondition().Text(L"CLOSED · Explicit Reopen Project required");
+            ReopenButton().Visibility(Visibility::Visible);
+            StartButton().Visibility(Visibility::Visible);
+            StartButton().IsEnabled(false);
+            PauseButton().Visibility(Visibility::Collapsed);
+            ResumeButton().Visibility(Visibility::Collapsed);
+            StopButton().IsEnabled(false);
+            return;
+        }
+
+        ReopenButton().Visibility(Visibility::Collapsed);
+        StopButton().IsEnabled(true);
+
+        bool const started = orchestrator_ && orchestrator_->IsProjectStarted(activeProject_);
+        bool const paused = orchestrator_ && orchestrator_->IsProjectPaused(activeProject_);
+
+        if (started)
+        {
+            if (paused)
+            {
+                ProjectCondition().Text(L"PAUSED · Sessions held; resume required");
+                StartButton().Visibility(Visibility::Collapsed);
+                PauseButton().Visibility(Visibility::Collapsed);
+                ResumeButton().Visibility(Visibility::Visible);
+                ResumeButton().IsEnabled(!startInFlight_);
+            }
+            else
+            {
+                ProjectCondition().Text(turnRunInFlight_.load()
+                    ? L"Started · Running three-CLI turn"
+                    : L"Started · Three project-scoped CLIs idle");
+                StartButton().Visibility(Visibility::Collapsed);
+                PauseButton().Visibility(Visibility::Visible);
+                PauseButton().IsEnabled(!startInFlight_);
+                ResumeButton().Visibility(Visibility::Collapsed);
+            }
+        }
+        else
+        {
+            ProjectCondition().Text(L"Bound · Explicit Start required for three-CLI sessions");
+            StartButton().Visibility(Visibility::Visible);
+            StartButton().IsEnabled(!startInFlight_);
+            PauseButton().Visibility(Visibility::Collapsed);
+            ResumeButton().Visibility(Visibility::Collapsed);
+        }
+    }
+
     void MainWindow::OnStart(IInspectable const&, RoutedEventArgs const&)
     {
         if (windowClosed_ || !storage_ || !orchestrator_ || activeProject_.empty())
@@ -5164,7 +5382,20 @@ namespace winrt::Mayasaba::implementation
 
     void MainWindow::OnPause(IInspectable const&, RoutedEventArgs const&)
     {
-        ShowNotice(L"Pause is not supported in this build; use Stop to halt active CLI sessions immediately.");
+        if (windowClosed_ || !storage_ || !orchestrator_ || activeProject_.empty() || projectClosed_)
+        {
+            return;
+        }
+        PauseSessionsAsync(activeProject_, selectorGeneration_.load());
+    }
+
+    void MainWindow::OnResume(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (windowClosed_ || !storage_ || !orchestrator_ || activeProject_.empty() || projectClosed_)
+        {
+            return;
+        }
+        ResumeSessionsAsync(activeProject_, selectorGeneration_.load());
     }
 
     void MainWindow::OnStop(IInspectable const&, RoutedEventArgs const&)
@@ -5175,6 +5406,76 @@ namespace winrt::Mayasaba::implementation
             return;
         }
         StopSessionsAsync(activeProject_, selectorGeneration_.load());
+    }
+
+    winrt::fire_and_forget MainWindow::PauseSessionsAsync(std::string projectId, uint64_t gen)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || !storage_ || !orchestrator_ || projectId.empty()) co_return;
+
+        PauseButton().IsEnabled(false);
+        ShowNotice(L"Pausing active project sessions...");
+
+        mayasaba::orchestrator::PauseOutcome outcome;
+        try
+        {
+            co_await orchestratorQueue_.Background();
+            outcome = orchestrator_->ExplicitPause(projectId);
+        }
+        catch (std::exception const& e)
+        {
+            outcome.ok = false;
+            outcome.summaryEn = e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+
+        UpdateSessionControlStates();
+        ShowNotice(Utf16(outcome.summaryEn), !outcome.ok);
+        RenderHistory(false);
+    }
+
+    winrt::fire_and_forget MainWindow::ResumeSessionsAsync(std::string projectId, uint64_t gen)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (startInFlight_ || windowClosed_ || !storage_ || !orchestrator_ || projectId.empty()) co_return;
+
+        startInFlight_ = true;
+        ResumeButton().IsEnabled(false);
+        ShowNotice(L"Revalidating and resuming paused project sessions...");
+
+        auto const detections = readiness_;
+        mayasaba::orchestrator::ResumeOutcome outcome;
+        try
+        {
+            co_await orchestratorQueue_.Background();
+            outcome = orchestrator_->ExplicitResume(projectId, detections);
+        }
+        catch (std::exception const& e)
+        {
+            outcome.failureReasonEn = e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        startInFlight_ = false;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+
+        UpdateSessionControlStates();
+        if (outcome.ok)
+        {
+            sessionCache_ = outcome.sessions;
+            ShowNotice(Utf16(outcome.summaryEn));
+            RenderHistory(false);
+            RunTurnsForProjectAsync(projectId, gen);
+        }
+        else
+        {
+            ShowNotice(Utf16(outcome.failureReasonEn.empty() ? outcome.summaryEn : outcome.failureReasonEn), true);
+            RenderHistory(false);
+        }
     }
 
     winrt::fire_and_forget MainWindow::StartSessionsAsync(std::string projectId, uint64_t gen)
@@ -5242,6 +5543,7 @@ namespace winrt::Mayasaba::implementation
         }
 
         ProjectCondition().Text(L"Started · Three project-scoped CLIs idle");
+        UpdateSessionControlStates();
         ShowNotice(Utf16(outcome.summaryEn));
         RenderHistory(false);
         RunTurnsForProjectAsync(projectId, gen);
@@ -5271,6 +5573,7 @@ namespace winrt::Mayasaba::implementation
         if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
 
         turnRunInFlight_ = false;
+        UpdateSessionControlStates();
         ProjectCondition().Text(L"Stopped · Explicit Start required for three-CLI sessions");
         if (!error.empty())
         {

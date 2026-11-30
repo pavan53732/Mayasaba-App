@@ -1,4 +1,5 @@
 #include "Storage.h"
+#include "CanonicalJson.h"
 #include "ProjectRoot.h"
 #include "NativeIds.h"
 #include "ProtectedDraft.h"
@@ -3680,7 +3681,7 @@ namespace mayasaba
                 Statement version(db_, "PRAGMA user_version;");
                 Check(sqlite3_step(version.value), db_);
                 schemaVersion = sqlite3_column_int(version.value, 0);
-                if (schemaVersion > 5) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
+                if (schemaVersion > 6) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
             }
             Exec("PRAGMA foreign_keys=ON;");
             Exec("PRAGMA journal_mode=WAL;");
@@ -3722,7 +3723,8 @@ namespace mayasaba
             }
 
             // If migration is needed, perform consistent verified pre-migration online backup first
-            if (hasProjectsTable && schemaVersion < 5)
+            std::wstring backupPathForManifest;
+            if (hasProjectsTable && schemaVersion < 6)
             {
                 auto backupPath = file.wstring() + L".pre_migration.bak";
                 if (std::filesystem::exists(backupPath)) backupPath += L".v2." + Utf8ToWide(NewUuid());
@@ -3761,6 +3763,7 @@ namespace mayasaba
                     }
                 }
                 sqlite3_close(pDest);
+                backupPathForManifest = backupPath;
             }
             openSchemaPhase_ = true;
             Exec("BEGIN IMMEDIATE;");
@@ -4134,8 +4137,209 @@ namespace mayasaba
                  "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
             Exec("CREATE INDEX IF NOT EXISTS consolidated_replies_project ON consolidated_chat_replies(project_id, turn_ordinal);");
 
-            Exec("PRAGMA user_version=5;");
+            // ------------------------------------------------------------------
+            // Schema v6: MCF-v2 durable envelope tracking, Context Synchronizer
+            // snapshots/applications, tasks/leases, quiescent closure & control-only turns
+            // ------------------------------------------------------------------
+            auto hasColumn = [&](char const* table, char const* column) -> bool
+            {
+                std::string sql = std::string("PRAGMA table_info(") + table + ");";
+                Statement info(db_, sql.c_str());
+                while (sqlite3_step(info.value) == SQLITE_ROW)
+                {
+                    if (Text(info.value, 1) == column) return true;
+                }
+                return false;
+            };
+
+            if (!hasColumn("projects", "approved_epoch"))
+                Exec("ALTER TABLE projects ADD COLUMN approved_epoch INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("projects", "closure_status"))
+            {
+                Exec("ALTER TABLE projects ADD COLUMN closure_status TEXT NOT NULL DEFAULT 'OPEN';");
+                Exec("UPDATE projects SET closure_status='CLOSED' WHERE closed != 0;");
+            }
+            if (!hasColumn("projects", "admission_fence_generation"))
+                Exec("ALTER TABLE projects ADD COLUMN admission_fence_generation INTEGER NOT NULL DEFAULT 0;");
+
+            if (!hasColumn("contributions", "is_control_only"))
+                Exec("ALTER TABLE contributions ADD COLUMN is_control_only INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("chat_turns", "is_control_only"))
+                Exec("ALTER TABLE chat_turns ADD COLUMN is_control_only INTEGER NOT NULL DEFAULT 0;");
+
+            if (!hasColumn("outbox_envelopes", "retry_count"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("outbox_envelopes", "ack_state"))
+            {
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN ack_state TEXT NOT NULL DEFAULT 'QUEUED';");
+                Exec("UPDATE outbox_envelopes SET ack_state='ACKNOWLEDGED' WHERE dispatched != 0;");
+            }
+            if (!hasColumn("outbox_envelopes", "session_id"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN session_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("outbox_envelopes", "contribution_id"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN contribution_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("outbox_envelopes", "context_digest"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN context_digest TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("outbox_envelopes", "superseded"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("outbox_envelopes", "next_retry_at_utc"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN next_retry_at_utc TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("outbox_envelopes", "last_error"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN last_error TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("outbox_envelopes", "updated_at_utc"))
+                Exec("ALTER TABLE outbox_envelopes ADD COLUMN updated_at_utc TEXT NOT NULL DEFAULT '';");
+
+            if (!hasColumn("inbox_envelopes", "session_id"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN session_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("inbox_envelopes", "contribution_id"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN contribution_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("inbox_envelopes", "context_digest"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN context_digest TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("inbox_envelopes", "superseded"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("inbox_envelopes", "ack_state"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN ack_state TEXT NOT NULL DEFAULT 'RECEIVED';");
+            if (!hasColumn("inbox_envelopes", "rejected_reason"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN rejected_reason TEXT NOT NULL DEFAULT '';");
+
+            Exec("CREATE TABLE IF NOT EXISTS inbox_receipts("
+                 "receipt_id TEXT PRIMARY KEY,"
+                 "envelope_id TEXT NOT NULL UNIQUE,"
+                 "project_id TEXT NOT NULL,"
+                 "approved_epoch TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL DEFAULT '',"
+                 "contribution_id TEXT NOT NULL DEFAULT '',"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "ordering_scope TEXT NOT NULL,"
+                 "sequence INTEGER NOT NULL,"
+                 "payload_digest TEXT NOT NULL,"
+                 "ack_state TEXT NOT NULL DEFAULT 'RECEIVED',"
+                 "received_at_utc TEXT NOT NULL,"
+                 "acknowledged_at_utc TEXT NOT NULL DEFAULT '');");
+            Exec("CREATE INDEX IF NOT EXISTS inbox_receipts_project ON inbox_receipts(project_id, ordering_scope, sequence);");
+
+            Exec("CREATE TABLE IF NOT EXISTS outbox_attempts("
+                 "attempt_id TEXT PRIMARY KEY,"
+                 "envelope_id TEXT NOT NULL REFERENCES outbox_envelopes(envelope_id),"
+                 "attempt_number INTEGER NOT NULL,"
+                 "outcome TEXT NOT NULL,"
+                 "error_message TEXT NOT NULL DEFAULT '',"
+                 "attempted_at_utc TEXT NOT NULL,"
+                 "UNIQUE(envelope_id, attempt_number));");
+            Exec("CREATE INDEX IF NOT EXISTS outbox_attempts_envelope ON outbox_attempts(envelope_id, attempt_number);");
+
+            Exec("CREATE TABLE IF NOT EXISTS dead_letters("
+                 "dead_letter_id TEXT PRIMARY KEY,"
+                 "envelope_id TEXT NOT NULL UNIQUE REFERENCES outbox_envelopes(envelope_id),"
+                 "project_id TEXT NOT NULL,"
+                 "approved_epoch TEXT NOT NULL,"
+                 "message_class TEXT NOT NULL,"
+                 "operation_id TEXT NOT NULL,"
+                 "effect_id TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL DEFAULT '',"
+                 "contribution_id TEXT NOT NULL DEFAULT '',"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "retry_count INTEGER NOT NULL,"
+                 "reason TEXT NOT NULL,"
+                 "replayed_envelope_id TEXT NOT NULL DEFAULT '',"
+                 "superseded INTEGER NOT NULL DEFAULT 0,"
+                 "dead_lettered_at_utc TEXT NOT NULL);");
+            Exec("CREATE INDEX IF NOT EXISTS dead_letters_project ON dead_letters(project_id, dead_lettered_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS context_snapshots("
+                 "snapshot_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "context_version INTEGER NOT NULL,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "purpose TEXT NOT NULL DEFAULT 'TURN',"
+                 "coverage_result TEXT NOT NULL DEFAULT 'COMPLETE',"
+                 "state TEXT NOT NULL DEFAULT 'BUILDING',"
+                 "canonical_payload TEXT NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "source_manifest_json TEXT NOT NULL DEFAULT '[]',"
+                 "omitted_dependencies_json TEXT NOT NULL DEFAULT '[]',"
+                 "error_message TEXT NOT NULL DEFAULT '',"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(project_id, approved_epoch, context_version));");
+            Exec("CREATE INDEX IF NOT EXISTS context_snapshots_lookup ON context_snapshots(project_id, approved_epoch, context_digest);");
+            Exec("CREATE TRIGGER IF NOT EXISTS trg_context_snapshots_immutable "
+                 "BEFORE UPDATE ON context_snapshots "
+                 "WHEN NEW.project_id != OLD.project_id "
+                 "  OR NEW.approved_epoch != OLD.approved_epoch "
+                 "  OR NEW.context_version != OLD.context_version "
+                 "  OR NEW.canonical_payload != OLD.canonical_payload "
+                 "  OR NEW.context_digest != OLD.context_digest "
+                 "BEGIN "
+                 "  SELECT RAISE(ABORT, 'context_snapshots canonical content and identity are immutable'); "
+                 "END;");
+
+            Exec("CREATE TABLE IF NOT EXISTS context_applications("
+                 "application_id TEXT PRIMARY KEY,"
+                 "snapshot_id TEXT NOT NULL REFERENCES context_snapshots(snapshot_id),"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "context_digest TEXT NOT NULL,"
+                 "cli_key TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL,"
+                 "state TEXT NOT NULL,"
+                 "envelope_id TEXT NOT NULL DEFAULT '',"
+                 "observation_method TEXT NOT NULL DEFAULT '',"
+                 "error_message TEXT NOT NULL DEFAULT '',"
+                 "applied_at_utc TEXT NOT NULL DEFAULT '',"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(snapshot_id, cli_key, session_id));");
+            Exec("CREATE INDEX IF NOT EXISTS context_applications_barrier ON context_applications(project_id, approved_epoch, context_digest, cli_key, state);");
+
+            Exec("CREATE TABLE IF NOT EXISTS project_closures("
+                 "closure_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "action TEXT NOT NULL,"
+                 "operation_id TEXT NOT NULL DEFAULT '',"
+                 "expected_version INTEGER NOT NULL,"
+                 "resulting_version INTEGER NOT NULL,"
+                 "predecessor_closure_id TEXT NOT NULL DEFAULT '',"
+                 "fence_generation INTEGER NOT NULL DEFAULT 0,"
+                 "blockers_json TEXT NOT NULL DEFAULT '[]',"
+                 "reason_en TEXT NOT NULL DEFAULT '',"
+                 "recorded_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS project_closures_project ON project_closures(project_id, recorded_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS tasks("
+                 "task_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "task_contract_digest TEXT NOT NULL DEFAULT '',"
+                 "state TEXT NOT NULL DEFAULT 'PROPOSED',"
+                 "assigned_cli TEXT NOT NULL DEFAULT '',"
+                 "record_version INTEGER NOT NULL DEFAULT 1,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project_id, state);");
+
+            Exec("CREATE TABLE IF NOT EXISTS leases("
+                 "lease_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "task_id TEXT NOT NULL REFERENCES tasks(task_id),"
+                 "attempt_id TEXT NOT NULL,"
+                 "cli_key TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL DEFAULT '',"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "fencing_version INTEGER NOT NULL DEFAULT 1,"
+                 "state TEXT NOT NULL DEFAULT 'REQUESTED',"
+                 "consumed_active_ms INTEGER NOT NULL DEFAULT 0,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS leases_project ON leases(project_id, state);");
+
+            Exec("PRAGMA user_version=6;");
             Exec("COMMIT;");
+            if (!backupPathForManifest.empty())
+            {
+                RecordVerifiedBackup(WideToUtf8(backupPathForManifest));
+            }
             ReconcileCrashOperations();
             RecoverInterruptedCleanups();
             EvaluateCleanup("STARTUP");
@@ -4212,24 +4416,30 @@ namespace mayasaba
     std::optional<ProjectRecord> Storage::Project(std::string const& id)
     {
         std::lock_guard lock(mutex_);
-        Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at,''), coalesce(filesystem_identity,''), domain_id FROM projects WHERE id=?1;");
+        Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at,''), coalesce(filesystem_identity,''), domain_id, "
+                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation FROM projects WHERE id=?1;");
         Bind(q.value, 1, id);
         int rc = sqlite3_step(q.value);
         if (rc == SQLITE_DONE) return std::nullopt;
         Check(rc, db_);
         return ProjectRecord{Text(q.value, 0), Text(q.value, 1), Text(q.value, 2), ReadDraft(Text(q.value, 3)),
-            sqlite3_column_int(q.value, 4) != 0, sqlite3_column_int(q.value, 5), Text(q.value, 6), Text(q.value, 7), Text(q.value, 8)};
+            sqlite3_column_int(q.value, 4) != 0, sqlite3_column_int(q.value, 5), Text(q.value, 6), Text(q.value, 7), Text(q.value, 8),
+            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)), Text(q.value, 10),
+            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))};
     }
     std::optional<ProjectRecord> Storage::ProjectByFilesystemIdentity(std::string const& fsId)
     {
         std::lock_guard lock(mutex_);
-        Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at,''), coalesce(filesystem_identity,''), domain_id FROM projects WHERE filesystem_identity=?1 OR id=?1;");
+        Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at,''), coalesce(filesystem_identity,''), domain_id, "
+                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation FROM projects WHERE filesystem_identity=?1 OR id=?1;");
         Bind(q.value, 1, fsId);
         int rc = sqlite3_step(q.value);
         if (rc == SQLITE_DONE) return std::nullopt;
         Check(rc, db_);
         return ProjectRecord{Text(q.value, 0), Text(q.value, 1), Text(q.value, 2), ReadDraft(Text(q.value, 3)),
-            sqlite3_column_int(q.value, 4) != 0, sqlite3_column_int(q.value, 5), Text(q.value, 6), Text(q.value, 7), Text(q.value, 8)};
+            sqlite3_column_int(q.value, 4) != 0, sqlite3_column_int(q.value, 5), Text(q.value, 6), Text(q.value, 7), Text(q.value, 8),
+            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)), Text(q.value, 10),
+            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))};
     }
     bool Storage::HasAnyProjects()
     {
@@ -4242,7 +4452,8 @@ namespace mayasaba
     std::vector<ProjectRecord> Storage::RecentProjects(size_t limit)
     {
         std::lock_guard lock(mutex_);
-        Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at, ''), coalesce(filesystem_identity, ''), domain_id "
+        Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at, ''), coalesce(filesystem_identity, ''), domain_id, "
+                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation "
                          "FROM projects "
                          "ORDER BY (CASE WHEN last_opened_at IS NOT NULL AND last_opened_at != '' THEN 0 ELSE 1 END), "
                          "last_opened_at DESC, id ASC LIMIT ?1;");
@@ -4258,7 +4469,10 @@ namespace mayasaba
                 sqlite3_column_int(q.value, 4) != 0,
                 sqlite3_column_int(q.value, 5),
                 Text(q.value, 6),
-                Text(q.value, 7), Text(q.value, 8)
+                Text(q.value, 7), Text(q.value, 8),
+                static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)),
+                Text(q.value, 10),
+                static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))
             });
         }
         return result;
@@ -4306,7 +4520,8 @@ namespace mayasaba
 
             // 2. Data query with deterministic ordering and bounded pagination
             Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, "
-                             "coalesce(last_opened_at, ''), coalesce(filesystem_identity, ''), domain_id "
+                             "coalesce(last_opened_at, ''), coalesce(filesystem_identity, ''), domain_id, "
+                             "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation "
                              "FROM projects "
                              "WHERE (?1 = '' OR (display_name LIKE ?2 ESCAPE '\\' OR canonical_path LIKE ?2 ESCAPE '\\')) "
                              "  AND (?3 = 0 OR (?3 = 1 AND closed = 0) OR (?3 = 2 AND closed != 0)) "
@@ -4328,7 +4543,10 @@ namespace mayasaba
                     sqlite3_column_int(q.value, 4) != 0,
                     sqlite3_column_int(q.value, 5),
                     Text(q.value, 6),
-                    Text(q.value, 7), Text(q.value, 8)
+                    Text(q.value, 7), Text(q.value, 8),
+                    static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)),
+                    Text(q.value, 10),
+                    static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))
                 });
             }
             Check(rc, db_);
@@ -4364,11 +4582,14 @@ namespace mayasaba
             throw std::runtime_error("Invalid selection identity or payload bound");
         auto read = [&](std::string const& key) -> ProjectRecord
         {
-            Statement q(db_, "SELECT id,display_name,canonical_path,draft,closed,version,coalesce(last_opened_at,''),filesystem_identity,domain_id FROM projects WHERE id=?1;");
+            Statement q(db_, "SELECT id,display_name,canonical_path,draft,closed,version,coalesce(last_opened_at,''),filesystem_identity,domain_id,"
+                             "approved_epoch,coalesce(closure_status,CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END),admission_fence_generation FROM projects WHERE id=?1;");
             Bind(q.value, 1, key);
             if (sqlite3_step(q.value) != SQLITE_ROW) throw std::runtime_error("Project record unavailable");
             return {Text(q.value,0),Text(q.value,1),Text(q.value,2),ReadDraft(Text(q.value,3)),sqlite3_column_int(q.value,4)!=0,
-                sqlite3_column_int(q.value,5),Text(q.value,6),Text(q.value,7),Text(q.value,8)};
+                sqlite3_column_int(q.value,5),Text(q.value,6),Text(q.value,7),Text(q.value,8),
+                static_cast<std::uint64_t>(sqlite3_column_int64(q.value,9)),Text(q.value,10),
+                static_cast<std::uint64_t>(sqlite3_column_int64(q.value,11))};
         };
         Exec("BEGIN IMMEDIATE;");
         try

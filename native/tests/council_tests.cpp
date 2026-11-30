@@ -1,0 +1,839 @@
+#include "CouncilEngine.h"
+#include "PlanSyncService.h"
+#include "RequirementDecisionService.h"
+
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#define EXPECT(cond) \
+    do { \
+        if (!(cond)) { \
+            throw std::runtime_error(std::string("Assertion failed: ") + #cond + \
+                " at " + __FILE__ + ":" + std::to_string(__LINE__)); \
+        } \
+    } while (0)
+
+#define EXPECT_OP(op) \
+    do { \
+        auto const& _res = (op); \
+        if (!_res.ok) { \
+            throw std::runtime_error(std::string("Operation failed: ") + #op + \
+                " [code=" + _res.errorCode + " msg=" + _res.messageEn + "]" + \
+                " at " + __FILE__ + ":" + std::to_string(__LINE__)); \
+        } \
+    } while (0)
+
+namespace
+{
+    using namespace mayasaba;
+    using namespace mayasaba::council;
+    using namespace mayasaba::decisions;
+    using namespace mayasaba::plansync;
+    using namespace mayasaba::gateway;
+
+    int gPassed = 0;
+    std::vector<std::string> gFailures;
+
+    void Run(char const* id, char const* name, void (*fn)())
+    {
+        std::cout << "  [" << id << "] " << name << " ... " << std::flush;
+        try
+        {
+            fn();
+            std::cout << "PASS\n";
+            ++gPassed;
+        }
+        catch (std::exception const& ex)
+        {
+            std::cout << "FAIL: " << ex.what() << "\n";
+            gFailures.push_back(std::string(id) + ": " + ex.what());
+        }
+        catch (...)
+        {
+            std::cout << "FAIL: unknown exception\n";
+            gFailures.push_back(std::string(id) + ": unknown exception");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Test 1: Role rotation formula i = (d + r - 1) mod 3 & 6 directed critiques
+    // ------------------------------------------------------------------
+    void TestCouncilRoleRotationAndCritiqueAssignments()
+    {
+        // Check pure role formula over (d, r)
+        // d=1, r=1 -> (1 + 1 - 1) % 3 = 1 (KiloCode)
+        auto r11 = CouncilEngine::ComputeRoles(1, 1);
+        EXPECT(r11.chairProposer == Cli::KiloCode);
+
+        // d=1, r=2 -> (1 + 2 - 1) % 3 = 2 (ClaudeCode)
+        auto r12 = CouncilEngine::ComputeRoles(1, 2);
+        EXPECT(r12.chairProposer == Cli::ClaudeCode);
+
+        // d=2, r=1 -> (2 + 1 - 1) % 3 = 2 (ClaudeCode)
+        auto r21 = CouncilEngine::ComputeRoles(2, 1);
+        EXPECT(r21.chairProposer == Cli::ClaudeCode);
+
+        // d=3, r=1 -> (3 + 1 - 1) % 3 = 0 (Hermes)
+        auto r31 = CouncilEngine::ComputeRoles(3, 1);
+        EXPECT(r31.chairProposer == Cli::Hermes);
+
+        InMemoryCouncilRepository repo;
+        CouncilEngine engine(repo);
+
+        std::string const projId = "proj-council-1";
+        std::string const ctxDig = std::string(64, '0');
+
+        CreateDecisionPointRequest req;
+        req.projectId = projId;
+        req.triggerClass = TriggerClass::LifecycleGate;
+        req.normalizedSubject = "Data ingestion architecture selection";
+        req.questionEn = "Which data ingestion pipeline format shall be approved for project files?";
+        req.approvedEpoch = 1;
+        req.contextDigest = ctxDig;
+        req.baselineContractDigest = std::string(64, 'a');
+
+        auto ptRes = engine.CreateCouncilPoint(req);
+        EXPECT(ptRes.ok);
+        EXPECT(ptRes.point.has_value());
+        EXPECT(ptRes.initialRound.has_value());
+        EXPECT(ptRes.initialRound->roles.chairProposer == Cli::Hermes); // d=0, r=1 -> 0 (Hermes)
+
+        std::string const roundId = ptRes.initialRound->roundId;
+
+        // Must fail to collect proposals before baselines
+        CouncilProposalInput p1;
+        p1.cli = Cli::Hermes;
+        p1.sessionId = "sess-h";
+        p1.approvedEpoch = 1;
+        p1.contextDigest = ctxDig;
+        p1.optionTitleEn = "Hermes streaming JSON";
+        p1.rationaleEn = "Hermes proposes streaming JSON format for robust parsing.";
+        p1.expectedCostEn = "Low memory overhead.";
+        p1.risksEn = "Slightly higher CPU usage during parsing.";
+        p1.reversibilityEn = "High reversibility via configuration change.";
+        ClaimInput c1;
+        c1.claimId = "CLAIM-H1";
+        c1.statementEn = "JSON streaming reduces memory usage during data processing.";
+        p1.claims.push_back(c1);
+
+        auto submitBeforeBaselines = engine.SubmitProposal(roundId, p1);
+        EXPECT(!submitBeforeBaselines.ok);
+
+        // Supply verified baselines for all 3 CLIs
+        std::array<SessionBaselineProof, kCliCount> baselines;
+        baselines[0] = { Cli::Hermes, "sess-h", 1, ctxDig, true };
+        baselines[1] = { Cli::KiloCode, "sess-k", 1, ctxDig, true };
+        baselines[2] = { Cli::ClaudeCode, "sess-c", 1, ctxDig, true };
+
+        auto beginRes = engine.BeginProposalCollection(roundId, baselines);
+        EXPECT(beginRes.ok);
+
+        // Submit proposals for all 3
+        EXPECT_OP(engine.SubmitProposal(roundId, p1));
+
+        CouncilProposalInput p2;
+        p2.cli = Cli::KiloCode;
+        p2.sessionId = "sess-k";
+        p2.approvedEpoch = 1;
+        p2.contextDigest = ctxDig;
+        p2.optionTitleEn = "Kilo binary records";
+        p2.rationaleEn = "Kilo Code proposes flat binary records for high speed.";
+        p2.expectedCostEn = "Zero parse overhead.";
+        p2.risksEn = "Schema changes require version tags.";
+        p2.reversibilityEn = "Moderate reversibility.";
+        ClaimInput c2;
+        c2.claimId = "CLAIM-K1";
+        c2.statementEn = "Flat binary records avoid extra parse delay.";
+        p2.claims.push_back(c2);
+        EXPECT_OP(engine.SubmitProposal(roundId, p2));
+
+        CouncilProposalInput p3;
+        p3.cli = Cli::ClaudeCode;
+        p3.sessionId = "sess-c";
+        p3.approvedEpoch = 1;
+        p3.contextDigest = ctxDig;
+        p3.optionTitleEn = "Claude canonical JSON";
+        p3.rationaleEn = "Claude Code proposes canonical JSON format for secure hashing.";
+        p3.expectedCostEn = "Minimal CPU cost.";
+        p3.risksEn = "Strict sorting requirement on keys.";
+        p3.reversibilityEn = "High reversibility.";
+        ClaimInput c3;
+        c3.claimId = "CLAIM-C1";
+        c3.statementEn = "Canonical JSON produces standard records across all three agent platforms.";
+        p3.claims.push_back(c3);
+        EXPECT_OP(engine.SubmitProposal(roundId, p3));
+
+        // Before freezing, disclosed proposals must be empty
+        EXPECT(engine.GetDisclosedProposals(roundId).empty());
+
+        // Freeze proposals and assign directed critiques
+        auto freezeRes = engine.FreezeProposalsAndAssignCritiques(roundId);
+        EXPECT(freezeRes.ok);
+
+        // Now disclosed proposals are visible
+        auto disclosed = engine.GetDisclosedProposals(roundId);
+        EXPECT(disclosed.size() == 3);
+
+        // Verify exactly 6 directed critique assignments exist (no self-critiques)
+        auto roundOpt = repo.GetRound(roundId);
+        EXPECT(roundOpt.has_value());
+        EXPECT(roundOpt->critiqueAssignments.size() == 6);
+
+        for (auto const& ac : roundOpt->critiqueAssignments)
+        {
+            EXPECT(ac.reviewerCli != ac.targetCli); // Zero self-critiques
+        }
+
+        // Self-critique submission must be refused
+        CritiqueInput selfCrit;
+        selfCrit.reviewerCli = Cli::Hermes;
+        selfCrit.targetCli = Cli::Hermes;
+        selfCrit.summaryEn = "Self critique should never be permitted.";
+        selfCrit.failureConditionEn = "Identical reviewer and target CLI.";
+        selfCrit.falsifiableCheckEn = "Compiler assertion on reviewer != target.";
+        auto selfRes = engine.SubmitDirectedCritique(roundId, selfCrit);
+        EXPECT(!selfRes.ok);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 2: Full council lifecycle to consensus & CandidateDecisionOutcome
+    // ------------------------------------------------------------------
+    void TestFullCouncilLifecycleToConsensus()
+    {
+        InMemoryCouncilRepository repo;
+        CouncilEngine engine(repo);
+
+        std::string const projId = "proj-council-2";
+        std::string const ctxDig = std::string(64, '0');
+
+        EvidenceRecord ev;
+        ev.evidenceId = "E-SQLITE-1";
+        ev.state = EvidenceState::Supported;
+        ev.observationIdentity = "obs-winsqlite3-wal";
+        std::vector<EvidenceRecord> evStore = { ev };
+
+        CreateDecisionPointRequest req;
+        req.projectId = projId;
+        req.triggerClass = TriggerClass::LifecycleGate;
+        req.normalizedSubject = "SQLite vs Flat File";
+        req.questionEn = "Shall SQLite with WAL mode be adopted for controller storage?";
+        req.approvedEpoch = 1;
+        req.contextDigest = ctxDig;
+        req.baselineContractDigest = std::string(64, 'b');
+
+        auto ptRes = engine.CreateCouncilPoint(req);
+        EXPECT(ptRes.ok);
+        std::string const roundId = ptRes.initialRound->roundId;
+
+        std::array<SessionBaselineProof, kCliCount> baselines;
+        baselines[0] = { Cli::Hermes, "sess-h", 1, ctxDig, true };
+        baselines[1] = { Cli::KiloCode, "sess-k", 1, ctxDig, true };
+        baselines[2] = { Cli::ClaudeCode, "sess-c", 1, ctxDig, true };
+        EXPECT(engine.BeginProposalCollection(roundId, baselines).ok);
+
+        CouncilProposalInput p1;
+        p1.cli = Cli::Hermes;
+        p1.sessionId = "sess-h";
+        p1.approvedEpoch = 1;
+        p1.contextDigest = ctxDig;
+        p1.optionTitleEn = "Hermes SQLite proposal";
+        p1.rationaleEn = "Hermes strongly recommends SQLite for local controller state.";
+        p1.expectedCostEn = "Zero infrastructure cost.";
+        p1.risksEn = "Single writer queue needed.";
+        p1.reversibilityEn = "High reversibility.";
+        ClaimInput cl1;
+        cl1.claimId = "C-H";
+        cl1.statementEn = "SQLite provides atomic transaction guarantees.";
+        cl1.classification = ClaimClassification::EmpiricalObservation;
+        cl1.loadBearing = true;
+        cl1.sourceIds = { "E-SQLITE-1" };
+        cl1.evidenceState = EvidenceState::Supported;
+        p1.claims.push_back(cl1);
+
+        CouncilProposalInput p2;
+        p2.cli = Cli::KiloCode;
+        p2.sessionId = "sess-k";
+        p2.approvedEpoch = 1;
+        p2.contextDigest = ctxDig;
+        p2.optionTitleEn = "Kilo SQLite proposal";
+        p2.rationaleEn = "Kilo Code supports SQLite WAL mode for multiple operations.";
+        p2.expectedCostEn = "Fast WAL checkpointing.";
+        p2.risksEn = "File handle sharing across processes.";
+        p2.reversibilityEn = "High reversibility.";
+        ClaimInput cl2;
+        cl2.claimId = "C-K";
+        cl2.statementEn = "SQLite WAL mode allows multiple readers.";
+        cl2.loadBearing = false;
+        p2.claims.push_back(cl2);
+
+        CouncilProposalInput p3;
+        p3.cli = Cli::ClaudeCode;
+        p3.sessionId = "sess-c";
+        p3.approvedEpoch = 1;
+        p3.contextDigest = ctxDig;
+        p3.optionTitleEn = "Claude SQLite proposal";
+        p3.rationaleEn = "Claude Code agrees SQLite is native on Windows 11.";
+        p3.expectedCostEn = "Native OS library.";
+        p3.risksEn = "Windows update schema migrations.";
+        p3.reversibilityEn = "High reversibility.";
+        ClaimInput cl3;
+        cl3.claimId = "C-C";
+        cl3.statementEn = "SQLite is fully native on Windows 11.";
+        cl3.loadBearing = false;
+        p3.claims.push_back(cl3);
+
+        EXPECT_OP(engine.SubmitProposal(roundId, p1));
+        EXPECT_OP(engine.SubmitProposal(roundId, p2));
+        EXPECT_OP(engine.SubmitProposal(roundId, p3));
+        EXPECT(engine.FreezeProposalsAndAssignCritiques(roundId).ok);
+
+        auto roundOpt = repo.GetRound(roundId);
+        EXPECT(roundOpt.has_value());
+        std::string posH, posK, posC;
+        for (auto const& p : roundOpt->proposals)
+        {
+            if (p.cli == Cli::Hermes) posH = p.positionId;
+            else if (p.cli == Cli::KiloCode) posK = p.positionId;
+            else if (p.cli == Cli::ClaudeCode) posC = p.positionId;
+        }
+        EXPECT(!posH.empty() && !posK.empty() && !posC.empty());
+
+        // Submit all 6 directed critiques
+        auto makeCrit = [&](Cli rev, Cli tgt, std::string const& posId) -> CritiqueInput
+        {
+            CritiqueInput ci;
+            ci.reviewerCli = rev;
+            ci.targetCli = tgt;
+            ci.targetPositionId = posId;
+            ci.approvedEpoch = 1;
+            ci.contextDigest = ctxDig;
+            ci.summaryEn = "Directed critique reviewing storage proposal design.";
+            ci.failureConditionEn = "Failure would manifest if disk write fails.";
+            ci.falsifiableCheckEn = "Verified by SQLite rollback journal or WAL recovery.";
+            if (tgt == Cli::Hermes) ci.targetClaimIds = { "C-H" };
+            else if (tgt == Cli::KiloCode) ci.targetClaimIds = { "C-K" };
+            else ci.targetClaimIds = { "C-C" };
+            return ci;
+        };
+
+        EXPECT_OP(engine.SubmitDirectedCritique(roundId, makeCrit(Cli::Hermes, Cli::KiloCode, posK)));
+        EXPECT_OP(engine.SubmitDirectedCritique(roundId, makeCrit(Cli::Hermes, Cli::ClaudeCode, posC)));
+        EXPECT_OP(engine.SubmitDirectedCritique(roundId, makeCrit(Cli::KiloCode, Cli::Hermes, posH)));
+        EXPECT_OP(engine.SubmitDirectedCritique(roundId, makeCrit(Cli::KiloCode, Cli::ClaudeCode, posC)));
+        EXPECT_OP(engine.SubmitDirectedCritique(roundId, makeCrit(Cli::ClaudeCode, Cli::Hermes, posH)));
+        EXPECT_OP(engine.SubmitDirectedCritique(roundId, makeCrit(Cli::ClaudeCode, Cli::KiloCode, posK)));
+
+        EXPECT(engine.CloseCritiques(roundId).ok);
+
+        auto roundAfterCrit = repo.GetRound(roundId);
+        EXPECT(roundAfterCrit.has_value());
+        auto findCritIdFor = [&](Cli targetAuthor) -> std::string
+        {
+            for (auto const& c : roundAfterCrit->critiques)
+            {
+                if (c.targetCli == targetAuthor) return c.critiqueId;
+            }
+            return "";
+        };
+
+        // Submit rebuttals from all 3
+        auto makeRebuttal = [&](Cli author, std::string const& posId) -> RebuttalInput
+        {
+            RebuttalInput rb;
+            rb.authorCli = author;
+            rb.targetCritiqueId = findCritIdFor(author);
+            rb.targetPositionId = posId;
+            rb.approvedEpoch = 1;
+            rb.contextDigest = ctxDig;
+            rb.rebuttalEn = "Reviewer acknowledges peer critique and confirms atomic persistence design.";
+            return rb;
+        };
+
+        EXPECT_OP(engine.SubmitRebuttal(roundId, makeRebuttal(Cli::Hermes, posH)));
+        EXPECT_OP(engine.SubmitRebuttal(roundId, makeRebuttal(Cli::KiloCode, posK)));
+        EXPECT_OP(engine.SubmitRebuttal(roundId, makeRebuttal(Cli::ClaudeCode, posC)));
+
+        EXPECT(engine.CloseRebuttals(roundId).ok);
+
+        // Chair is Hermes (d=0, r=1)
+        SynthesisInput syn;
+        syn.chairCli = Cli::Hermes;
+        syn.approvedEpoch = 1;
+        syn.contextDigest = ctxDig;
+        syn.survivingPositionIds = { posH, posK, posC };
+        syn.summaryEn = "Consensus reached: Adopt SQLite with WAL mode for local controller persistence.";
+        syn.rationaleEn = "All three CLIs agreed SQLite provides reliable and atomic persistence.";
+        syn.proposedResolutionEn = "Implement Layer 13 storage with winsqlite3 and WAL mode.";
+
+        // Populate 6-slot Claim-to-Critique Coverage Matrix
+        auto roundCrit = repo.GetRound(roundId);
+        EXPECT(roundCrit.has_value());
+
+        for (auto const& cr : roundCrit->critiques)
+        {
+            DirectedCritiqueCoverage cov;
+            cov.slot = cr.slot;
+            cov.critiqueId = cr.critiqueId;
+            cov.targetPositionId = cr.targetPositionId;
+            cov.targetClaimIds = cr.targetClaimIds;
+            cov.contextDigest = cr.contextDigest;
+            cov.disposition = CritiqueDisposition::RefutedByEvidence;
+            cov.evidenceIds = { "E-SQLITE-1" };
+            cov.checksSummaryEn = "Critique resolved by verified independent SQLite test evidence.";
+            syn.coverageMatrix.push_back(std::move(cov));
+        }
+
+        auto synRes = engine.SubmitSynthesis(roundId, syn, evStore);
+        EXPECT_OP(synRes);
+
+        auto roundAfterSyn = repo.GetRound(roundId);
+        EXPECT(roundAfterSyn.has_value());
+        EXPECT(roundAfterSyn->synthesis.has_value());
+        std::string const synId = roundAfterSyn->synthesis->synthesisId;
+        std::string const synDigest = roundAfterSyn->synthesis->synthesisDigest;
+        std::string const covDigest = roundAfterSyn->synthesis->coverageDigest;
+        EXPECT(!synDigest.empty() && !covDigest.empty());
+
+        // Both non-chair members review the exact synthesis digest
+        SynthesisReviewInput rev1;
+        rev1.reviewerCli = Cli::KiloCode;
+        rev1.synthesisId = synId;
+        rev1.synthesisDigest = synDigest;
+        rev1.coverageDigest = covDigest;
+        rev1.approvedEpoch = 1;
+        rev1.contextDigest = ctxDig;
+        rev1.disposition = SynthesisReviewDisposition::Accept;
+        rev1.notesEn = "Kilo Code agrees with SQLite synthesis.";
+
+        SynthesisReviewInput rev2;
+        rev2.reviewerCli = Cli::ClaudeCode;
+        rev2.synthesisId = synId;
+        rev2.synthesisDigest = synDigest;
+        rev2.coverageDigest = covDigest;
+        rev2.approvedEpoch = 1;
+        rev2.contextDigest = ctxDig;
+        rev2.disposition = SynthesisReviewDisposition::Accept;
+        rev2.notesEn = "Claude Code agrees with SQLite synthesis.";
+
+        EXPECT_OP(engine.SubmitSynthesisReview(roundId, rev1));
+        EXPECT_OP(engine.SubmitSynthesisReview(roundId, rev2));
+
+        // Seal round
+        RoundSealEvaluationInput sealInput;
+        sealInput.authorityValid = true;
+        sealInput.evidenceStore = evStore;
+        auto sealRes = engine.SealCouncilRound(roundId, sealInput);
+        EXPECT(sealRes.ok);
+        if (!sealRes.sealed)
+        {
+            throw std::runtime_error(std::string("Seal failed [code=") + sealRes.errorCode +
+                " msg=" + sealRes.messageEn + " gate=" + QualityGateOutcomeText(sealRes.qualityGate) + "]");
+        }
+        EXPECT(sealRes.sealed);
+        EXPECT(sealRes.sealed);
+        EXPECT(sealRes.externalOutcome == ExternalRoundOutcome::Synthesized);
+        EXPECT(sealRes.candidateOutcome.has_value());
+        EXPECT(sealRes.candidateOutcome->allPositiveGatesPassed);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 3: English-only prose enforcement & hollow/ACK critique refusal
+    // ------------------------------------------------------------------
+    void TestEnglishProseAndHollowRefusal()
+    {
+        EXPECT(CouncilEngine::ValidateCouncilEnglishProse("This is clean English prose."));
+        EXPECT(!CouncilEngine::ValidateCouncilEnglishProse("Dies ist ein deutscher Text."));
+        EXPECT(!CouncilEngine::ValidateCouncilEnglishProse("这是一段中文测试文本。"));
+
+        InMemoryCouncilRepository repo;
+        CouncilEngine engine(repo);
+
+        std::string const ctxDig = std::string(64, '0');
+        CreateDecisionPointRequest req;
+        req.projectId = "proj-eng-1";
+        req.triggerClass = TriggerClass::LifecycleGate;
+        req.normalizedSubject = "Language gate check";
+        req.questionEn = "Does non-English agent prose fail closed?";
+        req.approvedEpoch = 1;
+        req.contextDigest = ctxDig;
+        req.baselineContractDigest = std::string(64, 'c');
+
+        auto ptRes = engine.CreateCouncilPoint(req);
+        EXPECT(ptRes.ok);
+        std::string const roundId = ptRes.initialRound->roundId;
+
+        std::array<SessionBaselineProof, kCliCount> baselines;
+        baselines[0] = { Cli::Hermes, "s-h", 1, ctxDig, true };
+        baselines[1] = { Cli::KiloCode, "s-k", 1, ctxDig, true };
+        baselines[2] = { Cli::ClaudeCode, "s-c", 1, ctxDig, true };
+        EXPECT(engine.BeginProposalCollection(roundId, baselines).ok);
+
+        // Non-English proposal must be rejected fail-closed
+        CouncilProposalInput nonEngProp;
+        nonEngProp.cli = Cli::Hermes;
+        nonEngProp.sessionId = "s-h";
+        nonEngProp.approvedEpoch = 1;
+        nonEngProp.contextDigest = ctxDig;
+        nonEngProp.optionTitleEn = "Deutscher Vorschlag";
+        nonEngProp.rationaleEn = "Dies ist ein ungültiger deutscher Vorschlag.";
+        nonEngProp.expectedCostEn = "Keine";
+        nonEngProp.risksEn = "Unbekannt";
+        nonEngProp.reversibilityEn = "Hoch";
+
+        auto propRes = engine.SubmitProposal(roundId, nonEngProp);
+        EXPECT(!propRes.ok);
+
+        // Submit valid English proposals
+        auto makeProp = [&](Cli cli, std::string const& sess) -> CouncilProposalInput
+        {
+            CouncilProposalInput p;
+            p.cli = cli;
+            p.sessionId = sess;
+            p.approvedEpoch = 1;
+            p.contextDigest = ctxDig;
+            p.optionTitleEn = "Valid English Option";
+            p.rationaleEn = "Valid English position statement.";
+            p.expectedCostEn = "Low cost.";
+            p.risksEn = "Low risk.";
+            p.reversibilityEn = "High reversibility.";
+            ClaimInput c;
+            c.claimId = "CLAIM-V";
+            c.statementEn = "Valid English claim statement.";
+            p.claims.push_back(c);
+            return p;
+        };
+
+        EXPECT(engine.SubmitProposal(roundId, makeProp(Cli::Hermes, "s-h")).ok);
+        EXPECT(engine.SubmitProposal(roundId, makeProp(Cli::KiloCode, "s-k")).ok);
+        EXPECT(engine.SubmitProposal(roundId, makeProp(Cli::ClaudeCode, "s-c")).ok);
+        EXPECT(engine.FreezeProposalsAndAssignCritiques(roundId).ok);
+
+        auto roundOpt = repo.GetRound(roundId);
+        EXPECT(roundOpt.has_value());
+        std::string posK = roundOpt->proposals[1].positionId;
+
+        // Hollow conversational critique ("LGTM", "I agree", ACK) must be rejected
+        CritiqueInput hollow1;
+        hollow1.reviewerCli = Cli::Hermes;
+        hollow1.targetCli = Cli::KiloCode;
+        hollow1.targetPositionId = posK;
+        hollow1.approvedEpoch = 1;
+        hollow1.contextDigest = ctxDig;
+        hollow1.isAckOnly = true;
+        hollow1.summaryEn = "Looks good to me.";
+        hollow1.failureConditionEn = "None";
+        hollow1.falsifiableCheckEn = "None";
+        EXPECT(!engine.SubmitDirectedCritique(roundId, hollow1).ok);
+
+        CritiqueInput hollow2 = hollow1;
+        hollow2.isAckOnly = false;
+        hollow2.summaryEn = "I agree with everything proposed.";
+        EXPECT(!engine.SubmitDirectedCritique(roundId, hollow2).ok);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 4: Requirement & Binding Decision authority invariants
+    // ------------------------------------------------------------------
+    void TestRequirementDecisionAuthority()
+    {
+        InMemoryRequirementDecisionRepository repo;
+        RequirementDecisionService service(repo);
+
+        std::string const projId = "proj-dec-1";
+        std::uint64_t const epoch = 1;
+        std::string const ctxDigest = std::string(64, '1');
+
+        // Propose requirement
+        auto reqRes = service.ProposeRequirement(
+            projId, epoch, ctxDigest, "contrib-1", "wr-1",
+            "REQ-1", "Controller must log all transactions durably.", { "AC-1: Log entries exist on disk." }, "idemp-req-1");
+        EXPECT(reqRes.ok);
+        EXPECT(reqRes.value.has_value());
+        std::string const reqId = reqRes.value->requirementId;
+        EXPECT(reqRes.value->status == RequirementStatus::Proposed);
+
+        // Execution gate must be blocked before approval
+        auto gate1 = service.EvaluateExecutionGate(projId, epoch, { reqId }, {});
+        EXPECT(!gate1.authorized);
+
+        // Approve requirement
+        UserApprovalProof approval;
+        approval.approvalId = "app-1";
+        approval.commandId = "cmd-app";
+        approval.operationId = "op-1";
+        approval.projectId = projId;
+        approval.approvedEpoch = epoch;
+        approval.targetRecordId = reqId;
+        approval.targetDigest = reqRes.value->recordDigest;
+        approval.contributionId = "contrib-1";
+        approval.issuedAtUtc = UtcTimestampNow();
+
+        PolicyCheckResult policyPermit;
+        policyPermit.verdict = PolicyVerdict::Permitted;
+        policyPermit.policyRuleId = "RULE-ALLOW-REQ";
+
+        auto appRes = service.ApproveRequirement(projId, reqId, epoch, approval, policyPermit, "idemp-app-1");
+        EXPECT(appRes.ok);
+        EXPECT(appRes.value->status == RequirementStatus::Approved);
+
+        // Candidate decision from Council
+        CandidateDecisionOutcome candidate;
+        candidate.projectId = projId;
+        candidate.decisionPointId = "dp-test-1";
+        candidate.roundId = "rnd-test-1";
+        candidate.approvedEpoch = epoch;
+        candidate.contextDigest = ctxDigest;
+        candidate.externalOutcome = "SYNTHESIZED";
+        candidate.evidenceIds = { "EVID-1" };
+        candidate.allPositiveGatesPassed = true;
+        candidate.evidenceAdequate = true;
+        candidate.chosenResolution = "Adopt WAL journal mode for SQLite.";
+        candidate.rationale = "Unanimous three-agent consensus from Round 1.";
+
+        UserApprovalProof decApproval = approval;
+        decApproval.approvalId = "app-dec-1";
+        decApproval.targetRecordId = candidate.decisionPointId;
+
+        // Commit as ASSUMPTION: must NOT authorize execution gate!
+        auto assumpRes = service.CommitDecisionFromCouncilCandidate(
+            candidate, DecisionDisposition::Assumption, decApproval, policyPermit, "cmd-1", "idemp-dec-assump");
+        EXPECT(assumpRes.ok);
+        std::string const assumpId = assumpRes.value->decisionId;
+
+        auto gate2 = service.EvaluateExecutionGate(projId, epoch, { reqId }, { assumpId });
+        EXPECT(!gate2.authorized); // ASSUMPTION fails positive gate!
+
+        // Commit as HARD_LOCK: must authorize execution gate!
+        auto lockRes = service.CommitDecisionFromCouncilCandidate(
+            candidate, DecisionDisposition::HardLock, decApproval, policyPermit, "cmd-2", "idemp-dec-lock");
+        EXPECT_OP(lockRes);
+        std::string const lockId = lockRes.value->decisionId;
+
+        auto gate3 = service.EvaluateExecutionGate(projId, epoch, { reqId }, { lockId });
+        EXPECT(gate3.authorized);
+
+        // SOFT_DECISION cannot override active non-quarantined HARD_LOCK
+        CandidateDecisionOutcome softCand = candidate;
+        softCand.chosenResolution = "Attempt to soften journal mode to DELETE.";
+        softCand.rationale = "Soft decision attempting override.";
+
+        auto softOverride = service.CommitDecisionFromCouncilCandidate(
+            softCand, DecisionDisposition::SoftDecision, decApproval, policyPermit, "cmd-3", "idemp-soft", lockId);
+        EXPECT(!softOverride.ok); // Refused! Soft cannot supersede HardLock without quarantine
+
+        // Supersede Decision explicitly through authorized SupersedeDecision
+        CandidateDecisionOutcome successorCand = candidate;
+        successorCand.chosenResolution = "Update WAL journal mode with synchronous=NORMAL.";
+        successorCand.rationale = "Explicitly authorized supersession.";
+
+        auto supRes = service.SupersedeDecision(
+            lockId, successorCand, DecisionDisposition::HardLock, decApproval, policyPermit, "cmd-4", "idemp-sup");
+        EXPECT(supRes.ok);
+        EXPECT(supRes.value->predecessorDecisionId == lockId);
+
+        // Old decision is marked superseded
+        EXPECT(service.IsDecisionSuperseded(projId, lockId));
+    }
+
+    // ------------------------------------------------------------------
+    // Test 5: Six-step PlanSyncService & Synchronization Barrier (#8)
+    // ------------------------------------------------------------------
+    void TestSixStepPlanSyncWorkflowAndBarrier()
+    {
+        InMemoryRequirementDecisionRepository decRepo;
+        RequirementDecisionService decService(decRepo);
+        InMemoryCouncilRepository councilRepo;
+        CouncilEngine councilEngine(councilRepo);
+        InMemoryPlanSyncRepository syncRepo;
+        PlanSyncService syncService(syncRepo, decService, councilEngine);
+
+        std::string const projId = "proj-sync-1";
+        std::uint64_t const epoch = 1;
+
+        // Step 1: InitiateEngineeringRequest
+        EngineeringRequestInput reqInput;
+        reqInput.projectId = projId;
+        reqInput.contributionId = "contrib-sync-1";
+        reqInput.submissionId = "sub-1";
+        reqInput.requestText = "Implement native file watcher with change throttling.";
+        reqInput.approvedEpoch = epoch;
+        reqInput.projectRootPath = "C:\\Projects\\Test";
+        reqInput.operationId = "op-1";
+        reqInput.idempotencyKey = "idemp-sync-req";
+        reqInput.contributionPersistedConfirmed = true;
+        reqInput.projectOpen = true;
+
+        auto step1 = syncService.InitiateEngineeringRequest(reqInput);
+        EXPECT(step1.ok);
+        std::string const requestId = step1.value->requestId;
+        EXPECT(step1.value->currentStep == WorkflowStep::Initiated);
+
+        // Step 2: AssignIntakeToAllThree & SubmitIndependentIntake
+        std::array<std::string, 3> sessions{ "sess-h", "sess-k", "sess-c" };
+        EXPECT(syncService.AssignIntakeToAllThree(requestId, sessions).ok);
+
+        std::string const snapId = step1.value->requestContext.snapshotId;
+        std::string const ctxDig = step1.value->requestContext.contextDigest;
+
+        CliIntakeInput in1{ Cli::Hermes, "sess-h", snapId, ctxDig, { "Watch root directory recursively." }, {}, {}, {}, { "Step 1: Open directory handle." }, {}, {} };
+        CliIntakeInput in2{ Cli::KiloCode, "sess-k", snapId, ctxDig, { "Buffer file notifications within one second window." }, {}, {}, {}, { "Step 2: Collect notifications." }, {}, {} };
+        CliIntakeInput in3{ Cli::ClaudeCode, "sess-c", snapId, ctxDig, { "Deliver events through message queue." }, {}, {}, {}, { "Step 3: Dispatch queue." }, {}, {} };
+
+        EXPECT_OP(syncService.SubmitIndependentIntake(requestId, in1));
+        EXPECT_OP(syncService.SubmitIndependentIntake(requestId, in2));
+        EXPECT_OP(syncService.SubmitIndependentIntake(requestId, in3));
+
+        auto step2c = syncService.FinalizeIntakeAndExtractQuestions(requestId);
+        EXPECT(step2c.ok);
+        EXPECT(step2c.value->currentStep == WorkflowStep::QuestionsResolved);
+
+        // Step 3: AdvancePastQuestionGate (no unresolved questions)
+        auto step3 = syncService.AdvancePastQuestionGate(requestId);
+        EXPECT(step3.ok);
+        EXPECT(step3.value->currentStep == WorkflowStep::QuestionsResolved);
+
+        // Step 4: ConfirmCouncilPointsCompleted via OpenRequiredCouncilPoint
+        auto cRes = syncService.OpenRequiredCouncilPoint(
+            requestId, council::TriggerClass::LifecycleGate,
+            "File watcher architecture", "Which file watcher architecture shall be adopted?",
+            {}, std::string(64, '0'));
+        EXPECT(cRes.ok);
+        std::string const dpId = cRes.point->decisionPointId;
+        auto dpOpt = councilRepo.GetDecisionPoint(dpId);
+        EXPECT(dpOpt.has_value());
+        auto dpRec = *dpOpt;
+        dpRec.terminal = true;
+        dpRec.terminalOutcome = council::ExternalRoundOutcome::Synthesized;
+        std::string err;
+        EXPECT(councilRepo.SaveDecisionPoint(dpRec, err));
+
+        auto step4 = syncService.ConfirmCouncilPointsCompleted(requestId);
+        EXPECT_OP(step4);
+        EXPECT(step4.value->currentStep == WorkflowStep::CouncilCompleted);
+
+        // Prepare approved requirement & hard lock decision for Step 5
+        auto reqProp = decService.ProposeRequirement(
+            projId, epoch, ctxDig, "contrib-sync-1", "wr-sync-1",
+            "REQ-WATCH", "File watcher must buffer file changes.", { "AC: File changes buffered within one second." }, "idemp-rwatch");
+        
+        UserApprovalProof uapp;
+        uapp.approvalId = "uapp-1";
+        uapp.commandId = "cmd-uapp";
+        uapp.operationId = "op-1";
+        uapp.projectId = projId;
+        uapp.approvedEpoch = epoch;
+        uapp.targetRecordId = reqProp.value->requirementId;
+        uapp.targetDigest = reqProp.value->recordDigest;
+        uapp.contributionId = "contrib-sync-1";
+        uapp.issuedAtUtc = UtcTimestampNow();
+
+        PolicyCheckResult pol{ PolicyVerdict::Permitted, "RULE-OK", "Permitted" };
+        auto reqApp = decService.ApproveRequirement(projId, reqProp.value->requirementId, epoch, uapp, pol, "idemp-rwatch-app");
+        EXPECT(reqApp.ok);
+
+        CandidateDecisionOutcome cand;
+        cand.projectId = projId;
+        cand.decisionPointId = dpId;
+        cand.roundId = "rnd-sync-1";
+        cand.approvedEpoch = epoch;
+        cand.contextDigest = ctxDig;
+        cand.externalOutcome = "SYNTHESIZED";
+        cand.evidenceIds = { "EVID-1" };
+        cand.allPositiveGatesPassed = true;
+        cand.evidenceAdequate = true;
+        cand.chosenResolution = "Adopt one second buffer window.";
+        cand.rationale = "Prevents interface lockup during file modifications.";
+
+        UserApprovalProof uappDec = uapp;
+        uappDec.approvalId = "uapp-dec-1";
+        uappDec.targetRecordId = cand.decisionPointId;
+
+        auto decLock = decService.CommitDecisionFromCouncilCandidate(
+            cand, DecisionDisposition::HardLock, uappDec, pol, "cmd-lock", "idemp-dlock");
+        EXPECT(decLock.ok);
+
+        // Step 5: AuthorizePlanAndBuildGraph
+        AuthorizePlanInput authPlan;
+        authPlan.expectedEpoch = epoch;
+        authPlan.workScopeNormalized = "File watcher implementation and unit testing";
+        authPlan.approvedRequirementIds = { reqApp.value->requirementId };
+        authPlan.decisionIds = { decLock.value->decisionId };
+        authPlan.policyCheck = pol;
+        authPlan.authorizationCommandId = "auth-cmd-1";
+        authPlan.workRequestIdempotencyKey = "idemp-wr-1";
+
+        TaskContractDraftInput t1;
+        t1.titleEn = "Implement FileWatcher native class.";
+        t1.scopeEn = "Write FileWatcher.h and FileWatcher.cpp.";
+        t1.assignedCli = Cli::KiloCode;
+        t1.requirementIds = { reqApp.value->requirementId };
+        t1.decisionIds = { decLock.value->decisionId };
+        t1.acceptanceOracles = { "ORACLE: Unit test pass confirmation." };
+        authPlan.taskContracts.push_back(t1);
+
+        auto step5 = syncService.AuthorizePlanAndBuildGraph(requestId, authPlan);
+        EXPECT_OP(step5);
+        EXPECT(step5.value->currentStep == WorkflowStep::PlanAuthorized);
+        EXPECT(step5.value->graphRevision.has_value());
+
+        // Step 6: OpenPlanSyncBarrier
+        auto barRes = syncService.OpenPlanSyncBarrier(requestId, sessions);
+        EXPECT(barRes.ok);
+        std::string const barrierId = barRes.value->barrierId;
+        EXPECT(barRes.value->state == BarrierState::Waiting);
+
+        // Task leases must be blocked while barrier is waiting
+        auto readiness1 = syncService.EvaluateReadinessForTaskLeases(requestId);
+        EXPECT(!readiness1.readyForTaskLeases);
+        EXPECT(readiness1.pendingOrMismatchedClis.size() == 3);
+
+        std::uint64_t const gRev = barRes.value->graphRevision;
+        std::string const planDig = barRes.value->contextDigest;
+
+        // Apply 2 of 3 participants
+        PlanApplicationReceipt rcpt1{ "rcpt-h", barrierId, Cli::Hermes, "sess-h", epoch, gRev, planDig, false, false, {}, UtcTimestampNow() };
+        PlanApplicationReceipt rcpt2{ "rcpt-k", barrierId, Cli::KiloCode, "sess-k", epoch, gRev, planDig, false, false, {}, UtcTimestampNow() };
+        EXPECT(syncService.RecordPlanApplication(rcpt1).ok);
+        EXPECT(syncService.RecordPlanApplication(rcpt2).ok);
+
+        auto readiness2 = syncService.EvaluateReadinessForTaskLeases(requestId);
+        EXPECT(!readiness2.readyForTaskLeases);
+        EXPECT(readiness2.pendingOrMismatchedClis.size() == 1);
+        EXPECT(readiness2.pendingOrMismatchedClis[0] == Cli::ClaudeCode);
+
+        // 3rd participant submits transport ACK only -> must be REFUSED!
+        PlanApplicationReceipt ackOnly{ "ack-c", barrierId, Cli::ClaudeCode, "sess-c", epoch, gRev, planDig, true, false, {}, UtcTimestampNow() };
+        auto ackRes = syncService.RecordPlanApplication(ackOnly);
+        EXPECT(!ackRes.ok); // Transport ACK is refused!
+
+        // 3rd participant submits verified plan application receipt
+        PlanApplicationReceipt rcpt3{ "rcpt-c", barrierId, Cli::ClaudeCode, "sess-c", epoch, gRev, planDig, false, false, {}, UtcTimestampNow() };
+        auto fullSyncRes = syncService.RecordPlanApplication(rcpt3);
+        EXPECT(fullSyncRes.ok);
+        EXPECT(fullSyncRes.value->state == BarrierState::Satisfied || fullSyncRes.value->state == BarrierState::Released);
+
+        // Now all 3 CLIs are synchronized on (approvedEpoch, graphRevision, contextDigest) -> Task leases ready!
+        auto readinessFinal = syncService.EvaluateReadinessForTaskLeases(requestId);
+        EXPECT(readinessFinal.readyForTaskLeases);
+        EXPECT(readinessFinal.pendingOrMismatchedClis.empty());
+    }
+}
+
+int main()
+{
+    std::cout << "Running Milestone 3 Council & Plan Sync Unit & Integration Tests...\n";
+    Run("M3-1", "FULL Council role rotation (d+r-1) mod 3 & 6 directed critiques", TestCouncilRoleRotationAndCritiqueAssignments);
+    Run("M3-2", "Full council lifecycle to consensus & CandidateDecisionOutcome", TestFullCouncilLifecycleToConsensus);
+    Run("M3-3", "English-only prose enforcement & hollow/ACK critique refusal", TestEnglishProseAndHollowRefusal);
+    Run("M3-4", "Requirement & Binding Decision authority invariants", TestRequirementDecisionAuthority);
+    Run("M3-5", "Six-step PlanSyncService & Synchronization Barrier (#8)", TestSixStepPlanSyncWorkflowAndBarrier);
+
+    std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
+    for (auto const& fail : gFailures)
+    {
+        std::cout << "  FAILURE: " << fail << "\n";
+    }
+    return gFailures.empty() ? 0 : 1;
+}

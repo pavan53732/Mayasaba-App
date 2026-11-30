@@ -15,6 +15,7 @@
 
 #include "AgentGateway.h"
 #include "CliAdapters.h"
+#include "ProjectService.h"
 #include "Storage.h"
 
 #include <array>
@@ -24,10 +25,27 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mayasaba::orchestrator
 {
+    enum class ControlDirective
+    {
+        None = 0,
+        Start,
+        Pause,
+        Resume,
+        Stop,
+    };
+
+    // Exact case-insensitive, whitespace-trimmed standalone alias recognition
+    // per C06 D1 (`/start`, `/pause`, `/resume`, `/stop`). Mixed text or any
+    // contribution with attachments returns ControlDirective::None.
+    ControlDirective ParseControlDirective(std::string_view text, bool hasAttachments = false);
+    bool IsControlOnlyContribution(std::string_view text, bool hasAttachments = false);
+    bool IsControlOnlyContribution(Contribution const& contribution);
+
     struct StartOutcome
     {
         bool ok{ false };
@@ -35,6 +53,29 @@ namespace mayasaba::orchestrator
         std::string summaryEn;
         std::string blockedCli;
         std::string failureReasonEn;
+    };
+
+    struct PauseOutcome
+    {
+        bool ok{ false };
+        std::vector<AgentSessionRecord> sessions;
+        std::string summaryEn;
+    };
+
+    struct ResumeOutcome
+    {
+        bool ok{ false };
+        std::vector<AgentSessionRecord> sessions;
+        std::string summaryEn;
+        std::string failureReasonEn;
+    };
+
+    struct RevalidationOutcome
+    {
+        bool valid{ false };
+        bool paused{ false };
+        std::vector<AgentSessionRecord> sessions;
+        std::string reasonEn;
     };
 
     struct StopOutcome
@@ -48,7 +89,9 @@ namespace mayasaba::orchestrator
     {
         bool completed{ false };
         bool stopped{ false };
+        bool paused{ false };
         bool waitingForStart{ false };
+        bool isControlOnly{ false };
         ChatTurnRecord turn;
         std::optional<ConsolidatedChatReplyRecord> reply;
         std::string statusEn;
@@ -65,11 +108,14 @@ namespace mayasaba::orchestrator
         TurnOrchestrator& operator=(TurnOrchestrator const&) = delete;
 
         // Returns true if ExplicitStart succeeded for this project in this app run
-        // and no ExplicitStop has intervened.
+        // and no ExplicitStop or revocation has intervened.
         bool IsProjectStarted(std::string const& projectId) const;
 
+        // Returns true if the started project is currently paused via ExplicitPause.
+        bool IsProjectPaused(std::string const& projectId) const;
+
         // Reconciles any active/in-flight session rows from a prior crashed/closed app
-        // run and clears in-memory Start permission. Must be called at app launch.
+        // run and clears in-memory Start/Pause permission. Must be called at app launch.
         std::size_t ReconcileOnLaunch();
 
         // Explicit Start for a project: validates project open, verified CLI pins,
@@ -79,13 +125,44 @@ namespace mayasaba::orchestrator
             std::string const& projectId,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);
 
+        // Explicit Pause for a started project: holds further turn dispatches and
+        // transitions IDLE sessions to PAUSED without cancelling Stop-style trees or
+        // setting stop_hold.
+        PauseOutcome ExplicitPause(std::string const& projectId);
+
+        // Explicit Resume for a paused project: revalidates sessions and transitions
+        // PAUSED sessions back to IDLE.
+        ResumeOutcome ExplicitResume(
+            std::string const& projectId,
+            std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);
+
+        // Revalidates an already-started project's sessions (open project, zero
+        // stop_hold, current epoch, matching pin SHA & path, and ChatReadOnly profile
+        // confinement) before reusing healthy sessions (e.g. on A -> B -> A return).
+        // Any unsafe/stale condition revokes Start permission for `projectId`.
+        RevalidationOutcome RevalidateProjectSessions(
+            std::string const& projectId,
+            std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);
+
+        // Computes SwitchObservation from live orchestrator state and durable session rows.
+        SwitchObservation EvaluateSwitchObservation(
+            std::string const& activeProjectId,
+            bool turnRunInFlight = false) const;
+
         // Explicit Stop for a project: immediately cancels active child process trees,
         // revokes Start permission for this project, sets durable stop_hold, and marks
         // any in-flight turn STOPPED.
         StopOutcome ExplicitStop(std::string const& projectId);
 
+        // Allocates a ChatTurn for reply-eligible contributions; returns std::nullopt
+        // for control-only contributions so they create no chat_turns row and consume
+        // no writer ordinal.
+        std::optional<ChatTurnRecord> TryAllocateTurnForContribution(
+            std::string const& projectId,
+            Contribution const& contribution);
+
         // Ensures a reply-eligible contribution has a deterministic project-local
-        // ChatTurn allocated (without running CLIs yet). Safe before Start.
+        // ChatTurn allocated (without running CLIs yet). Throws on control-only input.
         ChatTurnRecord EnsureTurnAllocated(
             std::string const& projectId,
             Contribution const& contribution);
@@ -108,10 +185,12 @@ namespace mayasaba::orchestrator
         Storage& storage_;
         mutable std::mutex mutex_;
         std::set<std::string> startedProjects_;
+        std::set<std::string> pausedProjects_;
         std::vector<std::pair<std::string, std::shared_ptr<kernel::Process>>> activeProcesses_;
 
         void RegisterActiveProcess(std::string const& projectId, std::shared_ptr<kernel::Process> const& proc);
         void UnregisterActiveProcess(std::string const& projectId, kernel::Process const* proc);
         bool IsStopRequestedOrRevoked(std::string const& projectId) const;
+        void RevokeProjectPermission(std::string const& projectId, std::string const& reason);
     };
 }

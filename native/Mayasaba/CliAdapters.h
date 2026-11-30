@@ -18,9 +18,21 @@
 
 namespace mayasaba::adapters
 {
+    enum class OperationProfile
+    {
+        ChatReadOnly = 0,
+        RepoDiscoveryReadOnly,
+        WorkspaceWrite,
+        Unsupported
+    };
+
+    char const* OperationProfileText(OperationProfile) noexcept;
+
     struct InvocationRequest
     {
         gateway::Cli cli{ gateway::Cli::Hermes };
+        OperationProfile operationProfile{ OperationProfile::ChatReadOnly };
+        bool workspaceWriteAuthorized{ false };
         std::wstring executablePath;
         std::string expectedSha256;
         std::wstring projectRoot;
@@ -55,14 +67,17 @@ namespace mayasaba::adapters
         std::string reasonEn;
     };
 
-    // Validates project root, execution directory containment, pinned SHA-256 identity,
-    // and strict absence of forbidden bypass/model/provider flags.
+    // Validates project root, execution directory containment (rejecting
+    // FILE_ATTRIBUTE_REPARSE_POINT inside the execution target), pinned SHA-256
+    // identity, operation profile validity, and strict absence of forbidden
+    // bypass/model/provider flags.
     SessionAdmissionCheck VerifySessionAdmissionAndConfinement(
         gateway::Cli cli,
         std::wstring const& executablePath,
         std::string const& expectedSha256,
         std::wstring const& projectRoot,
-        std::wstring const& executionDirectory);
+        std::wstring const& executionDirectory,
+        OperationProfile profile = OperationProfile::ChatReadOnly);
 
     // Builds the controller-issued CLI argument string (without shell interpolation
     // or model/provider overrides) and verifies it contains no forbidden switches.
@@ -73,7 +88,8 @@ namespace mayasaba::adapters
         std::string const& prompt,
         std::wstring& argsOut,
         std::string& stdinOut,
-        std::string& errorOut);
+        std::string& errorOut,
+        OperationProfile profile = OperationProfile::ChatReadOnly);
 
     // Parses one CLI's native JSON / JSONL stdout + stderr into structured text,
     // session ID, and exact failure diagnostics. Pure helper for unit testing.

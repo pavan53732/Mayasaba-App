@@ -1,0 +1,2185 @@
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
+#include "PlanSyncService.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#if defined(__has_include)
+#if __has_include(<winsqlite3.h>)
+#include <winsqlite3.h>
+#define MAYASABA_HAVE_SYSTEM_WINSQLITE3 1
+#endif
+#endif
+#ifndef MAYASABA_HAVE_SYSTEM_WINSQLITE3
+#include "winsqlite3_compat.h"
+#endif
+#else
+#include <sqlite3.h>
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <sstream>
+#include <unordered_set>
+
+namespace mayasaba::plansync
+{
+    using decisions::ComputeJcsSha256;
+    using decisions::JsonQuote;
+    using decisions::UtcTimestampNow;
+
+    namespace
+    {
+        std::size_t CliIndex(gateway::Cli cli) noexcept
+        {
+            return static_cast<std::size_t>(cli);
+        }
+
+        gateway::Cli CliAtIndex(std::size_t idx) noexcept
+        {
+            switch (idx % 3)
+            {
+            case 0: return gateway::Cli::Hermes;
+            case 1: return gateway::Cli::KiloCode;
+            default: return gateway::Cli::ClaudeCode;
+            }
+        }
+
+        std::string NormalizeQuestionKey(std::string_view q)
+        {
+            std::string out;
+            out.reserve(q.size());
+            bool prevSpace = true;
+            for (unsigned char ch : q)
+            {
+                if (std::isspace(ch))
+                {
+                    if (!prevSpace) { out.push_back(' '); prevSpace = true; }
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(std::tolower(ch)));
+                    prevSpace = false;
+                }
+            }
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            return out;
+        }
+
+        std::string SerializeStringArray(std::vector<std::string> const& v)
+        {
+            std::string out = "[";
+            for (std::size_t i = 0; i < v.size(); ++i)
+            {
+                if (i > 0) out += ",";
+                out += JsonQuote(v[i]);
+            }
+            out += "]";
+            return out;
+        }
+
+        std::string SortedUniqueJsonArray(std::vector<std::string> v)
+        {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+            return SerializeStringArray(v);
+        }
+
+        struct JsonCursor
+        {
+            std::string_view s;
+            std::size_t i{ 0 };
+
+            void SkipWs()
+            {
+                while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n'))
+                    ++i;
+            }
+            bool Consume(char c)
+            {
+                SkipWs();
+                if (i < s.size() && s[i] == c) { ++i; return true; }
+                return false;
+            }
+            std::string ReadString()
+            {
+                SkipWs();
+                if (i >= s.size() || s[i] != '"') return {};
+                ++i;
+                std::string out;
+                while (i < s.size() && s[i] != '"')
+                {
+                    if (s[i] == '\\' && i + 1 < s.size())
+                    {
+                        ++i;
+                        switch (s[i])
+                        {
+                        case '"': out.push_back('"'); break;
+                        case '\\': out.push_back('\\'); break;
+                        case '/': out.push_back('/'); break;
+                        case 'b': out.push_back('\b'); break;
+                        case 'f': out.push_back('\f'); break;
+                        case 'n': out.push_back('\n'); break;
+                        case 'r': out.push_back('\r'); break;
+                        case 't': out.push_back('\t'); break;
+                        case 'u':
+                            if (i + 4 < s.size())
+                            {
+                                unsigned int cp = 0;
+#ifdef _MSC_VER
+                                sscanf_s(std::string(s.substr(i + 1, 4)).c_str(), "%4x", &cp);
+#else
+                                std::sscanf(std::string(s.substr(i + 1, 4)).c_str(), "%4x", &cp);
+#endif
+                                if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                                i += 4;
+                            }
+                            break;
+                        default: out.push_back(s[i]); break;
+                        }
+                    }
+                    else out.push_back(s[i]);
+                    ++i;
+                }
+                if (i < s.size() && s[i] == '"') ++i;
+                return out;
+            }
+            std::uint64_t ReadU64()
+            {
+                SkipWs();
+                std::uint64_t v = 0;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+                {
+                    v = v * 10 + static_cast<std::uint64_t>(s[i] - '0');
+                    ++i;
+                }
+                return v;
+            }
+            bool ReadBool()
+            {
+                SkipWs();
+                if (s.substr(i, 4) == "true") { i += 4; return true; }
+                if (s.substr(i, 5) == "false") { i += 5; return false; }
+                return false;
+            }
+            bool IsNull()
+            {
+                SkipWs();
+                if (s.substr(i, 4) == "null") { i += 4; return true; }
+                return false;
+            }
+            std::vector<std::string> ReadStringArray()
+            {
+                std::vector<std::string> out;
+                if (!Consume('[')) return out;
+                while (i < s.size())
+                {
+                    SkipWs();
+                    if (i < s.size() && s[i] == ']') { ++i; break; }
+                    out.push_back(ReadString());
+                    SkipWs();
+                    if (i < s.size() && s[i] == ',') ++i;
+                }
+                return out;
+            }
+            void SkipValue()
+            {
+                SkipWs();
+                if (i >= s.size()) return;
+                char const c = s[i];
+                if (c == '"') { ReadString(); return; }
+                if (c == '{')
+                {
+                    ++i;
+                    while (i < s.size())
+                    {
+                        SkipWs();
+                        if (i < s.size() && s[i] == '}') { ++i; break; }
+                        ReadString();
+                        Consume(':');
+                        SkipValue();
+                        SkipWs();
+                        if (i < s.size() && s[i] == ',') ++i;
+                    }
+                    return;
+                }
+                if (c == '[')
+                {
+                    ++i;
+                    while (i < s.size())
+                    {
+                        SkipWs();
+                        if (i < s.size() && s[i] == ']') { ++i; break; }
+                        SkipValue();
+                        SkipWs();
+                        if (i < s.size() && s[i] == ',') ++i;
+                    }
+                    return;
+                }
+                while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
+            }
+        };
+
+        std::string SerializeRequest(EngineeringRequestRecord const& r)
+        {
+            std::ostringstream os;
+            os << "{"
+               << "\"requestId\":" << JsonQuote(r.requestId) << ","
+               << "\"projectId\":" << JsonQuote(r.projectId) << ","
+               << "\"contributionId\":" << JsonQuote(r.contributionId) << ","
+               << "\"submissionId\":" << JsonQuote(r.submissionId) << ","
+               << "\"operationId\":" << JsonQuote(r.operationId) << ","
+               << "\"idempotencyKey\":" << JsonQuote(r.idempotencyKey) << ","
+               << "\"approvedEpoch\":" << r.approvedEpoch << ","
+               << "\"currentStep\":" << static_cast<int>(r.currentStep) << ","
+               << "\"intakeDisclosed\":" << (r.intakeDisclosed ? "true" : "false") << ","
+               << "\"workRequestId\":" << JsonQuote(r.workRequestId) << ","
+               << "\"activeBarrierId\":" << JsonQuote(r.activeBarrierId) << ","
+               << "\"blockedReasonEn\":" << JsonQuote(r.blockedReasonEn) << ","
+               << "\"createdAtUtc\":" << JsonQuote(r.createdAtUtc) << ","
+               << "\"updatedAtUtc\":" << JsonQuote(r.updatedAtUtc) << ","
+               << "\"assignedSessionIds\":[" << JsonQuote(r.assignedSessionIds[0]) << ","
+               << JsonQuote(r.assignedSessionIds[1]) << "," << JsonQuote(r.assignedSessionIds[2]) << "],"
+               << "\"councilDecisionPointIds\":" << SerializeStringArray(r.councilDecisionPointIds) << ","
+               << "\"requestContext\":{"
+               <<   "\"snapshotId\":" << JsonQuote(r.requestContext.snapshotId) << ","
+               <<   "\"requestId\":" << JsonQuote(r.requestContext.requestId) << ","
+               <<   "\"projectId\":" << JsonQuote(r.requestContext.projectId) << ","
+               <<   "\"approvedEpoch\":" << r.requestContext.approvedEpoch << ","
+               <<   "\"requestText\":" << JsonQuote(r.requestContext.requestText) << ","
+               <<   "\"attachmentDigests\":" << SerializeStringArray(r.requestContext.attachmentDigests) << ","
+               <<   "\"contextDigest\":" << JsonQuote(r.requestContext.contextDigest) << ","
+               <<   "\"createdAtUtc\":" << JsonQuote(r.requestContext.createdAtUtc)
+               << "},";
+
+            os << "\"intakes\":[";
+            for (std::size_t i = 0; i < r.intakes.size(); ++i)
+            {
+                auto const& itk = r.intakes[i];
+                if (i > 0) os << ",";
+                os << "{"
+                   << "\"intakeId\":" << JsonQuote(itk.intakeId) << ","
+                   << "\"cli\":" << static_cast<int>(itk.cli) << ","
+                   << "\"sessionId\":" << JsonQuote(itk.sessionId) << ","
+                   << "\"snapshotId\":" << JsonQuote(itk.snapshotId) << ","
+                   << "\"contextDigest\":" << JsonQuote(itk.contextDigest) << ","
+                   << "\"proposedRequirements\":" << SerializeStringArray(itk.proposedRequirements) << ","
+                   << "\"constraints\":" << SerializeStringArray(itk.constraints) << ","
+                   << "\"materialQuestions\":" << SerializeStringArray(itk.materialQuestions) << ","
+                   << "\"assumptions\":" << SerializeStringArray(itk.assumptions) << ","
+                   << "\"candidateSteps\":" << SerializeStringArray(itk.candidateSteps) << ","
+                   << "\"acceptanceChecks\":" << SerializeStringArray(itk.acceptanceChecks) << ","
+                   << "\"intakeDigest\":" << JsonQuote(itk.intakeDigest) << ","
+                   << "\"submittedAtUtc\":" << JsonQuote(itk.submittedAtUtc)
+                   << "}";
+            }
+            os << "],";
+
+            os << "\"questions\":[";
+            for (std::size_t i = 0; i < r.questions.size(); ++i)
+            {
+                auto const& q = r.questions[i];
+                if (i > 0) os << ",";
+                os << "{"
+                   << "\"questionId\":" << JsonQuote(q.questionId) << ","
+                   << "\"questionTextEn\":" << JsonQuote(q.questionTextEn) << ","
+                   << "\"raisedByClis\":[";
+                for (std::size_t j = 0; j < q.raisedByClis.size(); ++j)
+                {
+                    if (j > 0) os << ",";
+                    os << static_cast<int>(q.raisedByClis[j]);
+                }
+                os << "],"
+                   << "\"resolved\":" << (q.resolved ? "true" : "false") << ","
+                   << "\"timedOut\":" << (q.timedOut ? "true" : "false") << ","
+                   << "\"answerContributionId\":" << JsonQuote(q.answerContributionId) << ","
+                   << "\"answerText\":" << JsonQuote(q.answerText) << ","
+                   << "\"resolvedAtUtc\":" << JsonQuote(q.resolvedAtUtc)
+                   << "}";
+            }
+            os << "],";
+
+            os << "\"graphRevision\":";
+            if (!r.graphRevision.has_value()) os << "null,";
+            else
+            {
+                auto const& g = *r.graphRevision;
+                os << "{"
+                   << "\"graphId\":" << JsonQuote(g.graphId) << ","
+                   << "\"approvedEpoch\":" << g.approvedEpoch << ","
+                   << "\"graphRevision\":" << g.graphRevision << ","
+                   << "\"planningSnapshotDigest\":" << JsonQuote(g.planningSnapshotDigest) << ","
+                   << "\"graphDigest\":" << JsonQuote(g.graphDigest) << ","
+                   << "\"createdAtUtc\":" << JsonQuote(g.createdAtUtc) << ","
+                   << "\"taskContracts\":[";
+                for (std::size_t i = 0; i < g.taskContracts.size(); ++i)
+                {
+                    auto const& tc = g.taskContracts[i];
+                    if (i > 0) os << ",";
+                    os << "{"
+                       << "\"taskId\":" << JsonQuote(tc.taskId) << ","
+                       << "\"approvedEpoch\":" << tc.approvedEpoch << ","
+                       << "\"graphRevision\":" << tc.graphRevision << ","
+                       << "\"planningSnapshotDigest\":" << JsonQuote(tc.planningSnapshotDigest) << ","
+                       << "\"titleEn\":" << JsonQuote(tc.titleEn) << ","
+                       << "\"scopeEn\":" << JsonQuote(tc.scopeEn) << ","
+                       << "\"assignedCli\":" << static_cast<int>(tc.assignedCli) << ","
+                       << "\"requirementIds\":" << SerializeStringArray(tc.requirementIds) << ","
+                       << "\"decisionIds\":" << SerializeStringArray(tc.decisionIds) << ","
+                       << "\"dependencyTaskIds\":" << SerializeStringArray(tc.dependencyTaskIds) << ","
+                       << "\"acceptanceOracles\":" << SerializeStringArray(tc.acceptanceOracles) << ","
+                       << "\"contractDigest\":" << JsonQuote(tc.contractDigest)
+                       << "}";
+                }
+                os << "]},";
+            }
+
+            os << "\"executionPlanSnapshot\":";
+            if (!r.executionPlanSnapshot.has_value()) os << "null";
+            else
+            {
+                auto const& ps = *r.executionPlanSnapshot;
+                os << "{"
+                   << "\"snapshotId\":" << JsonQuote(ps.snapshotId) << ","
+                   << "\"approvedEpoch\":" << ps.approvedEpoch << ","
+                   << "\"graphRevision\":" << ps.graphRevision << ","
+                   << "\"graphDigest\":" << JsonQuote(ps.graphDigest) << ","
+                   << "\"requirementIds\":" << SerializeStringArray(ps.requirementIds) << ","
+                   << "\"decisionIds\":" << SerializeStringArray(ps.decisionIds) << ","
+                   << "\"taskContractDigests\":" << SerializeStringArray(ps.taskContractDigests) << ","
+                   << "\"contextDigest\":" << JsonQuote(ps.contextDigest) << ","
+                   << "\"createdAtUtc\":" << JsonQuote(ps.createdAtUtc)
+                   << "}";
+            }
+            os << "}";
+            return os.str();
+        }
+
+        EngineeringRequestRecord DeserializeRequest(std::string_view json)
+        {
+            EngineeringRequestRecord r;
+            JsonCursor cur{ json, 0 };
+            if (!cur.Consume('{')) return r;
+            while (cur.i < cur.s.size())
+            {
+                cur.SkipWs();
+                if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                std::string k = cur.ReadString();
+                cur.Consume(':');
+                if (k == "requestId") r.requestId = cur.ReadString();
+                else if (k == "projectId") r.projectId = cur.ReadString();
+                else if (k == "contributionId") r.contributionId = cur.ReadString();
+                else if (k == "submissionId") r.submissionId = cur.ReadString();
+                else if (k == "operationId") r.operationId = cur.ReadString();
+                else if (k == "idempotencyKey") r.idempotencyKey = cur.ReadString();
+                else if (k == "approvedEpoch") r.approvedEpoch = cur.ReadU64();
+                else if (k == "currentStep") r.currentStep = static_cast<WorkflowStep>(cur.ReadU64());
+                else if (k == "intakeDisclosed") r.intakeDisclosed = cur.ReadBool();
+                else if (k == "workRequestId") r.workRequestId = cur.ReadString();
+                else if (k == "activeBarrierId") r.activeBarrierId = cur.ReadString();
+                else if (k == "blockedReasonEn") r.blockedReasonEn = cur.ReadString();
+                else if (k == "createdAtUtc") r.createdAtUtc = cur.ReadString();
+                else if (k == "updatedAtUtc") r.updatedAtUtc = cur.ReadString();
+                else if (k == "assignedSessionIds")
+                {
+                    auto arr = cur.ReadStringArray();
+                    for (std::size_t idx = 0; idx < 3 && idx < arr.size(); ++idx)
+                        r.assignedSessionIds[idx] = arr[idx];
+                }
+                else if (k == "councilDecisionPointIds") r.councilDecisionPointIds = cur.ReadStringArray();
+                else if (k == "requestContext")
+                {
+                    if (cur.Consume('{'))
+                    {
+                        while (cur.i < cur.s.size())
+                        {
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                            std::string ck = cur.ReadString();
+                            cur.Consume(':');
+                            if (ck == "snapshotId") r.requestContext.snapshotId = cur.ReadString();
+                            else if (ck == "requestId") r.requestContext.requestId = cur.ReadString();
+                            else if (ck == "projectId") r.requestContext.projectId = cur.ReadString();
+                            else if (ck == "approvedEpoch") r.requestContext.approvedEpoch = cur.ReadU64();
+                            else if (ck == "requestText") r.requestContext.requestText = cur.ReadString();
+                            else if (ck == "attachmentDigests") r.requestContext.attachmentDigests = cur.ReadStringArray();
+                            else if (ck == "contextDigest") r.requestContext.contextDigest = cur.ReadString();
+                            else if (ck == "createdAtUtc") r.requestContext.createdAtUtc = cur.ReadString();
+                            else cur.SkipValue();
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                        }
+                    }
+                }
+                else if (k == "intakes")
+                {
+                    if (cur.Consume('['))
+                    {
+                        while (cur.i < cur.s.size())
+                        {
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ']') { ++cur.i; break; }
+                            if (!cur.Consume('{')) break;
+                            CliIntakeRecord itk;
+                            itk.requestId = r.requestId;
+                            while (cur.i < cur.s.size())
+                            {
+                                cur.SkipWs();
+                                if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                                std::string ik = cur.ReadString();
+                                cur.Consume(':');
+                                if (ik == "intakeId") itk.intakeId = cur.ReadString();
+                                else if (ik == "cli") itk.cli = CliAtIndex(static_cast<std::size_t>(cur.ReadU64()));
+                                else if (ik == "sessionId") itk.sessionId = cur.ReadString();
+                                else if (ik == "snapshotId") itk.snapshotId = cur.ReadString();
+                                else if (ik == "contextDigest") itk.contextDigest = cur.ReadString();
+                                else if (ik == "proposedRequirements") itk.proposedRequirements = cur.ReadStringArray();
+                                else if (ik == "constraints") itk.constraints = cur.ReadStringArray();
+                                else if (ik == "materialQuestions") itk.materialQuestions = cur.ReadStringArray();
+                                else if (ik == "assumptions") itk.assumptions = cur.ReadStringArray();
+                                else if (ik == "candidateSteps") itk.candidateSteps = cur.ReadStringArray();
+                                else if (ik == "acceptanceChecks") itk.acceptanceChecks = cur.ReadStringArray();
+                                else if (ik == "intakeDigest") itk.intakeDigest = cur.ReadString();
+                                else if (ik == "submittedAtUtc") itk.submittedAtUtc = cur.ReadString();
+                                else cur.SkipValue();
+                                cur.SkipWs();
+                                if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                            }
+                            r.intakes.push_back(std::move(itk));
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                        }
+                    }
+                }
+                else if (k == "questions")
+                {
+                    if (cur.Consume('['))
+                    {
+                        while (cur.i < cur.s.size())
+                        {
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ']') { ++cur.i; break; }
+                            if (!cur.Consume('{')) break;
+                            MaterialQuestionRecord q;
+                            q.requestId = r.requestId;
+                            while (cur.i < cur.s.size())
+                            {
+                                cur.SkipWs();
+                                if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                                std::string qk = cur.ReadString();
+                                cur.Consume(':');
+                                if (qk == "questionId") q.questionId = cur.ReadString();
+                                else if (qk == "questionTextEn") q.questionTextEn = cur.ReadString();
+                                else if (qk == "raisedByClis")
+                                {
+                                    if (cur.Consume('['))
+                                    {
+                                        while (cur.i < cur.s.size())
+                                        {
+                                            cur.SkipWs();
+                                            if (cur.i < cur.s.size() && cur.s[cur.i] == ']') { ++cur.i; break; }
+                                            q.raisedByClis.push_back(CliAtIndex(static_cast<std::size_t>(cur.ReadU64())));
+                                            cur.SkipWs();
+                                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                                        }
+                                    }
+                                }
+                                else if (qk == "resolved") q.resolved = cur.ReadBool();
+                                else if (qk == "timedOut") q.timedOut = cur.ReadBool();
+                                else if (qk == "answerContributionId") q.answerContributionId = cur.ReadString();
+                                else if (qk == "answerText") q.answerText = cur.ReadString();
+                                else if (qk == "resolvedAtUtc") q.resolvedAtUtc = cur.ReadString();
+                                else cur.SkipValue();
+                                cur.SkipWs();
+                                if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                            }
+                            r.questions.push_back(std::move(q));
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                        }
+                    }
+                }
+                else if (k == "graphRevision")
+                {
+                    if (!cur.IsNull() && cur.Consume('{'))
+                    {
+                        GraphRevisionRecord g;
+                        g.projectId = r.projectId;
+                        g.requestId = r.requestId;
+                        while (cur.i < cur.s.size())
+                        {
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                            std::string gk = cur.ReadString();
+                            cur.Consume(':');
+                            if (gk == "graphId") g.graphId = cur.ReadString();
+                            else if (gk == "approvedEpoch") g.approvedEpoch = cur.ReadU64();
+                            else if (gk == "graphRevision") g.graphRevision = cur.ReadU64();
+                            else if (gk == "planningSnapshotDigest") g.planningSnapshotDigest = cur.ReadString();
+                            else if (gk == "graphDigest") g.graphDigest = cur.ReadString();
+                            else if (gk == "createdAtUtc") g.createdAtUtc = cur.ReadString();
+                            else if (gk == "taskContracts")
+                            {
+                                if (cur.Consume('['))
+                                {
+                                    while (cur.i < cur.s.size())
+                                    {
+                                        cur.SkipWs();
+                                        if (cur.i < cur.s.size() && cur.s[cur.i] == ']') { ++cur.i; break; }
+                                        if (!cur.Consume('{')) break;
+                                        TaskContractDraft tc;
+                                        tc.projectId = r.projectId;
+                                        while (cur.i < cur.s.size())
+                                        {
+                                            cur.SkipWs();
+                                            if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                                            std::string tk = cur.ReadString();
+                                            cur.Consume(':');
+                                            if (tk == "taskId") tc.taskId = cur.ReadString();
+                                            else if (tk == "approvedEpoch") tc.approvedEpoch = cur.ReadU64();
+                                            else if (tk == "graphRevision") tc.graphRevision = cur.ReadU64();
+                                            else if (tk == "planningSnapshotDigest") tc.planningSnapshotDigest = cur.ReadString();
+                                            else if (tk == "titleEn") tc.titleEn = cur.ReadString();
+                                            else if (tk == "scopeEn") tc.scopeEn = cur.ReadString();
+                                            else if (tk == "assignedCli") tc.assignedCli = CliAtIndex(static_cast<std::size_t>(cur.ReadU64()));
+                                            else if (tk == "requirementIds") tc.requirementIds = cur.ReadStringArray();
+                                            else if (tk == "decisionIds") tc.decisionIds = cur.ReadStringArray();
+                                            else if (tk == "dependencyTaskIds") tc.dependencyTaskIds = cur.ReadStringArray();
+                                            else if (tk == "acceptanceOracles") tc.acceptanceOracles = cur.ReadStringArray();
+                                            else if (tk == "contractDigest") tc.contractDigest = cur.ReadString();
+                                            else cur.SkipValue();
+                                            cur.SkipWs();
+                                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                                        }
+                                        g.taskContracts.push_back(std::move(tc));
+                                        cur.SkipWs();
+                                        if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                                    }
+                                }
+                            }
+                            else cur.SkipValue();
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                        }
+                        r.graphRevision = std::move(g);
+                    }
+                }
+                else if (k == "executionPlanSnapshot")
+                {
+                    if (!cur.IsNull() && cur.Consume('{'))
+                    {
+                        PlanContextSnapshot ps;
+                        ps.projectId = r.projectId;
+                        ps.requestId = r.requestId;
+                        while (cur.i < cur.s.size())
+                        {
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                            std::string pk = cur.ReadString();
+                            cur.Consume(':');
+                            if (pk == "snapshotId") ps.snapshotId = cur.ReadString();
+                            else if (pk == "approvedEpoch") ps.approvedEpoch = cur.ReadU64();
+                            else if (pk == "graphRevision") ps.graphRevision = cur.ReadU64();
+                            else if (pk == "graphDigest") ps.graphDigest = cur.ReadString();
+                            else if (pk == "requirementIds") ps.requirementIds = cur.ReadStringArray();
+                            else if (pk == "decisionIds") ps.decisionIds = cur.ReadStringArray();
+                            else if (pk == "taskContractDigests") ps.taskContractDigests = cur.ReadStringArray();
+                            else if (pk == "contextDigest") ps.contextDigest = cur.ReadString();
+                            else if (pk == "createdAtUtc") ps.createdAtUtc = cur.ReadString();
+                            else cur.SkipValue();
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                        }
+                        r.executionPlanSnapshot = std::move(ps);
+                    }
+                }
+                else cur.SkipValue();
+                cur.SkipWs();
+                if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+            }
+            return r;
+        }
+
+        std::string SerializeBarrier(SynchronizationBarrierRecord const& b)
+        {
+            std::ostringstream os;
+            os << "{"
+               << "\"barrierId\":" << JsonQuote(b.barrierId) << ","
+               << "\"projectId\":" << JsonQuote(b.projectId) << ","
+               << "\"requestId\":" << JsonQuote(b.requestId) << ","
+               << "\"approvedEpoch\":" << b.approvedEpoch << ","
+               << "\"graphRevision\":" << b.graphRevision << ","
+               << "\"contextSnapshotId\":" << JsonQuote(b.contextSnapshotId) << ","
+               << "\"contextDigest\":" << JsonQuote(b.contextDigest) << ","
+               << "\"state\":" << static_cast<int>(b.state) << ","
+               << "\"failureReasonEn\":" << JsonQuote(b.failureReasonEn) << ","
+               << "\"createdAtUtc\":" << JsonQuote(b.createdAtUtc) << ","
+               << "\"updatedAtUtc\":" << JsonQuote(b.updatedAtUtc) << ","
+               << "\"participants\":[";
+            for (std::size_t i = 0; i < 3; ++i)
+            {
+                auto const& p = b.participants[i];
+                if (i > 0) os << ",";
+                os << "{"
+                   << "\"cli\":" << static_cast<int>(p.cli) << ","
+                   << "\"sessionId\":" << JsonQuote(p.sessionId) << ","
+                   << "\"approvedEpoch\":" << p.approvedEpoch << ","
+                   << "\"graphRevision\":" << p.graphRevision << ","
+                   << "\"contextDigest\":" << JsonQuote(p.contextDigest) << ","
+                   << "\"receiptId\":" << JsonQuote(p.receiptId) << ","
+                   << "\"verified\":" << (p.verified ? "true" : "false") << ","
+                   << "\"failureReasonEn\":" << JsonQuote(p.failureReasonEn) << ","
+                   << "\"appliedAtUtc\":" << JsonQuote(p.appliedAtUtc)
+                   << "}";
+            }
+            os << "]}";
+            return os.str();
+        }
+
+        SynchronizationBarrierRecord DeserializeBarrier(std::string_view json)
+        {
+            SynchronizationBarrierRecord b;
+            JsonCursor cur{ json, 0 };
+            if (!cur.Consume('{')) return b;
+            while (cur.i < cur.s.size())
+            {
+                cur.SkipWs();
+                if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                std::string k = cur.ReadString();
+                cur.Consume(':');
+                if (k == "barrierId") b.barrierId = cur.ReadString();
+                else if (k == "projectId") b.projectId = cur.ReadString();
+                else if (k == "requestId") b.requestId = cur.ReadString();
+                else if (k == "approvedEpoch") b.approvedEpoch = cur.ReadU64();
+                else if (k == "graphRevision") b.graphRevision = cur.ReadU64();
+                else if (k == "contextSnapshotId") b.contextSnapshotId = cur.ReadString();
+                else if (k == "contextDigest") b.contextDigest = cur.ReadString();
+                else if (k == "state") b.state = static_cast<BarrierState>(cur.ReadU64());
+                else if (k == "failureReasonEn") b.failureReasonEn = cur.ReadString();
+                else if (k == "createdAtUtc") b.createdAtUtc = cur.ReadString();
+                else if (k == "updatedAtUtc") b.updatedAtUtc = cur.ReadString();
+                else if (k == "participants")
+                {
+                    if (cur.Consume('['))
+                    {
+                        std::size_t idx = 0;
+                        while (cur.i < cur.s.size())
+                        {
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ']') { ++cur.i; break; }
+                            if (!cur.Consume('{')) break;
+                            PlanApplicationRecord p;
+                            while (cur.i < cur.s.size())
+                            {
+                                cur.SkipWs();
+                                if (cur.i < cur.s.size() && cur.s[cur.i] == '}') { ++cur.i; break; }
+                                std::string pk = cur.ReadString();
+                                cur.Consume(':');
+                                if (pk == "cli") p.cli = CliAtIndex(static_cast<std::size_t>(cur.ReadU64()));
+                                else if (pk == "sessionId") p.sessionId = cur.ReadString();
+                                else if (pk == "approvedEpoch") p.approvedEpoch = cur.ReadU64();
+                                else if (pk == "graphRevision") p.graphRevision = cur.ReadU64();
+                                else if (pk == "contextDigest") p.contextDigest = cur.ReadString();
+                                else if (pk == "receiptId") p.receiptId = cur.ReadString();
+                                else if (pk == "verified") p.verified = cur.ReadBool();
+                                else if (pk == "failureReasonEn") p.failureReasonEn = cur.ReadString();
+                                else if (pk == "appliedAtUtc") p.appliedAtUtc = cur.ReadString();
+                                else cur.SkipValue();
+                                cur.SkipWs();
+                                if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                            }
+                            if (idx < 3) b.participants[idx] = std::move(p);
+                            ++idx;
+                            cur.SkipWs();
+                            if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+                        }
+                    }
+                }
+                else cur.SkipValue();
+                cur.SkipWs();
+                if (cur.i < cur.s.size() && cur.s[cur.i] == ',') ++cur.i;
+            }
+            return b;
+        }
+
+        struct SqliteStmt
+        {
+            sqlite3_stmt* stmt{ nullptr };
+            ~SqliteStmt() { if (stmt) sqlite3_finalize(stmt); }
+            SqliteStmt() = default;
+            SqliteStmt(SqliteStmt const&) = delete;
+            SqliteStmt& operator=(SqliteStmt const&) = delete;
+        };
+
+        bool Prepare(sqlite3* db, char const* sql, SqliteStmt& out, std::string& errorEn)
+        {
+            if (sqlite3_prepare_v2(db, sql, -1, &out.stmt, nullptr) != SQLITE_OK)
+            {
+                errorEn = sqlite3_errmsg(db);
+                return false;
+            }
+            return true;
+        }
+
+        void BindText(sqlite3_stmt* stmt, int idx, std::string const& s)
+        {
+            sqlite3_bind_text(stmt, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
+        }
+
+        std::string ColText(sqlite3_stmt* stmt, int idx)
+        {
+            auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(stmt, idx));
+            int const bytes = sqlite3_column_bytes(stmt, idx);
+            if (!ptr || bytes <= 0) return {};
+            return std::string(ptr, static_cast<std::size_t>(bytes));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Enum Text Helpers
+    // ------------------------------------------------------------------
+
+    char const* WorkflowStepText(WorkflowStep s) noexcept
+    {
+        switch (s)
+        {
+        case WorkflowStep::Initiated: return "INITIATED";
+        case WorkflowStep::IntakeCollected: return "INTAKE_COLLECTED";
+        case WorkflowStep::QuestionsResolved: return "QUESTIONS_RESOLVED";
+        case WorkflowStep::CouncilCompleted: return "COUNCIL_COMPLETED";
+        case WorkflowStep::PlanAuthorized: return "PLAN_AUTHORIZED";
+        case WorkflowStep::BarrierSynchronized: return "BARRIER_SYNCHRONIZED";
+        case WorkflowStep::Blocked: return "BLOCKED";
+        }
+        return "BLOCKED";
+    }
+
+    char const* BarrierStateText(BarrierState s) noexcept
+    {
+        switch (s)
+        {
+        case BarrierState::Created: return "CREATED";
+        case BarrierState::Waiting: return "WAITING";
+        case BarrierState::Satisfied: return "SATISFIED";
+        case BarrierState::Invalidated: return "INVALIDATED";
+        case BarrierState::Blocked: return "BLOCKED";
+        case BarrierState::Released: return "RELEASED";
+        }
+        return "BLOCKED";
+    }
+
+    // ------------------------------------------------------------------
+    // InMemoryPlanSyncRepository
+    // ------------------------------------------------------------------
+
+    bool InMemoryPlanSyncRepository::SaveRequest(EngineeringRequestRecord const& req, std::string&)
+    {
+        std::lock_guard lock(mutex_);
+        requests_[req.requestId] = req;
+        if (!req.idempotencyKey.empty())
+        {
+            idempotencyIndex_[req.idempotencyKey] = req.requestId;
+        }
+        return true;
+    }
+
+    std::optional<EngineeringRequestRecord> InMemoryPlanSyncRepository::GetRequest(std::string const& requestId) const
+    {
+        std::lock_guard lock(mutex_);
+        auto it = requests_.find(requestId);
+        if (it == requests_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    std::optional<EngineeringRequestRecord> InMemoryPlanSyncRepository::FindRequestByIdempotency(std::string const& key) const
+    {
+        std::lock_guard lock(mutex_);
+        auto it = idempotencyIndex_.find(key);
+        if (it == idempotencyIndex_.end()) return std::nullopt;
+        auto reqIt = requests_.find(it->second);
+        if (reqIt == requests_.end()) return std::nullopt;
+        return reqIt->second;
+    }
+
+    bool InMemoryPlanSyncRepository::SaveBarrier(SynchronizationBarrierRecord const& barrier, std::string&)
+    {
+        std::lock_guard lock(mutex_);
+        barriers_[barrier.barrierId] = barrier;
+        return true;
+    }
+
+    std::optional<SynchronizationBarrierRecord> InMemoryPlanSyncRepository::GetBarrier(std::string const& barrierId) const
+    {
+        std::lock_guard lock(mutex_);
+        auto it = barriers_.find(barrierId);
+        if (it == barriers_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    // ------------------------------------------------------------------
+    // SqlitePlanSyncRepository
+    // ------------------------------------------------------------------
+
+    struct SqlitePlanSyncRepository::Impl
+    {
+        sqlite3* db{ nullptr };
+        mutable std::mutex mutex;
+
+        explicit Impl(std::string const& dbPath)
+        {
+            if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK)
+            {
+                std::string const msg = db ? sqlite3_errmsg(db) : "Failed to open SQLite plan-sync DB.";
+                if (db) { sqlite3_close(db); db = nullptr; }
+                throw std::runtime_error(msg);
+            }
+            sqlite3_busy_timeout(db, 5000);
+            Exec("PRAGMA journal_mode=WAL;");
+            Exec(
+                "CREATE TABLE IF NOT EXISTS engineering_requests ("
+                "  request_id TEXT PRIMARY KEY,"
+                "  project_id TEXT NOT NULL,"
+                "  idempotency_key TEXT NOT NULL,"
+                "  current_step INTEGER NOT NULL,"
+                "  payload_json TEXT NOT NULL"
+                ");"
+                "CREATE TABLE IF NOT EXISTS synchronization_barriers ("
+                "  barrier_id TEXT PRIMARY KEY,"
+                "  project_id TEXT NOT NULL,"
+                "  request_id TEXT NOT NULL,"
+                "  state INTEGER NOT NULL,"
+                "  payload_json TEXT NOT NULL"
+                ");");
+        }
+
+        ~Impl()
+        {
+            if (db) sqlite3_close(db);
+        }
+
+        void Exec(char const* sql)
+        {
+            char* err = nullptr;
+            if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK)
+            {
+                std::string msg = err ? err : sqlite3_errmsg(db);
+                if (err) sqlite3_free(err);
+                throw std::runtime_error(msg);
+            }
+        }
+
+        bool BeginImmediate(std::string& errorEn)
+        {
+            char* err = nullptr;
+            if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK)
+            {
+                errorEn = err ? err : sqlite3_errmsg(db);
+                if (err) sqlite3_free(err);
+                return false;
+            }
+            return true;
+        }
+
+        bool Commit(std::string& errorEn)
+        {
+            char* err = nullptr;
+            if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &err) != SQLITE_OK)
+            {
+                errorEn = err ? err : sqlite3_errmsg(db);
+                if (err) sqlite3_free(err);
+                sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                return false;
+            }
+            return true;
+        }
+
+        void Rollback() noexcept
+        {
+            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    };
+
+    SqlitePlanSyncRepository::SqlitePlanSyncRepository(std::string const& dbPath)
+        : impl_(std::make_unique<Impl>(dbPath))
+    {
+    }
+
+    SqlitePlanSyncRepository::~SqlitePlanSyncRepository() = default;
+
+    bool SqlitePlanSyncRepository::SaveRequest(EngineeringRequestRecord const& req, std::string& errorEn)
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->BeginImmediate(errorEn)) return false;
+
+        SqliteStmt stmt;
+        char const* sql =
+            "INSERT INTO engineering_requests (request_id, project_id, idempotency_key, current_step, payload_json)"
+            " VALUES (?1,?2,?3,?4,?5)"
+            " ON CONFLICT(request_id) DO UPDATE SET"
+            "  current_step=excluded.current_step, payload_json=excluded.payload_json;";
+        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
+
+        BindText(stmt.stmt, 1, req.requestId);
+        BindText(stmt.stmt, 2, req.projectId);
+        BindText(stmt.stmt, 3, req.idempotencyKey);
+        sqlite3_bind_int(stmt.stmt, 4, static_cast<int>(req.currentStep));
+        BindText(stmt.stmt, 5, SerializeRequest(req));
+
+        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        {
+            errorEn = sqlite3_errmsg(impl_->db);
+            impl_->Rollback();
+            return false;
+        }
+        return impl_->Commit(errorEn);
+    }
+
+    std::optional<EngineeringRequestRecord> SqlitePlanSyncRepository::GetRequest(std::string const& requestId) const
+    {
+        std::lock_guard lock(impl_->mutex);
+        SqliteStmt stmt;
+        std::string err;
+        if (!Prepare(impl_->db, "SELECT payload_json FROM engineering_requests WHERE request_id=?1;", stmt, err))
+            return std::nullopt;
+        BindText(stmt.stmt, 1, requestId);
+        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
+        return DeserializeRequest(ColText(stmt.stmt, 0));
+    }
+
+    std::optional<EngineeringRequestRecord> SqlitePlanSyncRepository::FindRequestByIdempotency(std::string const& key) const
+    {
+        std::lock_guard lock(impl_->mutex);
+        SqliteStmt stmt;
+        std::string err;
+        if (!Prepare(impl_->db, "SELECT payload_json FROM engineering_requests WHERE idempotency_key=?1 LIMIT 1;", stmt, err))
+            return std::nullopt;
+        BindText(stmt.stmt, 1, key);
+        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
+        return DeserializeRequest(ColText(stmt.stmt, 0));
+    }
+
+    bool SqlitePlanSyncRepository::SaveBarrier(SynchronizationBarrierRecord const& b, std::string& errorEn)
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->BeginImmediate(errorEn)) return false;
+
+        SqliteStmt stmt;
+        char const* sql =
+            "INSERT INTO synchronization_barriers (barrier_id, project_id, request_id, state, payload_json)"
+            " VALUES (?1,?2,?3,?4,?5)"
+            " ON CONFLICT(barrier_id) DO UPDATE SET"
+            "  state=excluded.state, payload_json=excluded.payload_json;";
+        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
+
+        BindText(stmt.stmt, 1, b.barrierId);
+        BindText(stmt.stmt, 2, b.projectId);
+        BindText(stmt.stmt, 3, b.requestId);
+        sqlite3_bind_int(stmt.stmt, 4, static_cast<int>(b.state));
+        BindText(stmt.stmt, 5, SerializeBarrier(b));
+
+        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        {
+            errorEn = sqlite3_errmsg(impl_->db);
+            impl_->Rollback();
+            return false;
+        }
+        return impl_->Commit(errorEn);
+    }
+
+    std::optional<SynchronizationBarrierRecord> SqlitePlanSyncRepository::GetBarrier(std::string const& barrierId) const
+    {
+        std::lock_guard lock(impl_->mutex);
+        SqliteStmt stmt;
+        std::string err;
+        if (!Prepare(impl_->db, "SELECT payload_json FROM synchronization_barriers WHERE barrier_id=?1;", stmt, err))
+            return std::nullopt;
+        BindText(stmt.stmt, 1, barrierId);
+        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
+        return DeserializeBarrier(ColText(stmt.stmt, 0));
+    }
+
+    // ------------------------------------------------------------------
+    // Digest Helpers
+    // ------------------------------------------------------------------
+
+    std::optional<std::string> PlanSyncService::ComputeRequestContextDigest(RequestContextSnapshot const& snap)
+    {
+        std::ostringstream os;
+        os << "{"
+           << "\"project_id\":" << JsonQuote(snap.projectId) << ","
+           << "\"request_id\":" << JsonQuote(snap.requestId) << ","
+           << "\"approved_epoch\":\"" << snap.approvedEpoch << "\","
+           << "\"request_text\":" << JsonQuote(snap.requestText) << ","
+           << "\"attachment_digests\":" << SortedUniqueJsonArray(snap.attachmentDigests)
+           << "}";
+        return ComputeJcsSha256(os.str());
+    }
+
+    std::optional<std::string> PlanSyncService::ComputeTaskContractDigest(TaskContractDraft const& d)
+    {
+        std::ostringstream os;
+        os << "{"
+           << "\"task_id\":" << JsonQuote(d.taskId) << ","
+           << "\"project_id\":" << JsonQuote(d.projectId) << ","
+           << "\"approved_epoch\":\"" << d.approvedEpoch << "\","
+           << "\"graph_revision\":\"" << d.graphRevision << "\","
+           << "\"planning_snapshot_digest\":" << JsonQuote(d.planningSnapshotDigest) << ","
+           << "\"title_en\":" << JsonQuote(d.titleEn) << ","
+           << "\"scope_en\":" << JsonQuote(d.scopeEn) << ","
+           << "\"assigned_cli\":" << JsonQuote(gateway::CliKey(d.assignedCli)) << ","
+           << "\"requirement_ids\":" << SortedUniqueJsonArray(d.requirementIds) << ","
+           << "\"decision_ids\":" << SortedUniqueJsonArray(d.decisionIds) << ","
+           << "\"dependency_task_ids\":" << SortedUniqueJsonArray(d.dependencyTaskIds) << ","
+           << "\"acceptance_oracles\":" << SortedUniqueJsonArray(d.acceptanceOracles)
+           << "}";
+        return ComputeJcsSha256(os.str());
+    }
+
+    std::optional<std::string> PlanSyncService::ComputeGraphDigest(GraphRevisionRecord const& g)
+    {
+        std::vector<std::string> contractDigests;
+        contractDigests.reserve(g.taskContracts.size());
+        for (auto const& tc : g.taskContracts) contractDigests.push_back(tc.contractDigest);
+
+        std::ostringstream os;
+        os << "{"
+           << "\"graph_id\":" << JsonQuote(g.graphId) << ","
+           << "\"project_id\":" << JsonQuote(g.projectId) << ","
+           << "\"request_id\":" << JsonQuote(g.requestId) << ","
+           << "\"approved_epoch\":\"" << g.approvedEpoch << "\","
+           << "\"graph_revision\":\"" << g.graphRevision << "\","
+           << "\"planning_snapshot_digest\":" << JsonQuote(g.planningSnapshotDigest) << ","
+           << "\"task_contract_digests\":" << SortedUniqueJsonArray(contractDigests)
+           << "}";
+        return ComputeJcsSha256(os.str());
+    }
+
+    std::optional<std::string> PlanSyncService::ComputePlanSnapshotDigest(PlanContextSnapshot const& snap)
+    {
+        // Non-cyclic: references finalized graph_revision + graph_digest + task_contract_digests.
+        std::ostringstream os;
+        os << "{"
+           << "\"snapshot_id\":" << JsonQuote(snap.snapshotId) << ","
+           << "\"project_id\":" << JsonQuote(snap.projectId) << ","
+           << "\"request_id\":" << JsonQuote(snap.requestId) << ","
+           << "\"approved_epoch\":\"" << snap.approvedEpoch << "\","
+           << "\"graph_revision\":\"" << snap.graphRevision << "\","
+           << "\"graph_digest\":" << JsonQuote(snap.graphDigest) << ","
+           << "\"requirement_ids\":" << SortedUniqueJsonArray(snap.requirementIds) << ","
+           << "\"decision_ids\":" << SortedUniqueJsonArray(snap.decisionIds) << ","
+           << "\"task_contract_digests\":" << SortedUniqueJsonArray(snap.taskContractDigests)
+           << "}";
+        return ComputeJcsSha256(os.str());
+    }
+
+    // ------------------------------------------------------------------
+    // PlanSyncService Workflow Implementation
+    // ------------------------------------------------------------------
+
+    PlanSyncService::PlanSyncService(
+        IPlanSyncRepository& repository,
+        decisions::RequirementDecisionService& decisionService,
+        council::CouncilEngine& councilEngine)
+        : repo_(repository)
+        , decisionService_(decisionService)
+        , councilEngine_(councilEngine)
+    {
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::InitiateEngineeringRequest(
+        EngineeringRequestInput const& input)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        if (!input.projectOpen)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Closed project requires explicit Reopen Project authorization before submitting work.";
+            return res;
+        }
+        if (!input.contributionPersistedConfirmed)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Step 1 requires confirmed UserContribution persistence before creating request context.";
+            return res;
+        }
+        if (input.projectId.empty() || input.contributionId.empty() ||
+            input.submissionId.empty() || input.requestText.empty() ||
+            input.operationId.empty())
+        {
+            res.errorCode = "SCHEMA_INVALID";
+            res.messageEn = "Engineering request requires project, contribution, submission, operation, and request text.";
+            return res;
+        }
+
+        if (!input.idempotencyKey.empty())
+        {
+            if (auto prior = repo_.FindRequestByIdempotency(input.idempotencyKey))
+            {
+                if (prior->requestContext.requestText != input.requestText ||
+                    prior->projectId != input.projectId ||
+                    prior->approvedEpoch != input.approvedEpoch)
+                {
+                    res.errorCode = "IDEMPOTENCY_CONFLICT";
+                    res.messageEn = "Idempotency key reused with a different engineering request payload.";
+                    return res;
+                }
+                res.ok = true;
+                res.duplicate = true;
+                res.value = *prior;
+                res.messageEn = "Duplicate engineering request reconciled to existing record.";
+                return res;
+            }
+        }
+
+        std::string const now = UtcTimestampNow();
+        EngineeringRequestRecord rec;
+        rec.requestId = NewUuid();
+        rec.projectId = input.projectId;
+        rec.contributionId = input.contributionId;
+        rec.submissionId = input.submissionId;
+        rec.operationId = input.operationId;
+        rec.idempotencyKey = input.idempotencyKey;
+        rec.approvedEpoch = input.approvedEpoch;
+        rec.currentStep = WorkflowStep::Initiated;
+        rec.createdAtUtc = now;
+        rec.updatedAtUtc = now;
+
+        rec.requestContext.snapshotId = NewUuid();
+        rec.requestContext.requestId = rec.requestId;
+        rec.requestContext.projectId = input.projectId;
+        rec.requestContext.approvedEpoch = input.approvedEpoch;
+        rec.requestContext.requestText = input.requestText;
+        rec.requestContext.attachmentDigests = input.attachmentDigests;
+        rec.requestContext.createdAtUtc = now;
+
+        auto const digestOpt = ComputeRequestContextDigest(rec.requestContext);
+        if (!digestOpt)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Failed to compute canonical request context digest.";
+            return res;
+        }
+        rec.requestContext.contextDigest = *digestOpt;
+
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Step 1 complete: EngineeringRequest and immutable context snapshot persisted.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::AssignIntakeToAllThree(
+        std::string const& requestId,
+        std::array<std::string, 3> const& sessionIds)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            if (sessionIds[i].empty())
+            {
+                res.errorCode = "BLOCKED_MISSING_PARTICIPANT";
+                res.messageEn = std::string("All three CLI sessions required; missing session for ") +
+                    gateway::CliKey(CliAtIndex(i));
+                return res;
+            }
+        }
+        rec.assignedSessionIds = sessionIds;
+        rec.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Identical request and context snapshot assigned to Hermes, Kilo Code, and Claude Code.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::SubmitIndependentIntake(
+        std::string const& requestId,
+        CliIntakeInput const& input)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (rec.intakeDisclosed)
+        {
+            res.errorCode = "ILLEGAL_STATE";
+            res.messageEn = "Intake already finalized and disclosed.";
+            return res;
+        }
+        std::size_t const cIdx = CliIndex(input.cli);
+        if (rec.assignedSessionIds[cIdx].empty() || rec.assignedSessionIds[cIdx] != input.sessionId)
+        {
+            res.errorCode = "AUTHORITY_MISSING";
+            res.messageEn = "Intake submission session does not match assigned project session.";
+            return res;
+        }
+        if (input.snapshotId != rec.requestContext.snapshotId ||
+            input.contextDigest != rec.requestContext.contextDigest)
+        {
+            res.errorCode = "EPOCH_MISMATCH";
+            res.messageEn = "Intake submission context snapshot or digest does not match request context.";
+            return res;
+        }
+        for (auto const& existing : rec.intakes)
+        {
+            if (existing.cli == input.cli)
+            {
+                res.errorCode = "DUPLICATE_IDENTICAL";
+                res.messageEn = "Independent intake already recorded for this CLI.";
+                return res;
+            }
+        }
+
+        auto checkListEnglish = [&](std::vector<std::string> const& items) -> bool {
+            for (auto const& item : items)
+            {
+                if (!item.empty() &&
+                    !council::CouncilEngine::ValidateCouncilEnglishProse(item, input.allowedTechnicalTokens))
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (!checkListEnglish(input.proposedRequirements) ||
+            !checkListEnglish(input.constraints) ||
+            !checkListEnglish(input.materialQuestions) ||
+            !checkListEnglish(input.assumptions) ||
+            !checkListEnglish(input.candidateSteps) ||
+            !checkListEnglish(input.acceptanceChecks))
+        {
+            res.errorCode = "LANGUAGE_ADMISSION_BLOCKED";
+            res.messageEn = "Intake analysis failed fail-closed English prose gate.";
+            return res;
+        }
+
+        CliIntakeRecord intake;
+        intake.intakeId = NewUuid();
+        intake.requestId = rec.requestId;
+        intake.cli = input.cli;
+        intake.sessionId = input.sessionId;
+        intake.snapshotId = input.snapshotId;
+        intake.contextDigest = input.contextDigest;
+        intake.proposedRequirements = input.proposedRequirements;
+        intake.constraints = input.constraints;
+        intake.materialQuestions = input.materialQuestions;
+        intake.assumptions = input.assumptions;
+        intake.candidateSteps = input.candidateSteps;
+        intake.acceptanceChecks = input.acceptanceChecks;
+        intake.submittedAtUtc = UtcTimestampNow();
+
+        std::ostringstream os;
+        os << "{"
+           << "\"cli\":" << JsonQuote(gateway::CliKey(intake.cli)) << ","
+           << "\"context_digest\":" << JsonQuote(intake.contextDigest) << ","
+           << "\"requirements\":" << SerializeStringArray(intake.proposedRequirements) << ","
+           << "\"questions\":" << SerializeStringArray(intake.materialQuestions) << ","
+           << "\"steps\":" << SerializeStringArray(intake.candidateSteps)
+           << "}";
+        intake.intakeDigest = ComputeJcsSha256(os.str()).value_or(std::string{});
+
+        rec.intakes.push_back(std::move(intake));
+        rec.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Independent CLI intake recorded prior to peer disclosure.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::FinalizeIntakeAndExtractQuestions(
+        std::string const& requestId)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (rec.intakes.size() != 3)
+        {
+            res.errorCode = "BLOCKED_MISSING_PARTICIPANT";
+            res.messageEn = "Step 2 requires independent intake from all three CLIs (hermes, kilo-code, claude-code).";
+            return res;
+        }
+
+        // Deduplicate & cluster material questions across all 3 CLIs
+        std::unordered_map<std::string, std::size_t> qIndexByNorm;
+        rec.questions.clear();
+        for (auto const& itk : rec.intakes)
+        {
+            for (auto const& qText : itk.materialQuestions)
+            {
+                std::string const norm = NormalizeQuestionKey(qText);
+                if (norm.empty()) continue;
+                auto it = qIndexByNorm.find(norm);
+                if (it == qIndexByNorm.end())
+                {
+                    MaterialQuestionRecord q;
+                    q.questionId = NewUuid();
+                    q.requestId = rec.requestId;
+                    q.questionTextEn = qText;
+                    q.raisedByClis.push_back(itk.cli);
+                    qIndexByNorm[norm] = rec.questions.size();
+                    rec.questions.push_back(std::move(q));
+                }
+                else
+                {
+                    auto& existing = rec.questions[it->second];
+                    if (std::find(existing.raisedByClis.begin(), existing.raisedByClis.end(), itk.cli) ==
+                        existing.raisedByClis.end())
+                    {
+                        existing.raisedByClis.push_back(itk.cli);
+                    }
+                }
+            }
+        }
+
+        rec.intakeDisclosed = true;
+        rec.currentStep = rec.questions.empty()
+            ? WorkflowStep::QuestionsResolved
+            : WorkflowStep::IntakeCollected;
+        rec.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Step 2 complete: all three independent intakes finalized and material questions extracted.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::AnswerMaterialQuestion(
+        std::string const& requestId,
+        std::string const& questionId,
+        std::string const& answerContributionId,
+        std::string const& answerText,
+        bool contributionPersistedConfirmed)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        if (!contributionPersistedConfirmed || answerContributionId.empty() || answerText.empty())
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Question answer requires a confirmed persisted UserContribution.";
+            return res;
+        }
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        bool found = false;
+        for (auto& q : rec.questions)
+        {
+            if (q.questionId == questionId)
+            {
+                q.resolved = true;
+                q.timedOut = false;
+                q.answerContributionId = answerContributionId;
+                q.answerText = answerText;
+                q.resolvedAtUtc = UtcTimestampNow();
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Material question ID not found on this request.";
+            return res;
+        }
+
+        rec.updatedAtUtc = UtcTimestampNow();
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Explicit user answer recorded against persisted contribution.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::RecordQuestionTimeout(
+        std::string const& requestId,
+        std::string const& questionId)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        bool found = false;
+        for (auto& q : rec.questions)
+        {
+            if (q.questionId == questionId)
+            {
+                // Timeout NEVER resolves a question or counts as user assent!
+                q.timedOut = true;
+                q.resolved = false;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Material question ID not found.";
+            return res;
+        }
+        rec.currentStep = WorkflowStep::Blocked;
+        rec.blockedReasonEn = "Material question timed out; silence never counts as assent.";
+        rec.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        repo_.SaveRequest(rec, err);
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Question timeout recorded; unresolved question remains paused/blocked.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::AdvancePastQuestionGate(
+        std::string const& requestId)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (!rec.intakeDisclosed)
+        {
+            res.errorCode = "ILLEGAL_STATE";
+            res.messageEn = "Cannot advance question gate before Step 2 intake is finalized.";
+            return res;
+        }
+        for (auto const& q : rec.questions)
+        {
+            if (!q.resolved || q.answerContributionId.empty())
+            {
+                res.errorCode = "UNRESOLVED_MATERIAL_QUESTION";
+                res.messageEn = "Unresolved material question (" + q.questionTextEn +
+                    ") blocks advancement; explicit user answer required.";
+                return res;
+            }
+        }
+
+        rec.currentStep = WorkflowStep::QuestionsResolved;
+        rec.blockedReasonEn.clear();
+        rec.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Step 3 complete: all material questions explicitly resolved.";
+        return res;
+    }
+
+    council::CreateDecisionPointResult PlanSyncService::OpenRequiredCouncilPoint(
+        std::string const& requestId,
+        council::TriggerClass triggerClass,
+        std::string const& normalizedSubject,
+        std::string const& questionEn,
+        std::vector<std::string> const& affectedAuthorityIds,
+        std::string const& baselineContractDigest)
+    {
+        std::lock_guard lock(mutex_);
+        council::CreateDecisionPointResult res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (rec.currentStep < WorkflowStep::QuestionsResolved ||
+            rec.currentStep == WorkflowStep::Blocked)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Cannot open FULL council before Step 3 material questions are resolved.";
+            return res;
+        }
+
+        council::CreateDecisionPointRequest cReq;
+        cReq.projectId = rec.projectId;
+        cReq.triggerClass = triggerClass;
+        cReq.normalizedSubject = normalizedSubject;
+        cReq.questionEn = questionEn;
+        cReq.approvedEpoch = rec.approvedEpoch;
+        cReq.contextDigest = rec.requestContext.contextDigest;
+        cReq.affectedAuthorityIds = affectedAuthorityIds;
+        cReq.baselineContractDigest = baselineContractDigest;
+
+        res = councilEngine_.CreateCouncilPoint(cReq);
+        if (res.ok && res.point.has_value())
+        {
+            if (std::find(rec.councilDecisionPointIds.begin(), rec.councilDecisionPointIds.end(),
+                          res.point->decisionPointId) == rec.councilDecisionPointIds.end())
+            {
+                rec.councilDecisionPointIds.push_back(res.point->decisionPointId);
+                rec.updatedAtUtc = UtcTimestampNow();
+                std::string err;
+                repo_.SaveRequest(rec, err);
+            }
+        }
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::ConfirmCouncilPointsCompleted(
+        std::string const& requestId)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (rec.councilDecisionPointIds.empty())
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "New engineering request cannot bypass FULL council decision points.";
+            return res;
+        }
+        for (auto const& dpId : rec.councilDecisionPointIds)
+        {
+            auto dp = councilEngine_.GetDecisionPoint(dpId);
+            if (!dp || !dp->terminal ||
+                (dp->terminalOutcome != council::ExternalRoundOutcome::Synthesized &&
+                 dp->terminalOutcome != council::ExternalRoundOutcome::Converged))
+            {
+                res.errorCode = "PRECONDITION_FAILED";
+                res.messageEn = "FULL council point (" + dpId + ") has not reached positive Synthesized or Converged completion.";
+                return res;
+            }
+        }
+
+        rec.currentStep = WorkflowStep::CouncilCompleted;
+        rec.updatedAtUtc = UtcTimestampNow();
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Step 4 complete: all required FULL council decision points completed.";
+        return res;
+    }
+
+    PlanSyncResult<EngineeringRequestRecord> PlanSyncService::AuthorizePlanAndBuildGraph(
+        std::string const& requestId,
+        AuthorizePlanInput const& input)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<EngineeringRequestRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (rec.currentStep < WorkflowStep::CouncilCompleted ||
+            rec.currentStep == WorkflowStep::Blocked)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Step 5 requires Step 4 FULL council completion.";
+            return res;
+        }
+        if (input.expectedEpoch != rec.approvedEpoch)
+        {
+            res.errorCode = "EPOCH_MISMATCH";
+            res.messageEn = "Plan authorization epoch does not match request epoch.";
+            return res;
+        }
+        if (input.taskContracts.empty())
+        {
+            res.errorCode = "SCHEMA_INVALID";
+            res.messageEn = "Plan authorization requires at least one TaskContract draft.";
+            return res;
+        }
+
+        // Enforce controller decision/requirement gate: ASSUMPTION/OPEN strictly blocked!
+        auto const gate = decisionService_.EvaluateExecutionGate(
+            rec.projectId, input.expectedEpoch,
+            input.approvedRequirementIds, input.decisionIds, true);
+        if (!gate.authorized)
+        {
+            res.errorCode = gate.errorCode;
+            res.messageEn = gate.reasonEn;
+            return res;
+        }
+
+        auto wrCreate = decisionService_.CreateWorkRequest(
+            rec.projectId, rec.contributionId, rec.operationId,
+            rec.approvedEpoch, rec.requestContext.contextDigest,
+            input.workScopeNormalized, input.approvedRequirementIds,
+            input.decisionIds, input.workRequestIdempotencyKey);
+        if (!wrCreate.ok || !wrCreate.value.has_value())
+        {
+            res.errorCode = wrCreate.errorCode;
+            res.messageEn = wrCreate.messageEn;
+            return res;
+        }
+
+        auto wrAuth = decisionService_.AuthorizeWorkRequest(
+            wrCreate.value->workRequestId, input.expectedEpoch,
+            input.authorizationCommandId, input.policyCheck);
+        if (!wrAuth.ok || !wrAuth.value.has_value())
+        {
+            res.errorCode = wrAuth.errorCode;
+            res.messageEn = wrAuth.messageEn;
+            return res;
+        }
+
+        std::uint64_t const nextGraphRev = rec.graphRevision.has_value()
+            ? (rec.graphRevision->graphRevision + 1)
+            : 1;
+
+        GraphRevisionRecord graph;
+        graph.graphId = NewUuid();
+        graph.projectId = rec.projectId;
+        graph.requestId = rec.requestId;
+        graph.approvedEpoch = rec.approvedEpoch;
+        graph.graphRevision = nextGraphRev;
+        graph.planningSnapshotDigest = rec.requestContext.contextDigest;
+        graph.createdAtUtc = UtcTimestampNow();
+
+        for (auto const& tcIn : input.taskContracts)
+        {
+            if (tcIn.requirementIds.empty() || tcIn.decisionIds.empty() || tcIn.acceptanceOracles.empty())
+            {
+                res.errorCode = "SCHEMA_INVALID";
+                res.messageEn = "Every proof-carrying TaskContract must cite requirement IDs, decision IDs, and acceptance oracles.";
+                return res;
+            }
+            auto const tcGate = decisionService_.EvaluateExecutionGate(
+                rec.projectId, input.expectedEpoch, tcIn.requirementIds, tcIn.decisionIds, true);
+            if (!tcGate.authorized)
+            {
+                res.errorCode = tcGate.errorCode;
+                res.messageEn = tcGate.reasonEn;
+                return res;
+            }
+
+            TaskContractDraft draft;
+            draft.taskId = NewUuid();
+            draft.projectId = rec.projectId;
+            draft.approvedEpoch = rec.approvedEpoch;
+            draft.graphRevision = nextGraphRev;
+            draft.planningSnapshotDigest = rec.requestContext.contextDigest;
+            draft.titleEn = tcIn.titleEn;
+            draft.scopeEn = tcIn.scopeEn;
+            draft.assignedCli = tcIn.assignedCli;
+            draft.requirementIds = tcIn.requirementIds;
+            draft.decisionIds = tcIn.decisionIds;
+            draft.dependencyTaskIds = tcIn.dependencyTaskIds;
+            draft.acceptanceOracles = tcIn.acceptanceOracles;
+
+            auto const dig = ComputeTaskContractDigest(draft);
+            if (!dig)
+            {
+                res.errorCode = "INTERNAL_ERROR";
+                res.messageEn = "Failed to compute TaskContract canonical digest.";
+                return res;
+            }
+            draft.contractDigest = *dig;
+            graph.taskContracts.push_back(std::move(draft));
+        }
+
+        auto const graphDig = ComputeGraphDigest(graph);
+        if (!graphDig)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Failed to compute GraphRevision canonical digest.";
+            return res;
+        }
+        graph.graphDigest = *graphDig;
+
+        rec.workRequestId = wrAuth.value->workRequestId;
+        rec.graphRevision = std::move(graph);
+        rec.currentStep = WorkflowStep::PlanAuthorized;
+        rec.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Step 5 complete: WorkRequest authorized and proof-carrying GraphRevision constructed.";
+        return res;
+    }
+
+    PlanSyncResult<SynchronizationBarrierRecord> PlanSyncService::OpenPlanSyncBarrier(
+        std::string const& requestId,
+        std::array<std::string, 3> const& sessionIds)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<SynchronizationBarrierRecord> res;
+
+        auto recOpt = repo_.GetRequest(requestId);
+        if (!recOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord rec = *recOpt;
+        if (rec.currentStep < WorkflowStep::PlanAuthorized || !rec.graphRevision.has_value())
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Step 6 requires Step 5 authorized plan and GraphRevision.";
+            return res;
+        }
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            if (sessionIds[i].empty())
+            {
+                res.errorCode = "BLOCKED_MISSING_PARTICIPANT";
+                res.messageEn = "All three CLI session IDs are required to open the plan synchronization barrier.";
+                return res;
+            }
+        }
+
+        // Build non-cyclic PlanContextSnapshot referencing finalized GraphRevision & TaskContracts.
+        PlanContextSnapshot snap;
+        snap.snapshotId = NewUuid();
+        snap.projectId = rec.projectId;
+        snap.requestId = rec.requestId;
+        snap.approvedEpoch = rec.approvedEpoch;
+        snap.graphRevision = rec.graphRevision->graphRevision;
+        snap.graphDigest = rec.graphRevision->graphDigest;
+        snap.createdAtUtc = UtcTimestampNow();
+
+        std::unordered_set<std::string> reqSet;
+        std::unordered_set<std::string> decSet;
+        for (auto const& tc : rec.graphRevision->taskContracts)
+        {
+            snap.taskContractDigests.push_back(tc.contractDigest);
+            for (auto const& rid : tc.requirementIds) reqSet.insert(rid);
+            for (auto const& did : tc.decisionIds) decSet.insert(did);
+        }
+        snap.requirementIds.assign(reqSet.begin(), reqSet.end());
+        snap.decisionIds.assign(decSet.begin(), decSet.end());
+
+        auto const snapDig = ComputePlanSnapshotDigest(snap);
+        if (!snapDig)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Failed to compute distributed execution PlanContextSnapshot digest.";
+            return res;
+        }
+        snap.contextDigest = *snapDig;
+
+        std::string const now = UtcTimestampNow();
+        SynchronizationBarrierRecord barrier;
+        barrier.barrierId = NewUuid();
+        barrier.projectId = rec.projectId;
+        barrier.requestId = rec.requestId;
+        barrier.approvedEpoch = rec.approvedEpoch;
+        barrier.graphRevision = rec.graphRevision->graphRevision;
+        barrier.contextSnapshotId = snap.snapshotId;
+        barrier.contextDigest = snap.contextDigest;
+        barrier.state = BarrierState::Waiting;
+        barrier.createdAtUtc = now;
+        barrier.updatedAtUtc = now;
+
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            barrier.participants[i].cli = CliAtIndex(i);
+            barrier.participants[i].sessionId = sessionIds[i];
+            barrier.participants[i].verified = false;
+        }
+
+        rec.executionPlanSnapshot = std::move(snap);
+        rec.activeBarrierId = barrier.barrierId;
+        rec.updatedAtUtc = now;
+
+        std::string err;
+        if (!repo_.SaveBarrier(barrier, err) || !repo_.SaveRequest(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(barrier);
+        res.messageEn = "All-three Plan Synchronization Barrier opened in WAITING state.";
+        return res;
+    }
+
+    PlanSyncResult<SynchronizationBarrierRecord> PlanSyncService::RecordPlanApplication(
+        PlanApplicationReceipt const& receipt)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<SynchronizationBarrierRecord> res;
+
+        auto barrierOpt = repo_.GetBarrier(receipt.barrierId);
+        if (!barrierOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Synchronization barrier not found.";
+            return res;
+        }
+        SynchronizationBarrierRecord barrier = *barrierOpt;
+
+        if (barrier.state == BarrierState::Invalidated)
+        {
+            res.errorCode = "AUTHORITY_STALE";
+            res.messageEn = "Synchronization barrier has been invalidated; open a fresh barrier.";
+            return res;
+        }
+        if (barrier.state == BarrierState::Released)
+        {
+            res.ok = true;
+            res.duplicate = true;
+            res.value = barrier;
+            res.messageEn = "Synchronization barrier already released.";
+            return res;
+        }
+
+        std::size_t const idx = CliIndex(receipt.cli);
+        auto& slot = barrier.participants[idx];
+        if (receipt.sessionId.empty() || receipt.sessionId != slot.sessionId)
+        {
+            slot.verified = false;
+            slot.failureReasonEn = "Plan application receipt session ID does not match barrier participant.";
+            barrier.updatedAtUtc = UtcTimestampNow();
+            std::string err;
+            repo_.SaveBarrier(barrier, err);
+            res.errorCode = "SESSION_MISMATCH";
+            res.messageEn = slot.failureReasonEn;
+            res.value = barrier;
+            return res;
+        }
+
+        // Transport ACK or prose "understood" NEVER satisfies the barrier!
+        if (receipt.isTransportAckOnly || receipt.proseOnlyUnderstood)
+        {
+            slot.verified = false;
+            slot.failureReasonEn = "Transport ACK or prose acknowledgement cannot satisfy plan application barrier.";
+            barrier.updatedAtUtc = UtcTimestampNow();
+            std::string err;
+            repo_.SaveBarrier(barrier, err);
+            res.errorCode = "ACK_ONLY_REJECTED";
+            res.messageEn = slot.failureReasonEn;
+            res.value = barrier;
+            return res;
+        }
+
+        if (!receipt.missingOrRejectedRefs.empty())
+        {
+            slot.verified = false;
+            slot.failureReasonEn = "CLI reported missing or rejected plan references.";
+            barrier.state = BarrierState::Blocked;
+            barrier.failureReasonEn = slot.failureReasonEn;
+            barrier.updatedAtUtc = UtcTimestampNow();
+            std::string err;
+            repo_.SaveBarrier(barrier, err);
+            res.errorCode = "MISSING_PLAN_REFERENCES";
+            res.messageEn = slot.failureReasonEn;
+            res.value = barrier;
+            return res;
+        }
+
+        if (receipt.approvedEpoch != barrier.approvedEpoch ||
+            receipt.graphRevision != barrier.graphRevision ||
+            receipt.contextDigest != barrier.contextDigest)
+        {
+            slot.verified = false;
+            slot.failureReasonEn = "Plan application receipt has stale or mismatched epoch, graph revision, or context digest.";
+            barrier.updatedAtUtc = UtcTimestampNow();
+            std::string err;
+            repo_.SaveBarrier(barrier, err);
+            res.errorCode = "STALE_OR_MISMATCHED_RECEIPT";
+            res.messageEn = slot.failureReasonEn;
+            res.value = barrier;
+            return res;
+        }
+
+        slot.approvedEpoch = receipt.approvedEpoch;
+        slot.graphRevision = receipt.graphRevision;
+        slot.contextDigest = receipt.contextDigest;
+        slot.receiptId = receipt.receiptId.empty() ? NewUuid() : receipt.receiptId;
+        slot.verified = true;
+        slot.failureReasonEn.clear();
+        slot.appliedAtUtc = receipt.appliedAtUtc.empty() ? UtcTimestampNow() : receipt.appliedAtUtc;
+
+        bool const allThreeVerified =
+            barrier.participants[0].verified &&
+            barrier.participants[1].verified &&
+            barrier.participants[2].verified;
+
+        if (allThreeVerified)
+        {
+            barrier.state = BarrierState::Released;
+            barrier.failureReasonEn.clear();
+
+            if (auto reqOpt = repo_.GetRequest(barrier.requestId))
+            {
+                EngineeringRequestRecord req = *reqOpt;
+                req.currentStep = WorkflowStep::BarrierSynchronized;
+                req.updatedAtUtc = UtcTimestampNow();
+                std::string err;
+                repo_.SaveRequest(req, err);
+            }
+        }
+        barrier.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveBarrier(barrier, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+
+        res.ok = true;
+        res.value = std::move(barrier);
+        res.messageEn = allThreeVerified
+            ? "All three CLIs verified exact plan application; synchronization barrier released."
+            : "Plan application record verified; waiting on remaining CLI participants.";
+        return res;
+    }
+
+    LeaseReadinessResult PlanSyncService::EvaluateReadinessForTaskLeases(std::string const& requestId) const
+    {
+        std::lock_guard lock(mutex_);
+        LeaseReadinessResult out;
+
+        auto reqOpt = repo_.GetRequest(requestId);
+        if (!reqOpt)
+        {
+            out.errorCode = "PRECONDITION_FAILED";
+            out.reasonEn = "Engineering request not found.";
+            return out;
+        }
+        EngineeringRequestRecord const& req = *reqOpt;
+        if (req.currentStep < WorkflowStep::PlanAuthorized ||
+            !req.graphRevision.has_value() ||
+            !req.executionPlanSnapshot.has_value() ||
+            req.activeBarrierId.empty())
+        {
+            out.errorCode = "PRECONDITION_FAILED";
+            out.reasonEn = "Plan synchronization barrier has not been opened.";
+            return out;
+        }
+
+        auto barrierOpt = repo_.GetBarrier(req.activeBarrierId);
+        if (!barrierOpt)
+        {
+            out.errorCode = "PRECONDITION_FAILED";
+            out.reasonEn = "Active synchronization barrier record not found.";
+            return out;
+        }
+        SynchronizationBarrierRecord const& b = *barrierOpt;
+        out.barrierState = b.state;
+
+        if (b.state == BarrierState::Invalidated || b.state == BarrierState::Blocked)
+        {
+            out.errorCode = "BARRIER_NOT_SATISFIED";
+            out.reasonEn = b.failureReasonEn.empty()
+                ? "Synchronization barrier is invalidated or blocked."
+                : b.failureReasonEn;
+            return out;
+        }
+
+        if (b.approvedEpoch != req.approvedEpoch ||
+            b.graphRevision != req.graphRevision->graphRevision ||
+            b.contextDigest != req.executionPlanSnapshot->contextDigest)
+        {
+            out.errorCode = "STALE_BARRIER";
+            out.reasonEn = "Barrier baseline no longer matches current approved epoch, graph revision, or context digest.";
+            return out;
+        }
+
+        for (auto const& p : b.participants)
+        {
+            if (!p.verified ||
+                p.approvedEpoch != b.approvedEpoch ||
+                p.graphRevision != b.graphRevision ||
+                p.contextDigest != b.contextDigest)
+            {
+                out.pendingOrMismatchedClis.push_back(p.cli);
+            }
+        }
+        if (!out.pendingOrMismatchedClis.empty() ||
+            (b.state != BarrierState::Satisfied && b.state != BarrierState::Released))
+        {
+            out.errorCode = "BARRIER_WAITING";
+            out.reasonEn = "All-three plan synchronization barrier incomplete; dependent task leases withheld.";
+            return out;
+        }
+
+        // Re-verify execution gate over all TaskContracts so quarantined/superseded decisions block leases.
+        for (auto const& tc : req.graphRevision->taskContracts)
+        {
+            auto const gate = decisionService_.EvaluateExecutionGate(
+                req.projectId, req.approvedEpoch, tc.requirementIds, tc.decisionIds, true);
+            if (!gate.authorized)
+            {
+                out.errorCode = gate.errorCode;
+                out.reasonEn = gate.reasonEn;
+                return out;
+            }
+        }
+
+        out.readyForTaskLeases = true;
+        out.reasonEn = "All three CLIs synchronized on exact approvedEpoch and contextDigest; ready for task leases.";
+        return out;
+    }
+
+    PlanSyncResult<SynchronizationBarrierRecord> PlanSyncService::InvalidateForEpochOrPlanChange(
+        std::string const& requestId,
+        std::string const& reasonEn)
+    {
+        std::lock_guard lock(mutex_);
+        PlanSyncResult<SynchronizationBarrierRecord> res;
+
+        auto reqOpt = repo_.GetRequest(requestId);
+        if (!reqOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Engineering request not found.";
+            return res;
+        }
+        EngineeringRequestRecord req = *reqOpt;
+        if (req.activeBarrierId.empty())
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "No active barrier to invalidate.";
+            return res;
+        }
+        auto barrierOpt = repo_.GetBarrier(req.activeBarrierId);
+        if (!barrierOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Active barrier record not found.";
+            return res;
+        }
+        SynchronizationBarrierRecord barrier = *barrierOpt;
+        barrier.state = BarrierState::Invalidated;
+        barrier.failureReasonEn = reasonEn.empty() ? "Plan or project epoch changed; fresh all-three barrier required." : reasonEn;
+        barrier.updatedAtUtc = UtcTimestampNow();
+
+        req.currentStep = WorkflowStep::Blocked;
+        req.blockedReasonEn = barrier.failureReasonEn;
+        req.updatedAtUtc = UtcTimestampNow();
+
+        std::string err;
+        if (!repo_.SaveBarrier(barrier, err) || !repo_.SaveRequest(req, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        res.ok = true;
+        res.value = std::move(barrier);
+        res.messageEn = "Synchronization barrier invalidated; task leases withheld until re-synchronized.";
+        return res;
+    }
+
+    std::optional<EngineeringRequestRecord> PlanSyncService::GetRequest(std::string const& requestId) const
+    {
+        return repo_.GetRequest(requestId);
+    }
+
+    std::optional<SynchronizationBarrierRecord> PlanSyncService::GetBarrier(std::string const& barrierId) const
+    {
+        return repo_.GetBarrier(barrierId);
+    }
+}

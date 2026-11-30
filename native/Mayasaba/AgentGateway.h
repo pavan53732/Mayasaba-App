@@ -278,5 +278,10 @@ namespace mayasaba::gateway
 
     // Detect one CLI end to end: discover, apply the selection rule, and probe
     // when the rule permits it. Launches at most one process tree.
-    Detection Detect(Cli, std::wstring const& userSelectedPath = {}, ProbeSpec const& = {});
+    // When `previouslyPinned` is supplied, the discovered candidate must match
+    // its canonical path, stable identity (when recorded), and SHA-256; any
+    // mismatch fails closed to CHECKING (`requiresSelection = true`) without
+    // probing or reusing the modified binary until explicitly re-confirmed.
+    Detection Detect(Cli, std::wstring const& userSelectedPath = {}, ProbeSpec const& = {},
+        std::optional<ExecutableIdentity> const& previouslyPinned = std::nullopt);
 }

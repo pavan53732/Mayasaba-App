@@ -131,6 +131,131 @@ namespace mayasaba::kernel
             }
         };
 
+        std::wstring FoldCase(std::wstring value)
+        {
+            std::transform(value.begin(), value.end(), value.begin(), towlower);
+            return value;
+        }
+
+        std::wstring StripExtendedPrefix(std::wstring path)
+        {
+            if (path.rfind(L"\\\\?\\UNC\\", 0) == 0)
+            {
+                path = L"\\\\" + path.substr(8);
+            }
+            else if (path.rfind(L"\\\\?\\", 0) == 0)
+            {
+                path.erase(0, 4);
+            }
+            while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/'))
+                path.pop_back();
+            return path;
+        }
+
+        bool IsSubpathOrEqual(std::wstring const& parentDir, std::wstring const& childDir)
+        {
+            std::wstring const p = FoldCase(parentDir);
+            std::wstring const c = FoldCase(childDir);
+            if (c.size() < p.size()) return false;
+            if (c.compare(0, p.size(), p) != 0) return false;
+            return c.size() == p.size() || c[p.size()] == L'\\' || c[p.size()] == L'/';
+        }
+
+        bool InspectDirectoryNoReparse(
+            std::wstring const& path,
+            std::wstring& canonicalOut,
+            std::wstring& errorOut)
+        {
+            if (path.empty())
+            {
+                errorOut = L"Directory path is empty.";
+                return false;
+            }
+            UniqueHandle handle(CreateFileW(
+                path.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr));
+            if (!handle)
+            {
+                errorOut = L"Directory does not exist or cannot be opened: " + path + Win32Message(GetLastError());
+                return false;
+            }
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(handle.value, &info))
+            {
+                errorOut = L"Failed to inspect directory attributes for " + path + Win32Message(GetLastError());
+                return false;
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                errorOut = L"Reparse point (symlink/junction) rejected in execution target: " + path;
+                return false;
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            {
+                errorOut = L"Target path is not a directory: " + path;
+                return false;
+            }
+            DWORD const needed = GetFinalPathNameByHandleW(handle.value, nullptr, 0, FILE_NAME_NORMALIZED);
+            if (needed == 0)
+            {
+                errorOut = L"Failed to canonicalize directory path: " + path + Win32Message(GetLastError());
+                return false;
+            }
+            std::wstring resolved(needed + 1, L'\0');
+            DWORD const got = GetFinalPathNameByHandleW(
+                handle.value, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED);
+            if (got == 0 || got >= resolved.size())
+            {
+                errorOut = L"Failed to resolve normalized directory path: " + path;
+                return false;
+            }
+            resolved.resize(got);
+            canonicalOut = StripExtendedPrefix(std::move(resolved));
+            return !canonicalOut.empty();
+        }
+
+        bool CheckNoReparseInRelativeChain(
+            std::wstring const& rootDir,
+            std::wstring const& targetDir,
+            std::wstring& errorOut)
+        {
+            if (!IsSubpathOrEqual(rootDir, targetDir)) return true;
+            std::size_t pos = rootDir.size();
+            while (pos < targetDir.size())
+            {
+                while (pos < targetDir.size() && (targetDir[pos] == L'\\' || targetDir[pos] == L'/')) ++pos;
+                if (pos >= targetDir.size()) break;
+                auto const next = targetDir.find_first_of(L"\\/", pos);
+                std::wstring const prefix = (next == std::wstring::npos)
+                    ? targetDir
+                    : targetDir.substr(0, next);
+                DWORD const attr = GetFileAttributesW(prefix.c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES)
+                {
+                    errorOut = L"Intermediate execution directory is inaccessible: " + prefix;
+                    return false;
+                }
+                if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                {
+                    errorOut = L"Reparse point (symlink/junction) rejected inside execution target: " + prefix;
+                    return false;
+                }
+                if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                {
+                    errorOut = L"Execution path component is not a directory: " + prefix;
+                    return false;
+                }
+                if (next == std::wstring::npos) break;
+                pos = next;
+            }
+            return true;
+        }
+
         // Quote one argument for CommandLineToArgvW's parsing rules. The kernel
         // builds the whole command line, so a path containing a space must not
         // silently split into two arguments.
@@ -166,8 +291,56 @@ namespace mayasaba::kernel
         case Error::TimedOut: return "timed out";
         case Error::Cancelled: return "cancelled";
         case Error::CaptureFailed: return "stream capture failed";
+        case Error::UnsafeWorkingDirectory: return "unsafe working directory";
         }
         return "unknown";
+    }
+
+    DirectorySafetyCheck ValidateExecutionDirectory(
+        std::wstring const& directory,
+        std::wstring const& confinedRoot)
+    {
+        DirectorySafetyCheck check;
+        std::wstring canonicalExec;
+        if (!InspectDirectoryNoReparse(directory, canonicalExec, check.diagnostic))
+        {
+            return check;
+        }
+
+        if (!confinedRoot.empty())
+        {
+            std::wstring canonicalRoot;
+            if (!InspectDirectoryNoReparse(confinedRoot, canonicalRoot, check.diagnostic))
+            {
+                return check;
+            }
+            if (!IsSubpathOrEqual(canonicalRoot, canonicalExec))
+            {
+                check.diagnostic = L"Execution directory escapes the authorized project root boundary: " + canonicalExec;
+                return check;
+            }
+            if (!CheckNoReparseInRelativeChain(canonicalRoot, canonicalExec, check.diagnostic))
+            {
+                return check;
+            }
+            // Also inspect the raw path if it is lexically nested under confinedRoot
+            // so intermediate junctions that resolve back inside the root are rejected too.
+            std::wstring cleanRawRoot = confinedRoot;
+            while (cleanRawRoot.size() > 3 && (cleanRawRoot.back() == L'\\' || cleanRawRoot.back() == L'/'))
+                cleanRawRoot.pop_back();
+            std::wstring cleanRawExec = directory;
+            while (cleanRawExec.size() > 3 && (cleanRawExec.back() == L'\\' || cleanRawExec.back() == L'/'))
+                cleanRawExec.pop_back();
+            if (IsSubpathOrEqual(cleanRawRoot, cleanRawExec) &&
+                !CheckNoReparseInRelativeChain(cleanRawRoot, cleanRawExec, check.diagnostic))
+            {
+                return check;
+            }
+        }
+
+        check.safe = true;
+        check.canonicalPath = std::move(canonicalExec);
+        return check;
     }
 
     struct Process::Impl
@@ -407,6 +580,15 @@ namespace mayasaba::kernel
 
         if (spec.applicationPath.empty())
             return fail(Error::EmptyApplicationPath, L"No application path was supplied.");
+
+        if (spec.requireSafeWorkingDirectory || !spec.confinedRootDirectory.empty())
+        {
+            auto const dirCheck = ValidateExecutionDirectory(spec.workingDirectory, spec.confinedRootDirectory);
+            if (!dirCheck.safe)
+            {
+                return fail(Error::UnsafeWorkingDirectory, dirCheck.diagnostic);
+            }
+        }
 
         // The image must exist before we build a command line around it: a
         // CreateProcess failure on a missing file and on a malformed command line

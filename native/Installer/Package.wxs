@@ -1,0 +1,209 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <?ifndef ProductVersion?>
+    <?define ProductVersion = "1.0.0.0" ?>
+  <?endif?>
+  <?ifndef PayloadDir?>
+    <?define PayloadDir = "$(sys.SOURCEFILEDIR)..\Mayasaba\bin\x64\Release" ?>
+  <?endif?>
+
+  <Package Name="Mayasaba"
+           Manufacturer="Mayasaba"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="8B6A9C3E-5A7F-4D62-9D1C-4E7B6A83F210"
+           Language="1033"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="Mayasaba Native Desktop Control Plane (Windows 11 25H2 x64)"
+                        Manufacturer="Mayasaba"
+                        Keywords="Installer,MSI,Mayasaba,WinUI3" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed. Downgrade is blocked to protect application compatibility."
+                  Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="mszip" />
+
+    <!-- Governed Update & MSI Policy Defaults (C06 D10: no autonomous updater) -->
+    <Property Id="MAYASABA_UPDATE_POLICY" Value="ExplicitSignedActivationOnly" Secure="yes" />
+    <Property Id="MAYASABA_AUTO_UPDATE" Value="0" Secure="yes" />
+    <Property Id="MAYASABA_SIGNED_ACTIVATION_REQUIRED" Value="1" Secure="yes" />
+    <Property Id="MAYASABA_EXPLICIT_UPDATE_APPROVED" Value="0" Secure="yes" />
+    <Property Id="ARPCOMMENTS" Value="Mayasaba native Windows 11 25H2 x64 control plane" />
+    <Property Id="ARPURLINFOABOUT" Value="https://mayasaba.local/" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+
+    <!-- Pre-install Platform & Mode Detection (64-bit native registry hive) -->
+    <Property Id="WIN_PROC_ARCH" Secure="yes">
+      <RegistrySearch Id="RegSearchProcArch"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+                      Name="PROCESSOR_ARCHITECTURE"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <Property Id="WIN_CURRENT_BUILD" Secure="yes">
+      <RegistrySearch Id="RegSearchCurrentBuild"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <Property Id="WIN_DISPLAY_VERSION" Secure="yes">
+      <RegistrySearch Id="RegSearchDisplayVersion"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="DisplayVersion"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <Property Id="WIN_INSTALLATION_TYPE" Secure="yes">
+      <RegistrySearch Id="RegSearchInstallationType"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="InstallationType"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <Property Id="WIN_EDITION_ID" Secure="yes">
+      <RegistrySearch Id="RegSearchEditionId"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="EditionID"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <Property Id="WIN_SKU_POLICY_REQUIRED" Secure="yes">
+      <RegistrySearch Id="RegSearchSkuPolicyRequired"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Control\CI\Policy"
+                      Name="SkuPolicyRequired"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <Property Id="WIN_EMODE_POLICY_REQUIRED" Secure="yes">
+      <RegistrySearch Id="RegSearchEmodePolicyRequired"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Control\CI\Policy"
+                      Name="EmodePolicyRequired"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
+    <!--
+      Pre-install LaunchConditions execute BEFORE InstallInitialize, preventing partial installation.
+      Target matrix W-01 (AGENTS.md §3 & Complete System Description):
+        1. Native x64 only (rejects x86 and ARM64 including x64 emulation)
+        2. Client desktop OS only (rejects Windows Server / Domain Controller)
+        3. Exact Windows 11 version 25H2 build 26200 (rejects Win10, Win11 24H2/26H2, etc.)
+        4. Standard desktop mode outside S mode
+        5. Desktop editions Home, Pro, Education, Enterprise
+        6. Explicit signed-update activation policy (no autonomous or unverified update)
+    -->
+    <Launch Condition="Installed OR (VersionNT64 AND Msix64 AND (WIN_PROC_ARCH ~= &quot;AMD64&quot;))"
+            Message="Mayasaba requires native x64 Windows. 32-bit (x86) and ARM64 systems (including x64 emulation on ARM64) are outside the supported target matrix." />
+
+    <Launch Condition="Installed OR ((MsiNTProductType = 1) AND (WIN_INSTALLATION_TYPE ~= &quot;Client&quot;))"
+            Message="Mayasaba supports Windows client desktop editions only. Windows Server and Domain Controller editions are not supported." />
+
+    <Launch Condition="Installed OR (((WindowsBuild = 26200) OR (WindowsBuild = 9600)) AND (WIN_CURRENT_BUILD = &quot;26200&quot;) AND (WIN_DISPLAY_VERSION ~= &quot;25H2&quot;))"
+            Message="Mayasaba requires Windows 11 version 25H2 (build 26200). Windows 10 and other Windows 11 releases are outside the initial supported matrix." />
+
+    <Launch Condition="Installed OR ((WIN_SKU_POLICY_REQUIRED &lt;&gt; &quot;#1&quot;) AND (WIN_EMODE_POLICY_REQUIRED &lt;&gt; &quot;#1&quot;))"
+            Message="Mayasaba cannot be installed in Windows S mode. Switch out of S mode to standard desktop mode before installing Mayasaba." />
+
+    <Launch Condition="Installed OR (WIN_EDITION_ID ~&lt;&lt; &quot;Core&quot; OR WIN_EDITION_ID ~= &quot;Professional&quot; OR WIN_EDITION_ID ~= &quot;ProfessionalN&quot; OR WIN_EDITION_ID ~= &quot;Education&quot; OR WIN_EDITION_ID ~= &quot;EducationN&quot; OR WIN_EDITION_ID ~= &quot;Enterprise&quot; OR WIN_EDITION_ID ~= &quot;EnterpriseN&quot;)"
+            Message="Mayasaba requires Windows 11 25H2 Home, Pro, Education, or Enterprise desktop edition. The detected edition is outside the supported matrix." />
+
+    <Launch Condition="(MAYASABA_AUTO_UPDATE = &quot;0&quot;) AND (MAYASABA_SIGNED_ACTIVATION_REQUIRED = &quot;1&quot;) AND (NOT MAYASABA_ALLOW_UNVERIFIED_UPDATE)"
+            Message="Mayasaba prohibits autonomous or unverified updates. Updates require explicit user approval and signed MSI activation." />
+
+    <Launch Condition="Installed OR (NOT WIX_UPGRADE_DETECTED) OR (UILevel &gt; 2) OR (MAYASABA_EXPLICIT_UPDATE_APPROVED = &quot;1&quot;)"
+            Message="Silent unattended upgrades of Mayasaba are disabled. Run the signed MSI interactively or invoke it through the explicit &quot;Install approved Mayasaba update&quot; action." />
+
+    <!-- Installation Directories (never touches %LOCALAPPDATA%\Mayasaba) -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Mayasaba">
+        <Directory Id="DIR_WINUI_XAML" Name="Microsoft.UI.Xaml" />
+        <Directory Id="DIR_EN_US" Name="en-us" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Mayasaba" />
+    </StandardDirectory>
+
+    <!-- Main Application Feature -->
+    <Feature Id="ProductFeature"
+             Title="Mayasaba"
+             Description="Mayasaba native Windows desktop control plane and self-contained Windows App SDK runtime."
+             Level="1"
+             AllowAbsent="no">
+      <ComponentGroupRef Id="MayasabaPayload" />
+      <ComponentGroupRef Id="MayasabaWinUIAssets" />
+      <ComponentGroupRef Id="MayasabaEnUsMui" />
+      <ComponentRef Id="MayasabaPolicyRegistry" />
+      <ComponentRef Id="MayasabaStartMenuShortcut" />
+    </Feature>
+
+    <!-- Self-contained Release binaries and WinAppSDK runtime (English-only; excludes PDB/LIB/EXP) -->
+    <ComponentGroup Id="MayasabaPayload" Directory="INSTALLFOLDER">
+      <Files Include="$(var.PayloadDir)\*">
+        <Exclude Files="$(var.PayloadDir)\*.pdb" />
+        <Exclude Files="$(var.PayloadDir)\*.lib" />
+        <Exclude Files="$(var.PayloadDir)\*.exp" />
+      </Files>
+    </ComponentGroup>
+
+    <ComponentGroup Id="MayasabaWinUIAssets" Directory="DIR_WINUI_XAML">
+      <Files Include="$(var.PayloadDir)\Microsoft.UI.Xaml\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="MayasabaEnUsMui" Directory="DIR_EN_US">
+      <Files Include="$(var.PayloadDir)\en-us\**" />
+    </ComponentGroup>
+
+    <!-- Per-machine Policy & Install Metadata (HKLM\Software\Mayasaba) -->
+    <Component Id="MayasabaPolicyRegistry" Directory="INSTALLFOLDER" Guid="6E3F9C21-B4D5-47A8-9C12-7F1A8E3D5204">
+      <RegistryKey Root="HKLM" Key="Software\Mayasaba">
+        <RegistryValue Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RegistryValue Name="ProductVersion" Type="string" Value="[ProductVersion]" />
+        <RegistryValue Name="InstallScope" Type="string" Value="perMachine" />
+        <RegistryValue Name="UpdatePolicy" Type="string" Value="ExplicitSignedActivationOnly" />
+        <RegistryValue Name="AutoUpdateEnabled" Type="integer" Value="0" />
+        <RegistryValue Name="RequireSignedActivation" Type="integer" Value="1" />
+        <RegistryValue Name="TargetPlatform" Type="string" Value="Win11-25H2-26200-x64-Desktop-NonSMode" />
+      </RegistryKey>
+    </Component>
+
+    <!-- Start Menu Shortcut (HKCU KeyPath satisfies ICE38/ICE43/ICE57 for non-advertised shortcuts) -->
+    <Component Id="MayasabaStartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="A914D2C7-3B5E-4F08-8D2B-9E6C41A7B305">
+      <Shortcut Id="ApplicationStartMenuShortcut"
+                Name="Mayasaba"
+                Description="Launch Mayasaba Desktop Control Plane"
+                Target="[INSTALLFOLDER]Mayasaba.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Mayasaba"
+                     Name="StartMenuShortcutInstalled"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <ui:WixUI Id="WixUI_InstallDir" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)Notice.rtf" />
+
+  </Package>
+</Wix>

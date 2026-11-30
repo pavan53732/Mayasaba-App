@@ -206,6 +206,45 @@ namespace mayasaba::orchestrator
             out.parseError = "Peer review did not return a valid JSON review decision ({\"disposition\":\"APPROVE\"|\"BLOCK\",...}).";
             return out;
         }
+
+        bool PathsEqualIgnoreCase(std::wstring_view a, std::wstring_view b)
+        {
+            if (a.size() != b.size()) return false;
+            return _wcsnicmp(a.data(), b.data(), a.size()) == 0;
+        }
+    }
+
+    ControlDirective ParseControlDirective(std::string_view text, bool hasAttachments)
+    {
+        if (hasAttachments) return ControlDirective::None;
+        auto const isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+        std::size_t start = 0;
+        while (start < text.size() && isSpace(static_cast<unsigned char>(text[start]))) ++start;
+        std::size_t end = text.size();
+        while (end > start && isSpace(static_cast<unsigned char>(text[end - 1]))) --end;
+        if (start >= end) return ControlDirective::None;
+
+        std::string lowered;
+        lowered.reserve(end - start);
+        for (std::size_t i = start; i < end; ++i)
+        {
+            lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(text[i]))));
+        }
+        if (lowered == "/start") return ControlDirective::Start;
+        if (lowered == "/pause") return ControlDirective::Pause;
+        if (lowered == "/resume") return ControlDirective::Resume;
+        if (lowered == "/stop") return ControlDirective::Stop;
+        return ControlDirective::None;
+    }
+
+    bool IsControlOnlyContribution(std::string_view text, bool hasAttachments)
+    {
+        return ParseControlDirective(text, hasAttachments) != ControlDirective::None;
+    }
+
+    bool IsControlOnlyContribution(Contribution const& contribution)
+    {
+        return IsControlOnlyContribution(contribution.body, !contribution.attachments.empty());
     }
 
     TurnOrchestrator::TurnOrchestrator(Storage& storage)
@@ -221,6 +260,7 @@ namespace mayasaba::orchestrator
             for (auto& item : activeProcesses_) procs.push_back(item.second);
             activeProcesses_.clear();
             startedProjects_.clear();
+            pausedProjects_.clear();
         }
         for (auto& p : procs)
         {
@@ -234,13 +274,44 @@ namespace mayasaba::orchestrator
         return startedProjects_.find(projectId) != startedProjects_.end();
     }
 
+    bool TurnOrchestrator::IsProjectPaused(std::string const& projectId) const
+    {
+        std::lock_guard lock(mutex_);
+        return startedProjects_.find(projectId) != startedProjects_.end() &&
+               pausedProjects_.find(projectId) != pausedProjects_.end();
+    }
+
     std::size_t TurnOrchestrator::ReconcileOnLaunch()
     {
         {
             std::lock_guard lock(mutex_);
             startedProjects_.clear();
+            pausedProjects_.clear();
         }
         return storage_.ReconcileSessionsOnLaunch();
+    }
+
+    void TurnOrchestrator::RevokeProjectPermission(std::string const& projectId, std::string const& reason)
+    {
+        {
+            std::lock_guard lock(mutex_);
+            startedProjects_.erase(projectId);
+            pausedProjects_.erase(projectId);
+        }
+        try
+        {
+            auto sessions = storage_.LoadAgentSessions(projectId);
+            for (auto& s : sessions)
+            {
+                if (s.state == "IDLE" || s.state == "PAUSED" || s.state == "STARTING" || s.state == "PAUSING")
+                {
+                    s.state = "STOPPED";
+                    s.lastError = reason;
+                    storage_.UpsertAgentSession(s);
+                }
+            }
+        }
+        catch (...) {}
     }
 
     void TurnOrchestrator::RegisterActiveProcess(std::string const& projectId, std::shared_ptr<kernel::Process> const& proc)
@@ -310,6 +381,7 @@ namespace mayasaba::orchestrator
         }
 
         std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
+        auto const savedPins = storage_.LoadCliPins();
         std::vector<AgentSessionRecord> candidateSessions;
         std::vector<std::string> blockers;
 
@@ -359,8 +431,37 @@ namespace mayasaba::orchestrator
                 continue;
             }
 
+            // If a durable pin exists in cli_pins, it must match the candidate being started.
+            bool pinMismatch = false;
+            std::string pinMismatchReason;
+            for (auto const& sp : savedPins)
+            {
+                if (sp.cliKey == cliKey && !sp.canonicalPath.empty())
+                {
+                    if (!PathsEqualIgnoreCase(Utf8ToWide(sp.canonicalPath), det->pinned->canonicalPath) ||
+                        (!sp.sha256.empty() && sp.sha256 != det->pinned->sha256))
+                    {
+                        pinMismatch = true;
+                        pinMismatchReason = cliName + " executable differs from the saved CLI pin; re-confirm or re-select before Start.";
+                    }
+                    break;
+                }
+            }
+            if (pinMismatch)
+            {
+                sess.state = "FAILED";
+                sess.pinnedPath = WideToUtf8(det->pinned->canonicalPath);
+                sess.pinnedSha256 = det->pinned->sha256;
+                sess.lastError = pinMismatchReason;
+                blockers.push_back(sess.lastError);
+                storage_.UpsertAgentSession(sess);
+                candidateSessions.push_back(std::move(sess));
+                continue;
+            }
+
             auto const admission = adapters::VerifySessionAdmissionAndConfinement(
-                cli, det->pinned->canonicalPath, det->pinned->sha256, projectRootW, projectRootW);
+                cli, det->pinned->canonicalPath, det->pinned->sha256, projectRootW, projectRootW,
+                adapters::OperationProfile::ChatReadOnly);
             sess.pinnedPath = WideToUtf8(det->pinned->canonicalPath);
             sess.pinnedSha256 = det->pinned->sha256;
             if (!admission.admitted)
@@ -396,6 +497,7 @@ namespace mayasaba::orchestrator
             {
                 std::lock_guard lock(mutex_);
                 startedProjects_.erase(projectId);
+                pausedProjects_.erase(projectId);
             }
             out.ok = false;
             out.failureReasonEn = blockers.front();
@@ -408,10 +510,323 @@ namespace mayasaba::orchestrator
         {
             std::lock_guard lock(mutex_);
             startedProjects_.insert(projectId);
+            pausedProjects_.erase(projectId);
         }
         out.ok = true;
         out.summaryEn = "Started: all three project-scoped CLI sessions (Hermes Agent CLI, Kilo Code CLI, Claude Code CLI) admitted and IDLE.";
         return out;
+    }
+
+    PauseOutcome TurnOrchestrator::ExplicitPause(std::string const& projectId)
+    {
+        PauseOutcome out;
+        if (projectId.empty())
+        {
+            out.summaryEn = "Cannot pause: no project is bound.";
+            return out;
+        }
+        auto const project = storage_.Project(projectId);
+        if (!project)
+        {
+            out.summaryEn = "Cannot pause: bound project identity was not found.";
+            return out;
+        }
+        if (project->closed)
+        {
+            out.summaryEn = "Cannot pause: project is closed.";
+            return out;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (startedProjects_.find(projectId) == startedProjects_.end())
+            {
+                out.summaryEn = "Cannot pause: project sessions are not started. Press Start first or Stop to hold.";
+                return out;
+            }
+            pausedProjects_.insert(projectId);
+        }
+
+        auto sessions = storage_.LoadAgentSessions(projectId);
+        bool anyBusy = false;
+        for (auto& s : sessions)
+        {
+            if (s.state == "IDLE")
+            {
+                s.state = "PAUSED";
+                s.lastError = "Paused by user; further turn dispatches held until Resume or Start.";
+                storage_.UpsertAgentSession(s);
+            }
+            else if (s.state == "BUSY")
+            {
+                anyBusy = true;
+            }
+        }
+        out.sessions = std::move(sessions);
+        out.ok = true;
+        out.summaryEn = anyBusy
+            ? "Paused: further turn dispatches held; active CLI call will pause before next stage (use Stop to cancel immediately)."
+            : "Paused: all IDLE project-scoped CLI sessions transitioned to PAUSED; further turn dispatches held.";
+        return out;
+    }
+
+    ResumeOutcome TurnOrchestrator::ExplicitResume(
+        std::string const& projectId,
+        std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections)
+    {
+        ResumeOutcome out;
+        if (!IsProjectStarted(projectId))
+        {
+            out.failureReasonEn = "Cannot resume: project sessions are not started. Press Start first.";
+            out.summaryEn = out.failureReasonEn;
+            return out;
+        }
+        auto const reval = RevalidateProjectSessions(projectId, detections);
+        if (!reval.valid)
+        {
+            out.failureReasonEn = reval.reasonEn;
+            out.summaryEn = "Resume refused: " + reval.reasonEn;
+            out.sessions = reval.sessions;
+            return out;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            pausedProjects_.erase(projectId);
+        }
+        auto sessions = storage_.LoadAgentSessions(projectId);
+        for (auto& s : sessions)
+        {
+            if (s.state == "PAUSED")
+            {
+                s.state = "IDLE";
+                s.lastError.clear();
+                storage_.UpsertAgentSession(s);
+            }
+        }
+        out.sessions = std::move(sessions);
+        out.ok = true;
+        out.summaryEn = "Resumed: all three revalidated project-scoped CLI sessions are IDLE.";
+        return out;
+    }
+
+    RevalidationOutcome TurnOrchestrator::RevalidateProjectSessions(
+        std::string const& projectId,
+        std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections)
+    {
+        RevalidationOutcome out;
+        if (projectId.empty() || !IsProjectStarted(projectId))
+        {
+            out.reasonEn = "Project does not hold Start permission in this application run.";
+            return out;
+        }
+
+        auto const project = storage_.Project(projectId);
+        if (!project)
+        {
+            out.reasonEn = "Bound project record is no longer present; Start permission revoked.";
+            RevokeProjectPermission(projectId, out.reasonEn);
+            return out;
+        }
+        if (project->closed)
+        {
+            out.reasonEn = "Project is closed; Start permission revoked. Reopen Project and press Start.";
+            RevokeProjectPermission(projectId, out.reasonEn);
+            return out;
+        }
+
+        auto const sessions = storage_.LoadAgentSessions(projectId);
+        if (sessions.size() != static_cast<std::size_t>(gateway::kCliCount))
+        {
+            out.reasonEn = "Project does not have all three admitted CLI sessions; fresh Start required.";
+            RevokeProjectPermission(projectId, out.reasonEn);
+            return out;
+        }
+
+        bool const pausedNow = IsProjectPaused(projectId);
+        auto const savedPins = storage_.LoadCliPins();
+        std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
+
+        for (int i = 0; i < gateway::kCliCount; ++i)
+        {
+            auto const cli = static_cast<gateway::Cli>(i);
+            std::string const cliKey = gateway::CliKey(cli);
+            std::string const cliName = DisplayNameUtf8(cli);
+
+            AgentSessionRecord const* sess = nullptr;
+            for (auto const& s : sessions)
+            {
+                if (s.cliKey == cliKey) { sess = &s; break; }
+            }
+            if (!sess)
+            {
+                out.reasonEn = cliName + " session record is missing; Start permission revoked.";
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+            if (sess->stopHold)
+            {
+                out.reasonEn = "Durable stop hold is active for project sessions; fresh Start required.";
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+            if (sess->approvedEpoch != static_cast<std::uint64_t>(project->version))
+            {
+                out.reasonEn = "Project epoch changed since session Start; Start permission revoked.";
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+            if (!PathsEqualIgnoreCase(Utf8ToWide(sess->workspaceRoot), projectRootW))
+            {
+                out.reasonEn = cliName + " session workspace root does not match bound project root; Start permission revoked.";
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+
+            if (pausedNow)
+            {
+                if (sess->state != "PAUSED" && sess->state != "IDLE" && sess->state != "BUSY")
+                {
+                    out.reasonEn = cliName + " session is " + sess->state + "; Start permission revoked.";
+                    RevokeProjectPermission(projectId, out.reasonEn);
+                    return out;
+                }
+            }
+            else
+            {
+                if (sess->state != "IDLE" && sess->state != "BUSY")
+                {
+                    out.reasonEn = cliName + " session is " + sess->state + "; Start permission revoked.";
+                    RevokeProjectPermission(projectId, out.reasonEn);
+                    return out;
+                }
+            }
+
+            auto const& det = detections[static_cast<std::size_t>(i)];
+            if (!det || det->requiresSelection || !det->pinned || det->readiness != gateway::Readiness::Ready)
+            {
+                out.reasonEn = cliName + " readiness or pin is unconfirmed; Start permission revoked pending reconfirmation.";
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+            if (sess->pinnedSha256.empty() || sess->pinnedSha256 != det->pinned->sha256 ||
+                !PathsEqualIgnoreCase(Utf8ToWide(sess->pinnedPath), det->pinned->canonicalPath))
+            {
+                out.reasonEn = cliName + " executable pin or SHA-256 changed since Start; Start permission revoked.";
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+            for (auto const& sp : savedPins)
+            {
+                if (sp.cliKey == cliKey && !sp.canonicalPath.empty())
+                {
+                    if (!PathsEqualIgnoreCase(Utf8ToWide(sp.canonicalPath), det->pinned->canonicalPath) ||
+                        (!sp.sha256.empty() && sp.sha256 != det->pinned->sha256))
+                    {
+                        out.reasonEn = cliName + " durable pin record changed since Start; Start permission revoked.";
+                        RevokeProjectPermission(projectId, out.reasonEn);
+                        return out;
+                    }
+                    break;
+                }
+            }
+
+            auto const admission = adapters::VerifySessionAdmissionAndConfinement(
+                cli, det->pinned->canonicalPath, sess->pinnedSha256, projectRootW, projectRootW,
+                adapters::OperationProfile::ChatReadOnly);
+            if (!admission.admitted)
+            {
+                out.reasonEn = cliName + " revalidation refused: " + admission.reasonEn;
+                RevokeProjectPermission(projectId, out.reasonEn);
+                return out;
+            }
+        }
+
+        out.valid = true;
+        out.paused = pausedNow;
+        out.sessions = sessions;
+        out.reasonEn = pausedNow
+            ? "Project sessions revalidated (PAUSED)."
+            : "Project sessions revalidated and healthy (IDLE).";
+        return out;
+    }
+
+    SwitchObservation TurnOrchestrator::EvaluateSwitchObservation(
+        std::string const& activeProjectId,
+        bool turnRunInFlight) const
+    {
+        if (activeProjectId.empty())
+        {
+            return SwitchObservation::NoAdmittedSessions;
+        }
+        if (turnRunInFlight)
+        {
+            return SwitchObservation::Unknown;
+        }
+
+        bool started = false;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto const& item : activeProcesses_)
+            {
+                if (item.first == activeProjectId && item.second && item.second->activeProcessCount() > 0)
+                {
+                    return SwitchObservation::Unknown;
+                }
+            }
+            started = (startedProjects_.find(activeProjectId) != startedProjects_.end());
+        }
+
+        std::vector<AgentSessionRecord> sessions;
+        std::optional<ProjectRecord> project;
+        try
+        {
+            project = storage_.Project(activeProjectId);
+            sessions = storage_.LoadAgentSessions(activeProjectId);
+        }
+        catch (...)
+        {
+            return SwitchObservation::Unknown;
+        }
+
+        for (auto const& s : sessions)
+        {
+            if (s.state == "STARTING" || s.state == "BUSY" || s.state == "PAUSING" ||
+                s.state == "STOPPING" || s.state == "UNKNOWN")
+            {
+                return SwitchObservation::Unknown;
+            }
+        }
+
+        if (!started)
+        {
+            for (auto const& s : sessions)
+            {
+                if (s.state == "IDLE" || s.state == "PAUSED")
+                {
+                    // Inconsistent durable session without in-memory Start permission: fail closed.
+                    return SwitchObservation::Unknown;
+                }
+            }
+            return SwitchObservation::NoAdmittedSessions;
+        }
+
+        if (!project || sessions.size() != static_cast<std::size_t>(gateway::kCliCount))
+        {
+            return SwitchObservation::Unknown;
+        }
+
+        std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
+        for (auto const& s : sessions)
+        {
+            if ((s.state != "IDLE" && s.state != "PAUSED") || s.stopHold)
+            {
+                return SwitchObservation::Unknown;
+            }
+            if (!PathsEqualIgnoreCase(Utf8ToWide(s.workspaceRoot), projectRootW))
+            {
+                return SwitchObservation::Unknown;
+            }
+        }
+        return SwitchObservation::IsolatedAndSupervised;
     }
 
     StopOutcome TurnOrchestrator::ExplicitStop(std::string const& projectId)
@@ -421,6 +836,7 @@ namespace mayasaba::orchestrator
         {
             std::lock_guard lock(mutex_);
             startedProjects_.erase(projectId);
+            pausedProjects_.erase(projectId);
             for (auto const& item : activeProcesses_)
             {
                 if (item.first == projectId && item.second) toCancel.push_back(item.second);
@@ -440,7 +856,7 @@ namespace mayasaba::orchestrator
             for (auto const& t : turns)
             {
                 if (t.state == "COLLECTING_RESPONSES" || t.state == "DRAFTING" ||
-                    t.state == "REVIEWING" || t.state == "REVISING")
+                    t.state == "REVIEWING" || t.state == "REVISING" || t.state == "PAUSED")
                 {
                     storage_.UpdateChatTurnState(t.turnId, "STOPPED",
                         "Stopped by explicit user Stop before turn finalization.");
@@ -454,10 +870,25 @@ namespace mayasaba::orchestrator
         return out;
     }
 
+    std::optional<ChatTurnRecord> TurnOrchestrator::TryAllocateTurnForContribution(
+        std::string const& projectId,
+        Contribution const& contribution)
+    {
+        if (IsControlOnlyContribution(contribution))
+        {
+            return std::nullopt;
+        }
+        return EnsureTurnAllocated(projectId, contribution);
+    }
+
     ChatTurnRecord TurnOrchestrator::EnsureTurnAllocated(
         std::string const& projectId,
         Contribution const& contribution)
     {
+        if (IsControlOnlyContribution(contribution))
+        {
+            throw std::logic_error("Control-only contributions do not allocate Chat turns or writer ordinals.");
+        }
         auto const project = storage_.Project(projectId);
         if (!project) throw std::runtime_error("Bound project not found");
         std::string const digest = ComputeTurnContextDigest(*project, contribution);
@@ -474,6 +905,13 @@ namespace mayasaba::orchestrator
         std::chrono::milliseconds perInvocationBudget)
     {
         TurnOutcome out;
+        if (IsControlOnlyContribution(contribution))
+        {
+            out.isControlOnly = true;
+            out.statusEn = "Control-only contribution recorded; no Chat turn or writer ordinal allocated.";
+            return out;
+        }
+
         auto const project = storage_.Project(projectId);
         if (!project)
         {
@@ -508,31 +946,22 @@ namespace mayasaba::orchestrator
             return out;
         }
 
-        // Revalidate durable sessions & stopHold
-        auto sessions = storage_.LoadAgentSessions(projectId);
-        if (sessions.size() != 3)
+        if (IsProjectPaused(projectId))
         {
-            out.waitingForStart = true;
-            out.statusEn = "Three project-scoped CLI sessions have not been started yet.";
+            out.paused = true;
+            out.statusEn = "Project sessions are paused; turn dispatch is held until Resume or Start.";
             return out;
         }
-        for (auto const& s : sessions)
+
+        auto const reval = RevalidateProjectSessions(projectId, detections);
+        if (!reval.valid)
         {
-            if (s.stopHold)
-            {
-                out.waitingForStart = true;
-                out.statusEn = "Project sessions are held by Stop until next Start.";
-                return out;
-            }
-            if (s.state != "IDLE" && s.state != "BUSY")
-            {
-                out.blockedReasonEn = DisplayNameUtf8(CliFromKey(s.cliKey)) + " session is " + s.state +
-                    (s.lastError.empty() ? "" : (": " + s.lastError));
-                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
-                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
-                return out;
-            }
+            out.waitingForStart = true;
+            out.blockedReasonEn = reval.reasonEn;
+            out.statusEn = reval.reasonEn;
+            return out;
         }
+        auto sessions = reval.sessions;
 
         auto sessionForKey = [&](std::string const& key) -> AgentSessionRecord
         {
@@ -548,7 +977,7 @@ namespace mayasaba::orchestrator
         auto const allowedTokens = AllowedTechnicalTokens(*project, contribution);
         std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
 
-        // Helper to run one headless CLI prompt under Start/Stop/confinement gates
+        // Helper to run one headless CLI prompt under Start/Pause/Stop/confinement gates
         auto invokeOneCli = [&](std::string const& cliKey, std::string const& promptText,
                                 std::string& outError, std::string& outBody) -> bool
         {
@@ -556,6 +985,21 @@ namespace mayasaba::orchestrator
             {
                 out.stopped = true;
                 outError = "Cancelled by explicit Stop.";
+                return false;
+            }
+            if (IsProjectPaused(projectId))
+            {
+                for (auto& s : sessions)
+                {
+                    if (s.state == "IDLE")
+                    {
+                        s.state = "PAUSED";
+                        s.lastError = "Paused by user; further turn dispatches held until Resume or Start.";
+                        storage_.UpsertAgentSession(s);
+                    }
+                }
+                out.paused = true;
+                outError = "Paused by user; turn dispatch held until Resume or Start.";
                 return false;
             }
             gateway::Cli const cli = CliFromKey(cliKey);
@@ -577,6 +1021,7 @@ namespace mayasaba::orchestrator
 
             adapters::InvocationRequest req;
             req.cli = cli;
+            req.operationProfile = adapters::OperationProfile::ChatReadOnly;
             req.executablePath = det->pinned->canonicalPath;
             req.expectedSha256 = det->pinned->sha256;
             req.projectRoot = projectRootW;
@@ -623,8 +1068,16 @@ namespace mayasaba::orchestrator
                 return false;
             }
 
-            sess.state = "IDLE";
-            sess.lastError.clear();
+            if (IsProjectPaused(projectId))
+            {
+                sess.state = "PAUSED";
+                sess.lastError = "Paused by user; further turn dispatches held until Resume or Start.";
+            }
+            else
+            {
+                sess.state = "IDLE";
+                sess.lastError.clear();
+            }
             storage_.UpsertAgentSession(sess);
             // Refresh local copy
             for (auto& s : sessions) if (s.cliKey == cliKey) s = sess;
@@ -701,6 +1154,13 @@ namespace mayasaba::orchestrator
                 storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
                 out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
                 out.blockedReasonEn = err;
+                return out;
+            }
+            if (out.paused)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                out.statusEn = err;
                 return out;
             }
 
@@ -804,10 +1264,22 @@ namespace mayasaba::orchestrator
                 std::string err, draftBody;
                 if (!invokeOneCli(turn.writerCli, wp.str(), err, draftBody))
                 {
-                    if (out.stopped) storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err, rev);
-                    else storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", err, rev);
+                    if (out.stopped)
+                    {
+                        storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err, rev);
+                        out.blockedReasonEn = err;
+                    }
+                    else if (out.paused)
+                    {
+                        storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err, rev);
+                        out.statusEn = err;
+                    }
+                    else
+                    {
+                        storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", err, rev);
+                        out.blockedReasonEn = err;
+                    }
                     out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
-                    out.blockedReasonEn = err;
                     return out;
                 }
                 if (!IsEnglishAgentProse(draftBody, allowedTokens))
@@ -862,10 +1334,22 @@ namespace mayasaba::orchestrator
                 std::string err, revOutput;
                 if (!invokeOneCli(revKey, rp.str(), err, revOutput))
                 {
-                    if (out.stopped) storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err, rev);
-                    else storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", err, rev);
+                    if (out.stopped)
+                    {
+                        storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err, rev);
+                        out.blockedReasonEn = err;
+                    }
+                    else if (out.paused)
+                    {
+                        storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err, rev);
+                        out.statusEn = err;
+                    }
+                    else
+                    {
+                        storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", err, rev);
+                        out.blockedReasonEn = err;
+                    }
                     out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
-                    out.blockedReasonEn = err;
                     return out;
                 }
 

@@ -627,9 +627,13 @@
                             </Button>
                             <Button x:Name="StartButton" Content="Start" Click="OnStart"
                                     Style="{StaticResource MayasabaPrimaryAction}"
-                                    AutomationProperties.HelpText="Blocked: no native CLI adapter, applied-context proof or confinement proof exists yet. CLI readiness is a detection result and does not authorize a session."/>
+                                    AutomationProperties.HelpText="Admits all three project-scoped CLI sessions for this open project and application run."/>
                             <Button x:Name="PauseButton" Content="Pause" Click="OnPause"
                                     Style="{StaticResource MayasabaSecondaryAction}"/>
+                            <Button x:Name="ResumeButton" Content="Resume" Click="OnResume"
+                                    Visibility="Collapsed"
+                                    Style="{StaticResource MayasabaPrimaryAction}"
+                                    AutomationProperties.HelpText="Revalidates paused project-scoped CLI sessions and resumes queued turns."/>
                             <Button x:Name="StopButton" Content="Stop" Click="OnStop"
                                     Style="{StaticResource MayasabaSecondaryAction}"
                                     AutomationProperties.HelpText="Immediate control. Never waits for an animation or a reply."/>

@@ -1,0 +1,364 @@
+<#
+.SYNOPSIS
+    Non-destructive release verification for Mayasaba-x64.msi.
+.DESCRIPTION
+    Verifies MSI ICE rules, database tables (Property, AppSearch, RegLocator, LaunchCondition,
+    Upgrade, File, Component, Directory, Shortcut, Registry, Sequences), in-memory LaunchCondition
+    evaluation (live host + 11 simulated negative matrix cases), real msiexec /i pre-install
+    rejection, clean administrative extraction (msiexec /a), and standalone WinUI launch of
+    Mayasaba.exe from the extracted directory with an isolated MAYASABA_STORE_PATH.
+
+    Never installs into Program Files, never modifies host HKLM registry, and never touches
+    %LOCALAPPDATA%\Mayasaba\mayasaba.db.
+#>
+[CmdletBinding()]
+param(
+    [string]$MsiPath = "",
+    [string]$ReleaseDir = "",
+    [string]$WixExe = "$env:USERPROFILE\.dotnet\tools\wix.exe"
+)
+
+$ErrorActionPreference = "Stop"
+
+$installerDir = $PSScriptRoot
+$repoRoot = (Resolve-Path (Join-Path $installerDir "..\..")).Path
+if ([string]::IsNullOrWhiteSpace($MsiPath)) {
+    $MsiPath = Join-Path $installerDir "out\Mayasaba-x64.msi"
+}
+if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
+    $ReleaseDir = Join-Path $repoRoot "native\Mayasaba\bin\x64\Release"
+}
+
+if (-not (Test-Path $MsiPath)) { throw "MSI not found: $MsiPath" }
+if (-not (Test-Path $ReleaseDir)) { throw "ReleaseDir not found: $ReleaseDir" }
+
+$MsiPath = (Resolve-Path $MsiPath).Path
+$ReleaseDir = (Resolve-Path $ReleaseDir).Path
+
+$prodDb = Join-Path $env:LOCALAPPDATA "Mayasaba\mayasaba.db"
+$prodHashBefore = if (Test-Path $prodDb) { (Get-FileHash $prodDb -Algorithm SHA256).Hash } else { "ABSENT" }
+$msiHash = (Get-FileHash $MsiPath -Algorithm SHA256).Hash
+$msiSize = (Get-Item $MsiPath).Length
+
+Write-Host "=== Mayasaba MSI Non-Destructive Verification ==="
+Write-Host "MSI Path       : $MsiPath"
+Write-Host "MSI Size       : $msiSize bytes"
+Write-Host "MSI SHA-256    : $msiHash"
+Write-Host "Prod DB Before : $prodHashBefore"
+
+# 1. WiX ICE validation
+if (Test-Path $WixExe) {
+    Write-Host "`n[1/6] Running WiX ICE validation (wix msi validate)..."
+    & $WixExe msi validate $MsiPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "wix msi validate failed with exit code $LASTEXITCODE"
+    }
+    Write-Host "  PASS: wix msi validate exited 0 (0 ICE errors)"
+} else {
+    Write-Warning "wix.exe not found at $WixExe; skipping ICE validation."
+}
+
+# 2. Inspect MSI database tables via WindowsInstaller.Installer COM
+Write-Host "`n[2/6] Inspecting MSI database tables..."
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$db = $installer.OpenDatabase($MsiPath, 0) # msiOpenDatabaseModeReadOnly
+
+function Read-MsiTable([object]$database, [string]$sql) {
+    $rows = New-Object System.Collections.Generic.List[object]
+    $view = $database.OpenView($sql)
+    $null = $view.Execute()
+    while ($rec = $view.Fetch()) {
+        $fieldCount = [int]$rec.GetType().InvokeMember("FieldCount", [System.Reflection.BindingFlags]::GetProperty, $null, $rec, $null)
+        $cols = New-Object string[] $fieldCount
+        for ($i = 1; $i -le $fieldCount; $i++) {
+            $cols[$i - 1] = $rec.StringData($i)
+        }
+        $rows.Add($cols)
+    }
+    $null = $view.Close()
+    return ,$rows.ToArray()
+}
+
+$props = @{}
+foreach ($r in (Read-MsiTable $db "SELECT Property, Value FROM Property")) {
+    $props[$r[0]] = $r[1]
+}
+foreach ($reqProp in @("ProductName","ProductVersion","UpgradeCode","ProductLanguage","MAYASABA_UPDATE_POLICY","MAYASABA_AUTO_UPDATE","MAYASABA_SIGNED_ACTIVATION_REQUIRED")) {
+    if (-not $props.ContainsKey($reqProp)) { throw "Missing required Property: $reqProp" }
+    Write-Host ("  Property {0,-35} = {1}" -f $reqProp, $props[$reqProp])
+}
+if ($props["ProductLanguage"] -ne "1033") { throw "Expected English-only ProductLanguage 1033, got $($props['ProductLanguage'])" }
+if ($props["MAYASABA_AUTO_UPDATE"] -ne "0") { throw "MAYASABA_AUTO_UPDATE must default to 0" }
+if ($props["MAYASABA_SIGNED_ACTIVATION_REQUIRED"] -ne "1") { throw "MAYASABA_SIGNED_ACTIVATION_REQUIRED must default to 1" }
+
+$launchConds = Read-MsiTable $db "SELECT Condition, Description FROM LaunchCondition"
+Write-Host "  LaunchConditions count: $($launchConds.Count)"
+if ($launchConds.Count -lt 7) { throw "Expected at least 7 LaunchConditions, found $($launchConds.Count)" }
+foreach ($lc in $launchConds) {
+    Write-Host "    - [$($lc[0])] => $($lc[1])"
+}
+
+$upgrades = Read-MsiTable $db "SELECT UpgradeCode, VersionMin, VersionMax, Attributes, ActionProperty FROM Upgrade"
+Write-Host "  Upgrade rows: $($upgrades.Count)"
+if ($upgrades.Count -lt 2) { throw "Expected MajorUpgrade Upgrade + Downgrade rows, found $($upgrades.Count)" }
+foreach ($u in $upgrades) {
+    Write-Host "    - UpgradeCode=$($u[0]) Min=$($u[1]) Max=$($u[2]) Attr=$($u[3]) Prop=$($u[4])"
+    if ($u[0] -ne $props["UpgradeCode"]) { throw "UpgradeCode mismatch in Upgrade table" }
+}
+
+$regLocators = Read-MsiTable $db "SELECT * FROM RegLocator"
+Write-Host "  RegLocator rows: $($regLocators.Count)"
+foreach ($rl in $regLocators) {
+    $typeVal = [int]$rl[4]
+    if (($typeVal -band 16) -eq 0) { throw "RegLocator $($rl[0]) must use 64-bit registry bit (Type & 16)" }
+    Write-Host "    - $($rl[0]): HKLM\$($rl[2])\$($rl[3]) (Type=$typeVal)"
+}
+
+# Verify LaunchConditions executes BEFORE InstallInitialize in ExecuteSequence and before ExecuteAction in UISequence
+$execSeqRows = @{}
+foreach ($r in (Read-MsiTable $db "SELECT Action, Sequence FROM InstallExecuteSequence")) {
+    $execSeqRows[$r[0]] = [int]$r[1]
+}
+if (-not $execSeqRows.ContainsKey("LaunchConditions") -or -not $execSeqRows.ContainsKey("InstallInitialize") -or -not $execSeqRows.ContainsKey("AppSearch")) {
+    throw "Missing AppSearch, LaunchConditions, or InstallInitialize in InstallExecuteSequence"
+}
+if ($execSeqRows["AppSearch"] -ge $execSeqRows["LaunchConditions"] -or $execSeqRows["LaunchConditions"] -ge $execSeqRows["InstallInitialize"]) {
+    throw "InstallExecuteSequence ordering violation: AppSearch ($($execSeqRows['AppSearch'])) must precede LaunchConditions ($($execSeqRows['LaunchConditions'])) which must precede InstallInitialize ($($execSeqRows['InstallInitialize']))"
+}
+Write-Host "  InstallExecuteSequence order: AppSearch=$($execSeqRows['AppSearch']) < LaunchConditions=$($execSeqRows['LaunchConditions']) < InstallInitialize=$($execSeqRows['InstallInitialize'])"
+
+$uiSeqRows = @{}
+foreach ($r in (Read-MsiTable $db "SELECT Action, Sequence FROM InstallUISequence")) {
+    $uiSeqRows[$r[0]] = [int]$r[1]
+}
+if (-not $uiSeqRows.ContainsKey("LaunchConditions") -or -not $uiSeqRows.ContainsKey("ExecuteAction") -or -not $uiSeqRows.ContainsKey("AppSearch")) {
+    throw "Missing AppSearch, LaunchConditions, or ExecuteAction in InstallUISequence"
+}
+if ($uiSeqRows["AppSearch"] -ge $uiSeqRows["LaunchConditions"] -or $uiSeqRows["LaunchConditions"] -ge $uiSeqRows["ExecuteAction"]) {
+    throw "InstallUISequence ordering violation: AppSearch ($($uiSeqRows['AppSearch'])) must precede LaunchConditions ($($uiSeqRows['LaunchConditions'])) which must precede ExecuteAction ($($uiSeqRows['ExecuteAction']))"
+}
+Write-Host "  InstallUISequence order: AppSearch=$($uiSeqRows['AppSearch']) < LaunchConditions=$($uiSeqRows['LaunchConditions']) < ExecuteAction=$($uiSeqRows['ExecuteAction'])"
+
+# Verify user data preservation: zero references to LocalAppDataFolder or mayasaba.db anywhere in Directory/Component/Registry/RemoveFile
+$dirs = Read-MsiTable $db "SELECT * FROM Directory"
+$regs = Read-MsiTable $db "SELECT * FROM Registry"
+$shortcuts = Read-MsiTable $db "SELECT * FROM Shortcut"
+$files = Read-MsiTable $db "SELECT * FROM File"
+$comps = Read-MsiTable $db "SELECT * FROM Component"
+
+foreach ($d in $dirs) {
+    if ($d[0] -match "LocalAppData" -or $d[2] -match "LocalAppData") {
+        throw "MSI Directory table must never touch LocalAppDataFolder: $($d -join ', ')"
+    }
+}
+foreach ($r in $regs) {
+    if ($r[2] -match "LocalAppData" -or $r[4] -match "mayasaba\.db") {
+        throw "MSI Registry table must never reference LocalAppData/mayasaba.db: $($r -join ', ')"
+    }
+}
+$hasRemoveFileTable = $db.TablePersistent("RemoveFile") -eq 1
+if ($hasRemoveFileTable) {
+    $rf = Read-MsiTable $db "SELECT * FROM RemoveFile"
+    foreach ($x in $rf) {
+        if ($x[3] -match "LocalAppData" -or $x[2] -match "mayasaba") {
+            throw "RemoveFile must not delete user data: $($x -join ', ')"
+        }
+    }
+}
+Write-Host "  PASS: Zero references to LocalAppDataFolder or mayasaba.db (user data preserved across repair/upgrade/uninstall)"
+Write-Host "  Components: $($comps.Count), Files: $($files.Count), Shortcuts: $($shortcuts.Count)"
+foreach ($sc in $shortcuts) {
+    Write-Host "    - Shortcut '$($sc[2])' -> Target=$($sc[4]) (Dir=$($sc[1]))"
+}
+
+# Verify expected runtime files & exclusion of PDB/LIB/EXP
+$fileNames = $files | ForEach-Object {
+    $raw = $_[2]
+    if ($raw -match "\|(.+)$") { $Matches[1] } else { $raw }
+}
+foreach ($forbidden in @("Mayasaba.pdb","Mayasaba.lib","Mayasaba.exp")) {
+    if ($fileNames -contains $forbidden) { throw "Build-only file $forbidden must not be packaged in MSI" }
+}
+foreach ($required in @("Mayasaba.exe","App.xbf","MainWindow.xbf","Mayasaba.pri","Microsoft.ui.xaml.dll","Microsoft.UI.Xaml.Controls.dll","Microsoft.WindowsAppRuntime.dll","Microsoft.WindowsAppRuntime.Bootstrap.dll","DirectML.dll","onnxruntime.dll","NoiseAsset_256X256_PNG.png","Microsoft.ui.xaml.dll.mui")) {
+    if ($fileNames -notcontains $required) { throw "Required runtime file $required missing from MSI File table" }
+}
+Write-Host "  PASS: All required WinAppSDK + Mayasaba runtime files present; PDB/LIB/EXP excluded"
+
+[System.Runtime.Interopservices.Marshal]::ReleaseComObject($db) | Out-Null
+
+# 3. In-memory Windows Installer OpenPackage AppSearch & LaunchCondition matrix
+Write-Host "`n[3/6] Evaluating MSI LaunchConditions in-memory (live host + 11 negative matrix vectors)..."
+$installer.UILevel = 2
+$session = $installer.OpenPackage($MsiPath, 1) # msiOpenPackageFlagsIgnoreMachineState
+try {
+    $null = $session.DoAction("AppSearch")
+    $lcResult = $session.DoAction("LaunchConditions")
+    if ($lcResult -ne 1) {
+        throw "Live host LaunchConditions failed with status $lcResult"
+    }
+    Write-Host ("  PASS: Live host AppSearch + LaunchConditions passed (Build={0}, DisplayVersion={1}, Edition={2}, Arch={3}, SkuPolicy={4})" -f `
+        $session.Property("WIN_CURRENT_BUILD"), $session.Property("WIN_DISPLAY_VERSION"), $session.Property("WIN_EDITION_ID"), $session.Property("WIN_PROC_ARCH"), $session.Property("WIN_SKU_POLICY_REQUIRED"))
+
+    function Test-AllLaunchConditions([object]$sess, [object[]]$conditions) {
+        foreach ($lc in $conditions) {
+            if (-not $sess.EvaluateCondition($lc[0])) {
+                return [pscustomobject]@{ Passed = $false; FailedCondition = $lc[0]; Message = $lc[1] }
+            }
+        }
+        return [pscustomobject]@{ Passed = $true; FailedCondition = ""; Message = "" }
+    }
+
+    $negativeCases = @(
+        @{ Name="x86 OS"; Overrides=@{ VersionNT64=""; Msix64=""; WIN_PROC_ARCH="x86" } },
+        @{ Name="ARM64 with x64 emulation"; Overrides=@{ WIN_PROC_ARCH="ARM64" } },
+        @{ Name="Windows Server"; Overrides=@{ MsiNTProductType="3"; WIN_INSTALLATION_TYPE="Server" } },
+        @{ Name="Windows 10 (19045)"; Overrides=@{ WindowsBuild="19045"; WIN_CURRENT_BUILD="19045"; WIN_DISPLAY_VERSION="22H2" } },
+        @{ Name="Windows 11 24H2 (26100)"; Overrides=@{ WindowsBuild="26100"; WIN_CURRENT_BUILD="26100"; WIN_DISPLAY_VERSION="24H2" } },
+        @{ Name="Windows 11 26H2 (26300)"; Overrides=@{ WindowsBuild="26300"; WIN_CURRENT_BUILD="26300"; WIN_DISPLAY_VERSION="26H2" } },
+        @{ Name="S mode (SkuPolicyRequired=1)"; Overrides=@{ WIN_SKU_POLICY_REQUIRED="#1" } },
+        @{ Name="S/Emode (EmodePolicyRequired=1)"; Overrides=@{ WIN_EMODE_POLICY_REQUIRED="#1" } },
+        @{ Name="Unsupported edition (EnterpriseS)"; Overrides=@{ WIN_EDITION_ID="EnterpriseS" } },
+        @{ Name="Forbidden auto-update flag"; Overrides=@{ MAYASABA_AUTO_UPDATE="1" } },
+        @{ Name="Silent unattended upgrade without approval"; Overrides=@{ WIX_UPGRADE_DETECTED="{00000000-0000-0000-0000-000000000001}"; UILevel="2"; MAYASABA_EXPLICIT_UPDATE_APPROVED="0" } }
+    )
+
+    foreach ($case in $negativeCases) {
+        $saved = @{}
+        foreach ($k in $case.Overrides.Keys) {
+            $saved[$k] = $session.Property($k)
+            $session.Property($k) = $case.Overrides[$k]
+        }
+        $res = Test-AllLaunchConditions $session $launchConds
+        foreach ($k in $saved.Keys) {
+            $session.Property($k) = $saved[$k]
+        }
+        if ($res.Passed) {
+            throw "Negative case '$($case.Name)' unexpectedly PASSED LaunchConditions!"
+        }
+        Write-Host "  PASS (rejected): $($case.Name) -> $($res.Message)"
+    }
+}
+finally {
+    [System.Runtime.Interopservices.Marshal]::ReleaseComObject($session) | Out-Null
+}
+
+# 4. Real msiexec /i pre-install rejection test (policy gate before InstallInitialize)
+Write-Host "`n[4/6] Verifying real msiexec /i pre-install rejection before InstallInitialize..."
+$stageRoot = Join-Path $env:TEMP ("mayasaba-msi-verify-" + [Guid]::NewGuid().ToString("N").Substring(0,8))
+New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+try {
+    $negLog = Join-Path $stageRoot "neg-autoupdate.log"
+    $negProc = Start-Process "msiexec.exe" -ArgumentList @("/i", "`"$MsiPath`"", "MAYASABA_AUTO_UPDATE=1", "/qn", "/l*v", "`"$negLog`"") -Wait -PassThru
+    if ($negProc.ExitCode -ne 1603) {
+        throw "Expected msiexec negative test exit code 1603, got $($negProc.ExitCode)"
+    }
+    $logText = Get-Content $negLog -Raw
+    if ($logText -notmatch "Doing action: LaunchConditions" -or $logText -notmatch "prohibits autonomous or unverified updates") {
+        throw "Expected LaunchConditions rejection message in $negLog"
+    }
+    if ($logText -match "Doing action: InstallInitialize") {
+        throw "InstallInitialize must NOT execute when LaunchConditions fail!"
+    }
+    Write-Host "  PASS: msiexec /i MAYASABA_AUTO_UPDATE=1 rejected at LaunchConditions (exit 1603, InstallInitialize not reached)"
+
+    # 5. Administrative layout extraction (msiexec /a)
+    Write-Host "`n[5/6] Performing clean administrative extraction (msiexec /a)..."
+    $extractDir = Join-Path $stageRoot "extract"
+    $adminLog = Join-Path $stageRoot "admin-extract.log"
+    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+    $adminProc = Start-Process "msiexec.exe" -ArgumentList @("/a", "`"$MsiPath`"", "TARGETDIR=`"$extractDir`"", "/qn", "/l*v", "`"$adminLog`"") -Wait -PassThru
+    if ($adminProc.ExitCode -ne 0) {
+        throw "msiexec /a failed with exit code $($adminProc.ExitCode)"
+    }
+    $appDir = Join-Path $extractDir "PFiles64\Mayasaba"
+    $extractedFiles = Get-ChildItem -Path $appDir -Recurse -File
+    Write-Host "  Extracted payload files: $($extractedFiles.Count) (MSI File rows: $($files.Count))"
+    if ($extractedFiles.Count -ne $files.Count) {
+        throw "Extracted file count ($($extractedFiles.Count)) differs from MSI File table count ($($files.Count))"
+    }
+
+    foreach ($checkFile in @("Mayasaba.exe","App.xbf","MainWindow.xbf","Mayasaba.pri","Microsoft.UI.Xaml\Assets\NoiseAsset_256X256_PNG.png","en-us\Microsoft.ui.xaml.dll.mui")) {
+        $extItem = Join-Path $appDir $checkFile
+        $relItem = Join-Path $ReleaseDir $checkFile
+        if (-not (Test-Path $extItem)) { throw "Extracted file missing: $checkFile" }
+        $h1 = (Get-FileHash $extItem -Algorithm SHA256).Hash
+        $h2 = (Get-FileHash $relItem -Algorithm SHA256).Hash
+        if ($h1 -ne $h2) { throw "Hash mismatch for $checkFile ($h1 != $h2)" }
+    }
+    $exeHash = (Get-FileHash (Join-Path $appDir "Mayasaba.exe") -Algorithm SHA256).Hash
+    Write-Host "  PASS: All $($extractedFiles.Count) files extracted cleanly; Mayasaba.exe SHA-256 = $exeHash"
+
+    # 6. Standalone WinUI launch from extracted clean directory (neutral cwd + isolated MAYASABA_STORE_PATH)
+    Write-Host "`n[6/6] Testing standalone launch of Mayasaba.exe from extracted layout..."
+    $storeDir = Join-Path $stageRoot "store"
+    New-Item -ItemType Directory -Force -Path $storeDir | Out-Null
+    $isolatedDb = Join-Path $storeDir "mayasaba.db"
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $appDir "Mayasaba.exe"
+    $psi.WorkingDirectory = $env:TEMP
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables["MAYASABA_STORE_PATH"] = $isolatedDb
+
+    $appProc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $null = $appProc.WaitForInputIdle(15000)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt 10000 -and -not $appProc.HasExited -and $appProc.MainWindowHandle -eq 0) {
+            Start-Sleep -Milliseconds 200
+            $appProc.Refresh()
+        }
+        Start-Sleep -Seconds 2
+        $appProc.Refresh()
+        if ($appProc.HasExited) {
+            throw "Extracted Mayasaba.exe exited unexpectedly with code $($appProc.ExitCode)"
+        }
+        if ($appProc.MainWindowHandle -eq 0) {
+            throw "Extracted Mayasaba.exe did not present a WinUI window handle"
+        }
+        if (-not (Test-Path $isolatedDb)) {
+            throw "Isolated store database was not created at $isolatedDb"
+        }
+
+        $uiaSummary = "UIAutomation unavailable"
+        try {
+            Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+            Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($appProc.MainWindowHandle)
+            if ($root) {
+                $btns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+                $btnNames = @()
+                for ($i = 0; $i -lt $btns.Count; $i++) {
+                    $n = $btns.Item($i).Current.Name
+                    if ($n) { $btnNames += $n }
+                }
+                $uiaSummary = "Root='$($root.Current.Name)' Buttons=[$($btnNames -join ', ')]"
+            }
+        } catch {
+            $uiaSummary = "UIAutomation probe error: $($_.Exception.Message)"
+        }
+
+        Write-Host "  PASS: Standalone launch PID=$($appProc.Id) Responding=$($appProc.Responding) HWND=$($appProc.MainWindowHandle)"
+        Write-Host "  UI Automation: $uiaSummary"
+        Write-Host "  Isolated DB created: $isolatedDb ($((Get-Item $isolatedDb).Length) bytes)"
+    }
+    finally {
+        if (-not $appProc.HasExited) {
+            $appProc.CloseMainWindow() | Out-Null
+            if (-not $appProc.WaitForExit(3000)) {
+                $appProc.Kill()
+                $appProc.WaitForExit(3000) | Out-Null
+            }
+        }
+    }
+}
+finally {
+    $prodHashAfter = if (Test-Path $prodDb) { (Get-FileHash $prodDb -Algorithm SHA256).Hash } else { "ABSENT" }
+    Write-Host "`nProd DB After  : $prodHashAfter"
+    Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
+    if ($prodHashBefore -ne $prodHashAfter) {
+        throw "CRITICAL: Production database SHA-256 changed ($prodHashBefore -> $prodHashAfter)!"
+    }
+}
+
+Write-Host "`nALL NON-DESTRUCTIVE MSI VERIFICATION CHECKS PASSED."

@@ -43,6 +43,7 @@ namespace winrt::Mayasaba::implementation
         winrt::fire_and_forget OnComposerDrop(IInspectable const&, Microsoft::UI::Xaml::DragEventArgs const&);
         void OnStart(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnPause(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnResume(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnStop(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnCloseProject(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnReopen(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -98,6 +99,8 @@ namespace winrt::Mayasaba::implementation
         winrt::fire_and_forget RefreshReadinessAsync();
         winrt::fire_and_forget RecheckCli(int cliIndex);
         winrt::fire_and_forget LocateCli(int cliIndex);
+        winrt::fire_and_forget SelectCliCandidate(int cliIndex, std::wstring canonicalPath);
+        winrt::Windows::Foundation::IAsyncAction PersistCliPinAfterDetectionAsync(int cliIndex);
         // One bounded detection pass, runnable on the background lane and awaited by
         // the three entry points above. A fire_and_forget coroutine is not itself
         // awaitable, so the shared work lives in a real async operation.
@@ -426,6 +429,8 @@ namespace winrt::Mayasaba::implementation
         // user selects one; D-11 forbids discovery from filling this in for a
         // CLI that has more than one verified candidate.
         std::array<std::wstring, mayasaba::gateway::kCliCount> readinessPinnedPath_{};
+        std::array<std::optional<mayasaba::CliPinRecord>, mayasaba::gateway::kCliCount> savedCliPins_{};
+        std::array<bool, mayasaba::gateway::kCliCount> cliPinUserConfirmed_{};
         // Reading stability. `following_` is true only while the reader is at the
         // end of the timeline; `unseen_` counts entries appended since then.
         bool following_{true};
@@ -592,9 +597,12 @@ namespace winrt::Mayasaba::implementation
         std::string oneShotWithholdReceiptMatch_;
 
         winrt::fire_and_forget StartSessionsAsync(std::string projectId, uint64_t gen);
+        winrt::fire_and_forget PauseSessionsAsync(std::string projectId, uint64_t gen);
+        winrt::fire_and_forget ResumeSessionsAsync(std::string projectId, uint64_t gen);
         winrt::fire_and_forget StopSessionsAsync(std::string projectId, uint64_t gen);
         winrt::fire_and_forget RunTurnsForProjectAsync(std::string projectId, uint64_t gen);
         winrt::fire_and_forget RefreshTurnsOnlyAsync(std::string projectId, uint64_t gen);
+        void UpdateSessionControlStates();
         // Neither returns a result: queuing a save is not a persistence receipt, so no
         // caller may treat a `true` as confirmed preservation. Failures surface through
         // ShowNotice from the background completion instead.

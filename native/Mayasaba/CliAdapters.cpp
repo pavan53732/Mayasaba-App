@@ -55,46 +55,11 @@ namespace mayasaba::adapters
             return value;
         }
 
-        bool ResolveCanonicalDirectory(std::wstring const& path, std::wstring& canonicalOut)
+        bool IsSupportedProfile(OperationProfile profile) noexcept
         {
-            if (path.empty()) return false;
-            HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (h == INVALID_HANDLE_VALUE) return false;
-            BY_HANDLE_FILE_INFORMATION info{};
-            bool const isDir = GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            DWORD const needed = isDir ? GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED) : 0;
-            std::wstring resolved;
-            if (isDir && needed > 0)
-            {
-                resolved.resize(needed + 1);
-                DWORD const got = GetFinalPathNameByHandleW(h, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED);
-                if (got > 0 && got < resolved.size())
-                {
-                    resolved.resize(got);
-                    if (resolved.rfind(L"\\\\?\\", 0) == 0) resolved.erase(0, 4);
-                }
-                else
-                {
-                    resolved.clear();
-                }
-            }
-            CloseHandle(h);
-            if (!isDir || resolved.empty()) return false;
-            while (resolved.size() > 3 && (resolved.back() == L'\\' || resolved.back() == L'/'))
-                resolved.pop_back();
-            canonicalOut = std::move(resolved);
-            return true;
-        }
-
-        bool IsSubpathOrEqual(std::wstring const& parentDir, std::wstring const& childDir)
-        {
-            std::wstring const p = FoldCase(parentDir);
-            std::wstring const c = FoldCase(childDir);
-            if (c.size() < p.size()) return false;
-            if (c.compare(0, p.size(), p) != 0) return false;
-            return c.size() == p.size() || c[p.size()] == L'\\' || c[p.size()] == L'/';
+            return profile == OperationProfile::ChatReadOnly ||
+                   profile == OperationProfile::RepoDiscoveryReadOnly ||
+                   profile == OperationProfile::WorkspaceWrite;
         }
 
         bool ContainsForbiddenSwitch(std::wstring const& args)
@@ -346,14 +311,33 @@ namespace mayasaba::adapters
         }
     }
 
+    char const* OperationProfileText(OperationProfile profile) noexcept
+    {
+        switch (profile)
+        {
+        case OperationProfile::ChatReadOnly: return "ChatReadOnly";
+        case OperationProfile::RepoDiscoveryReadOnly: return "RepoDiscoveryReadOnly";
+        case OperationProfile::WorkspaceWrite: return "WorkspaceWrite";
+        case OperationProfile::Unsupported: return "Unsupported";
+        }
+        return "Unknown";
+    }
+
     SessionAdmissionCheck VerifySessionAdmissionAndConfinement(
         gateway::Cli cli,
         std::wstring const& executablePath,
         std::string const& expectedSha256,
         std::wstring const& projectRoot,
-        std::wstring const& executionDirectory)
+        std::wstring const& executionDirectory,
+        OperationProfile profile)
     {
         SessionAdmissionCheck result;
+        if (!IsSupportedProfile(profile))
+        {
+            result.reasonEn = "Operation profile '" + std::string(OperationProfileText(profile)) +
+                "' is unsupported and refused (fail-closed).";
+            return result;
+        }
         if (executablePath.empty())
         {
             result.reasonEn = "No pinned executable path was supplied for this CLI.";
@@ -375,28 +359,23 @@ namespace mayasaba::adapters
             }
         }
 
-        std::wstring canonicalRoot;
-        if (!ResolveCanonicalDirectory(projectRoot, canonicalRoot))
+        if (projectRoot.empty())
         {
-            result.reasonEn = "The bound project root does not exist or could not be canonicalized.";
+            result.reasonEn = "Bound project root is required for confined session admission.";
             return result;
         }
-        std::wstring canonicalExec;
-        if (!ResolveCanonicalDirectory(executionDirectory, canonicalExec))
+
+        auto const dirSafety = kernel::ValidateExecutionDirectory(executionDirectory, projectRoot);
+        if (!dirSafety.safe)
         {
-            result.reasonEn = "The session working directory does not exist or could not be canonicalized.";
-            return result;
-        }
-        if (!IsSubpathOrEqual(canonicalRoot, canonicalExec))
-        {
-            result.reasonEn = "Session working directory escapes the authorized project root boundary.";
+            result.reasonEn = WideToUtf8(dirSafety.diagnostic);
             return result;
         }
 
         std::wstring testArgs;
         std::string testStdin;
         std::string argErr;
-        if (!BuildSafeArguments(cli, canonicalExec, "", "admission-check", testArgs, testStdin, argErr))
+        if (!BuildSafeArguments(cli, dirSafety.canonicalPath, "", "admission-check", testArgs, testStdin, argErr, profile))
         {
             result.reasonEn = argErr;
             return result;
@@ -406,16 +385,19 @@ namespace mayasaba::adapters
         switch (cli)
         {
         case gateway::Cli::Hermes:
-            result.observedCapabilities = "chat --in <root> --ignore-rules --oneshot -Q --format stream-json --query-file - (stdin prompt, no --yolo)";
+            result.observedCapabilities = std::string(OperationProfileText(profile)) +
+                ": chat --in <root> --ignore-rules --oneshot -Q --format stream-json --query-file - (stdin prompt, no --yolo)";
             break;
         case gateway::Cli::KiloCode:
-            result.observedCapabilities = "run --dir <root> --format json --pure (stdin prompt, no --auto)";
+            result.observedCapabilities = std::string(OperationProfileText(profile)) +
+                ": run --dir <root> --format json --pure (stdin prompt, no --auto)";
             break;
         case gateway::Cli::ClaudeCode:
-            result.observedCapabilities = "-p --output-format json --permission-mode plan --tools \"\" --setting-sources user,local (stdin prompt, no bypass)";
+            result.observedCapabilities = std::string(OperationProfileText(profile)) +
+                ": -p --output-format json --setting-sources user,local (stdin prompt, no bypass)";
             break;
         }
-        result.reasonEn = "Project-scoped session admission and directory confinement verified.";
+        result.reasonEn = "Project-scoped session admission, operation profile, and directory confinement verified.";
         return result;
     }
 
@@ -426,11 +408,18 @@ namespace mayasaba::adapters
         std::string const& prompt,
         std::wstring& argsOut,
         std::string& stdinOut,
-        std::string& errorOut)
+        std::string& errorOut,
+        OperationProfile profile)
     {
         argsOut.clear();
         stdinOut = prompt;
         errorOut.clear();
+
+        if (!IsSupportedProfile(profile))
+        {
+            errorOut = "Unsupported operation profile '" + std::string(OperationProfileText(profile)) + "' refused (fail-closed).";
+            return false;
+        }
 
         if (executionDirectory.empty())
         {
@@ -469,7 +458,21 @@ namespace mayasaba::adapters
             break;
 
         case gateway::Cli::ClaudeCode:
-            argsOut = L"-p --output-format json --permission-mode plan --tools \"\" --setting-sources user,local";
+            switch (profile)
+            {
+            case OperationProfile::ChatReadOnly:
+                argsOut = L"-p --output-format json --permission-mode plan --tools \"\" --setting-sources user,local";
+                break;
+            case OperationProfile::RepoDiscoveryReadOnly:
+                argsOut = L"-p --output-format json --permission-mode plan --tools \"Read,Glob,Grep\" --setting-sources user,local";
+                break;
+            case OperationProfile::WorkspaceWrite:
+                argsOut = L"-p --output-format json --permission-mode acceptEdits --tools \"Read,Edit,Write,Glob,Grep\" --setting-sources user,local";
+                break;
+            case OperationProfile::Unsupported:
+                errorOut = "Unsupported operation profile refused.";
+                return false;
+            }
             if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
             {
                 argsOut += L" --resume " + Utf8ToWide(sessionRef);
@@ -716,9 +719,23 @@ namespace mayasaba::adapters
     {
         InvocationOutcome outcome;
 
+        if (!IsSupportedProfile(request.operationProfile))
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "Operation profile '" + std::string(OperationProfileText(request.operationProfile)) +
+                "' is unsupported and refused (fail-closed).";
+            return outcome;
+        }
+        if (request.operationProfile == OperationProfile::WorkspaceWrite && !request.workspaceWriteAuthorized)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "WorkspaceWrite profile refused: explicit task/lease write authorization is required.";
+            return outcome;
+        }
+
         auto const admission = VerifySessionAdmissionAndConfinement(
             request.cli, request.executablePath, request.expectedSha256,
-            request.projectRoot, request.executionDirectory);
+            request.projectRoot, request.executionDirectory, request.operationProfile);
         if (!admission.admitted)
         {
             outcome.ok = false;
@@ -730,7 +747,7 @@ namespace mayasaba::adapters
         std::string stdinPayload;
         std::string argErr;
         if (!BuildSafeArguments(request.cli, request.executionDirectory, request.sessionRef, request.prompt,
-                                args, stdinPayload, argErr))
+                                args, stdinPayload, argErr, request.operationProfile))
         {
             outcome.ok = false;
             outcome.errorMessage = argErr;
@@ -760,6 +777,8 @@ namespace mayasaba::adapters
             launch.arguments = args;
         }
         launch.workingDirectory = request.executionDirectory;
+        launch.requireSafeWorkingDirectory = true;
+        launch.confinedRootDirectory = request.projectRoot;
         launch.standardInput = std::move(stdinPayload);
 
         kernel::Limits limits;
