@@ -22,6 +22,7 @@
   <ItemGroup>
     <ClCompile Include="turn_orchestration_tests.cpp"/>
     <ClCompile Include="..\Mayasaba\CliAdapters.cpp"/>
+    <ClCompile Include="..\Mayasaba\PolicyEngine.cpp"/>
     <ClCompile Include="..\Mayasaba\TurnOrchestrator.cpp"/>
     <ClCompile Include="..\Mayasaba\AgentGateway.cpp"/>
     <ClCompile Include="..\Mayasaba\ExecutionKernel.cpp"/>

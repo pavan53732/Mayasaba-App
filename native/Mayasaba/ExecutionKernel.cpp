@@ -1,16 +1,27 @@
 #include "ExecutionKernel.h"
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <shlobj.h>
+#include <userenv.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "userenv.lib")
 
 namespace mayasaba::kernel
 {
@@ -256,6 +267,485 @@ namespace mayasaba::kernel
             return true;
         }
 
+        std::wstring CanonicalizeExistingPath(std::wstring const& rawPath, bool& isDirOut)
+        {
+            isDirOut = false;
+            DWORD const attr = GetFileAttributesW(rawPath.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES) return {};
+            isDirOut = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            DWORD const flags = FILE_FLAG_OPEN_REPARSE_POINT | (isDirOut ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+            UniqueHandle h(CreateFileW(
+                rawPath.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                flags,
+                nullptr));
+            if (!h) return {};
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(h.value, &info)) return {};
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return {};
+            DWORD const needed = GetFinalPathNameByHandleW(h.value, nullptr, 0, FILE_NAME_NORMALIZED);
+            if (needed == 0) return {};
+            std::wstring resolved(needed + 1, L'\0');
+            DWORD const got = GetFinalPathNameByHandleW(h.value, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED);
+            if (got == 0 || got >= resolved.size()) return {};
+            resolved.resize(got);
+            return StripExtendedPrefix(std::move(resolved));
+        }
+
+        std::wstring ResolveLocalAppDataMayasaba()
+        {
+            PWSTR raw = nullptr;
+            std::wstring base;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &raw)) && raw != nullptr)
+            {
+                base = raw;
+                CoTaskMemFree(raw);
+            }
+            else
+            {
+                wchar_t buf[MAX_PATH]{};
+                DWORD const n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+                if (n > 0 && n < std::size(buf)) base.assign(buf, n);
+            }
+            if (base.empty()) return {};
+            return StripExtendedPrefix(base + L"\\Mayasaba");
+        }
+
+        bool IsSystemInstalledBinaryPath(std::wstring const& canonicalFile)
+        {
+            wchar_t winDir[MAX_PATH]{};
+            UINT const winLen = GetSystemWindowsDirectoryW(winDir, static_cast<UINT>(std::size(winDir)));
+            if (winLen > 0 && winLen < std::size(winDir))
+            {
+                if (IsSubpathOrEqual(StripExtendedPrefix(std::wstring(winDir, winLen)), canonicalFile))
+                    return true;
+            }
+            for (KNOWNFOLDERID const& kf : { FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86 })
+            {
+                PWSTR raw = nullptr;
+                if (SUCCEEDED(SHGetKnownFolderPath(kf, KF_FLAG_DEFAULT, nullptr, &raw)) && raw != nullptr)
+                {
+                    std::wstring pf = StripExtendedPrefix(raw);
+                    CoTaskMemFree(raw);
+                    if (IsSubpathOrEqual(pf, canonicalFile)) return true;
+                }
+            }
+            return false;
+        }
+
+        struct UniqueSid
+        {
+            PSID sid{ nullptr };
+            ~UniqueSid() { if (sid) FreeSid(sid); }
+            UniqueSid() = default;
+            UniqueSid(UniqueSid const&) = delete;
+            UniqueSid& operator=(UniqueSid const&) = delete;
+            UniqueSid(UniqueSid&& o) noexcept : sid(std::exchange(o.sid, nullptr)) {}
+            UniqueSid& operator=(UniqueSid&& o) noexcept
+            {
+                if (this != &o) { if (sid) FreeSid(sid); sid = std::exchange(o.sid, nullptr); }
+                return *this;
+            }
+            PSID release() noexcept { return std::exchange(sid, nullptr); }
+        };
+
+        struct AclGrantRecord
+        {
+            std::wstring path;
+            bool daclModified{ false };
+            bool daclProtectedRestore{ false };
+            bool wasDaclProtected{ false };
+            std::vector<BYTE> origDaclBytes;
+            bool labelModified{ false };
+            bool hadOrigSacl{ false };
+            std::vector<BYTE> origSaclBytes;
+        };
+
+        struct ConfinementState
+        {
+            ConfinementMode mode{ ConfinementMode::None };
+            std::wstring appContainerProfileName;
+            PSID ownedSid{ nullptr };
+            std::vector<AclGrantRecord> aclRecords;
+            bool cleaned{ false };
+
+            ~ConfinementState()
+            {
+                Cleanup();
+            }
+
+            void Cleanup() noexcept
+            {
+                if (cleaned) return;
+                cleaned = true;
+
+                // Revoke in reverse order so child/file grants are undone before parent directories.
+                for (auto it = aclRecords.rbegin(); it != aclRecords.rend(); ++it)
+                {
+                    if (it->daclModified && it->daclProtectedRestore)
+                    {
+                        SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION |
+                            (it->wasDaclProtected
+                                ? PROTECTED_DACL_SECURITY_INFORMATION
+                                : UNPROTECTED_DACL_SECURITY_INFORMATION);
+                        PACL restoreDacl = it->origDaclBytes.empty()
+                            ? nullptr
+                            : reinterpret_cast<PACL>(it->origDaclBytes.data());
+                        SetNamedSecurityInfoW(
+                            const_cast<LPWSTR>(it->path.c_str()),
+                            SE_FILE_OBJECT,
+                            si,
+                            nullptr, nullptr, restoreDacl, nullptr);
+                    }
+                    else if (it->daclModified && ownedSid)
+                    {
+                        PACL oldDacl = nullptr;
+                        PSECURITY_DESCRIPTOR sd = nullptr;
+                        if (GetNamedSecurityInfoW(
+                                it->path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, &oldDacl, nullptr, &sd) == ERROR_SUCCESS)
+                        {
+                            EXPLICIT_ACCESSW ea{};
+                            ea.grfAccessMode = REVOKE_ACCESS;
+                            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                            ea.Trustee.ptstrName = static_cast<LPWSTR>(ownedSid);
+                            PACL newDacl = nullptr;
+                            if (SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS && newDacl)
+                            {
+                                SetNamedSecurityInfoW(
+                                    const_cast<LPWSTR>(it->path.c_str()),
+                                    SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION,
+                                    nullptr, nullptr, newDacl, nullptr);
+                                LocalFree(newDacl);
+                            }
+                            if (sd) LocalFree(sd);
+                        }
+                    }
+                    if (it->labelModified)
+                    {
+                        if (it->hadOrigSacl && !it->origSaclBytes.empty())
+                        {
+                            SetNamedSecurityInfoW(
+                                const_cast<LPWSTR>(it->path.c_str()),
+                                SE_FILE_OBJECT,
+                                LABEL_SECURITY_INFORMATION,
+                                nullptr, nullptr, nullptr,
+                                reinterpret_cast<PACL>(it->origSaclBytes.data()));
+                        }
+                        else
+                        {
+                            ACL emptyAcl{};
+                            if (InitializeAcl(&emptyAcl, sizeof(emptyAcl), ACL_REVISION))
+                            {
+                                SetNamedSecurityInfoW(
+                                    const_cast<LPWSTR>(it->path.c_str()),
+                                    SE_FILE_OBJECT,
+                                    LABEL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION,
+                                    nullptr, nullptr, nullptr, &emptyAcl);
+                            }
+                        }
+                    }
+                }
+                aclRecords.clear();
+
+                if (!appContainerProfileName.empty())
+                {
+                    DeleteAppContainerProfile(appContainerProfileName.c_str());
+                    appContainerProfileName.clear();
+                }
+                if (ownedSid)
+                {
+                    FreeSid(ownedSid);
+                    ownedSid = nullptr;
+                }
+            }
+        };
+
+        bool ApplyDaclEntryForSid(
+            std::wstring const& path,
+            PSID sid,
+            DWORD accessPermissions,
+            ACCESS_MODE accessMode,
+            bool isDirectory,
+            std::vector<AclGrantRecord>& records,
+            std::wstring& errorOut)
+        {
+            PACL oldDacl = nullptr;
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            DWORD const getRc = GetNamedSecurityInfoW(
+                path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, &oldDacl, nullptr, &sd);
+            if (getRc != ERROR_SUCCESS)
+            {
+                errorOut = L"Reading DACL failed for " + path + Win32Message(getRc);
+                return false;
+            }
+            struct SdGuard { PSECURITY_DESCRIPTOR ptr; ~SdGuard() { if (ptr) LocalFree(ptr); } } sdGuard{ sd };
+
+            EXPLICIT_ACCESSW ea{};
+            ea.grfAccessPermissions = accessPermissions;
+            ea.grfAccessMode = accessMode;
+            ea.grfInheritance = isDirectory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = static_cast<LPWSTR>(sid);
+
+            PACL newDacl = nullptr;
+            DWORD const setEntryRc = SetEntriesInAclW(1, &ea, oldDacl, &newDacl);
+            if (setEntryRc != ERROR_SUCCESS || !newDacl)
+            {
+                errorOut = L"Updating ACL entries failed for " + path + Win32Message(setEntryRc);
+                return false;
+            }
+            struct AclGuard { PACL ptr; ~AclGuard() { if (ptr) LocalFree(ptr); } } aclGuard{ newDacl };
+
+            DWORD const setRc = SetNamedSecurityInfoW(
+                const_cast<LPWSTR>(path.c_str()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, newDacl, nullptr);
+            if (setRc != ERROR_SUCCESS)
+            {
+                errorOut = L"Applying DACL failed for " + path + Win32Message(setRc);
+                return false;
+            }
+
+            AclGrantRecord rec;
+            rec.path = path;
+            rec.daclModified = true;
+            records.push_back(std::move(rec));
+            return true;
+        }
+
+        // For AppContainer, Windows AccessCheck stops evaluating a path if an
+        // inherited ACCESS_ALLOWED_ACE for the AppContainer SID is present unless
+        // DACL inheritance is blocked and that SID's ALLOW ACE is stripped.
+        bool ApplyProtectedAppContainerDeny(
+            std::wstring const& path,
+            PSID acSid,
+            bool isDirectory,
+            std::vector<AclGrantRecord>& records,
+            std::wstring& errorOut)
+        {
+            PACL oldDacl = nullptr;
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            DWORD const getRc = GetNamedSecurityInfoW(
+                path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, &oldDacl, nullptr, &sd);
+            if (getRc != ERROR_SUCCESS)
+            {
+                errorOut = L"Reading DACL for forbidden path failed for " + path + Win32Message(getRc);
+                return false;
+            }
+            struct SdGuard { PSECURITY_DESCRIPTOR ptr; ~SdGuard() { if (ptr) LocalFree(ptr); } } sdGuard{ sd };
+
+            SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+            DWORD rev = 0;
+            bool wasProtected = false;
+            if (GetSecurityDescriptorControl(sd, &ctrl, &rev))
+            {
+                wasProtected = (ctrl & SE_DACL_PROTECTED) != 0;
+            }
+
+            ACL_SIZE_INFORMATION info{};
+            if (oldDacl && !GetAclInformation(oldDacl, &info, sizeof(info), AclSizeInformation))
+            {
+                errorOut = L"Inspecting DACL size failed for " + path + Win32Message(GetLastError());
+                return false;
+            }
+
+            DWORD const bufBytes = (oldDacl ? info.AclBytesInUse : sizeof(ACL)) + 512;
+            std::vector<BYTE> newDaclBuf(bufBytes, 0);
+            PACL cleanDacl = reinterpret_cast<PACL>(newDaclBuf.data());
+            std::vector<BYTE> origExplicitBuf(bufBytes, 0);
+            PACL origExplicitDacl = reinterpret_cast<PACL>(origExplicitBuf.data());
+            if (!InitializeAcl(cleanDacl, bufBytes, ACL_REVISION) ||
+                !InitializeAcl(origExplicitDacl, bufBytes, ACL_REVISION))
+            {
+                errorOut = L"Initializing clean DACL failed for " + path + Win32Message(GetLastError());
+                return false;
+            }
+
+            if (oldDacl)
+            {
+                for (DWORD i = 0; i < info.AceCount; ++i)
+                {
+                    PACE_HEADER hdr = nullptr;
+                    if (!GetAce(oldDacl, i, reinterpret_cast<LPVOID*>(&hdr)) || !hdr) continue;
+                    bool const isInherited = (hdr->AceFlags & INHERITED_ACE) != 0;
+                    if (wasProtected || !isInherited)
+                    {
+                        AddAce(origExplicitDacl, ACL_REVISION, MAXDWORD, hdr, hdr->AceSize);
+                    }
+                    PSID aceSid = nullptr;
+                    if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE)
+                        aceSid = &reinterpret_cast<ACCESS_ALLOWED_ACE*>(hdr)->SidStart;
+                    else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE)
+                        aceSid = &reinterpret_cast<ACCESS_DENIED_ACE*>(hdr)->SidStart;
+                    if (aceSid && EqualSid(aceSid, acSid)) continue;
+                    if (!AddAce(cleanDacl, ACL_REVISION, MAXDWORD, hdr, hdr->AceSize))
+                    {
+                        errorOut = L"Copying ACE failed for " + path + Win32Message(GetLastError());
+                        return false;
+                    }
+                }
+            }
+
+            EXPLICIT_ACCESSW denyEa{};
+            denyEa.grfAccessPermissions = FILE_ALL_ACCESS;
+            denyEa.grfAccessMode = DENY_ACCESS;
+            denyEa.grfInheritance = isDirectory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
+            denyEa.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            denyEa.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            denyEa.Trustee.ptstrName = static_cast<LPWSTR>(acSid);
+
+            PACL finalDacl = nullptr;
+            DWORD const setEntryRc = SetEntriesInAclW(1, &denyEa, cleanDacl, &finalDacl);
+            if (setEntryRc != ERROR_SUCCESS || !finalDacl)
+            {
+                errorOut = L"Adding DENY ACE failed for " + path + Win32Message(setEntryRc);
+                return false;
+            }
+            struct AclGuard { PACL ptr; ~AclGuard() { if (ptr) LocalFree(ptr); } } aclGuard{ finalDacl };
+
+            DWORD const setRc = SetNamedSecurityInfoW(
+                const_cast<LPWSTR>(path.c_str()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, finalDacl, nullptr);
+            if (setRc != ERROR_SUCCESS)
+            {
+                errorOut = L"Applying protected DENY DACL failed for " + path + Win32Message(setRc);
+                return false;
+            }
+
+            AclGrantRecord rec;
+            rec.path = path;
+            rec.daclModified = true;
+            rec.daclProtectedRestore = true;
+            rec.wasDaclProtected = wasProtected;
+            origExplicitBuf.resize(origExplicitDacl->AclSize);
+            rec.origDaclBytes = std::move(origExplicitBuf);
+            records.push_back(std::move(rec));
+            return true;
+        }
+
+        bool ApplyLowIntegrityLabel(
+            std::wstring const& path,
+            PSID lowLabelSid,
+            bool isDirectory,
+            std::vector<AclGrantRecord>& records,
+            std::wstring& errorOut)
+        {
+            PACL origSacl = nullptr;
+            PSECURITY_DESCRIPTOR origSd = nullptr;
+            DWORD const getRc = GetNamedSecurityInfoW(
+                path.c_str(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+                nullptr, nullptr, nullptr, &origSacl, &origSd);
+            if (getRc != ERROR_SUCCESS)
+            {
+                errorOut = L"Reading mandatory integrity label failed for " + path + Win32Message(getRc);
+                return false;
+            }
+            struct SdGuard { PSECURITY_DESCRIPTOR ptr; ~SdGuard() { if (ptr) LocalFree(ptr); } } sdGuard{ origSd };
+
+            bool hadOrig = false;
+            std::vector<BYTE> origBytes;
+            if (origSacl != nullptr && origSacl->AceCount > 0 && origSacl->AclSize >= sizeof(ACL))
+            {
+                hadOrig = true;
+                origBytes.resize(origSacl->AclSize);
+                std::memcpy(origBytes.data(), origSacl, origSacl->AclSize);
+            }
+
+            DWORD const aclSize = static_cast<DWORD>(
+                sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) - sizeof(DWORD) + GetLengthSid(lowLabelSid));
+            std::vector<BYTE> saclBuf(aclSize, 0);
+            PACL lowSacl = reinterpret_cast<PACL>(saclBuf.data());
+            if (!InitializeAcl(lowSacl, aclSize, ACL_REVISION))
+            {
+                errorOut = L"Initializing Low-IL SACL failed" + Win32Message(GetLastError());
+                return false;
+            }
+            DWORD const inheritFlags = isDirectory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : 0;
+            if (!AddMandatoryAce(lowSacl, ACL_REVISION, inheritFlags, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, lowLabelSid))
+            {
+                errorOut = L"Adding Low-IL mandatory ACE failed" + Win32Message(GetLastError());
+                return false;
+            }
+            DWORD const setRc = SetNamedSecurityInfoW(
+                const_cast<LPWSTR>(path.c_str()),
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                nullptr, nullptr, nullptr, lowSacl);
+            if (setRc != ERROR_SUCCESS)
+            {
+                errorOut = L"Applying Low-IL mandatory label failed for " + path + Win32Message(setRc);
+                return false;
+            }
+
+            AclGrantRecord rec;
+            rec.path = path;
+            rec.labelModified = true;
+            rec.hadOrigSacl = hadOrig;
+            rec.origSaclBytes = std::move(origBytes);
+            records.push_back(std::move(rec));
+            return true;
+        }
+
+        bool QueryTokenTelemetry(
+            HANDLE processHandle,
+            std::uint32_t& integrityRidOut,
+            bool& isRestrictedOut,
+            bool& isAppContainerOut,
+            std::wstring& errorOut)
+        {
+            integrityRidOut = 0;
+            isRestrictedOut = false;
+            isAppContainerOut = false;
+
+            HANDLE rawToken = nullptr;
+            if (!OpenProcessToken(processHandle, TOKEN_QUERY, &rawToken))
+            {
+                errorOut = L"OpenProcessToken failed when inspecting child confinement" + Win32Message(GetLastError());
+                return false;
+            }
+            UniqueHandle token(rawToken);
+
+            isRestrictedOut = (IsTokenRestricted(token.value) != FALSE);
+
+            DWORD isAc = 0;
+            DWORD acLen = sizeof(isAc);
+            if (GetTokenInformation(token.value, TokenIsAppContainer, &isAc, sizeof(isAc), &acLen))
+            {
+                isAppContainerOut = (isAc != 0);
+            }
+
+            DWORD ilLen = 0;
+            GetTokenInformation(token.value, TokenIntegrityLevel, nullptr, 0, &ilLen);
+            if (ilLen > 0)
+            {
+                std::vector<BYTE> ilBuf(ilLen);
+                if (GetTokenInformation(token.value, TokenIntegrityLevel, ilBuf.data(), ilLen, &ilLen))
+                {
+                    auto const* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL const*>(ilBuf.data());
+                    if (tml->Label.Sid && IsValidSid(tml->Label.Sid))
+                    {
+                        UCHAR const count = *GetSidSubAuthorityCount(tml->Label.Sid);
+                        if (count > 0)
+                        {
+                            integrityRidOut = *GetSidSubAuthority(tml->Label.Sid, count - 1);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
         // Quote one argument for CommandLineToArgvW's parsing rules. The kernel
         // builds the whole command line, so a path containing a space must not
         // silently split into two arguments.
@@ -275,6 +765,17 @@ namespace mayasaba::kernel
         }
     }
 
+    char const* ConfinementModeText(ConfinementMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case ConfinementMode::None: return "None";
+        case ConfinementMode::AppContainer: return "AppContainer";
+        case ConfinementMode::RestrictedLowIntegrity: return "RestrictedLowIntegrity";
+        }
+        return "Unknown";
+    }
+
     char const* ErrorText(Error error) noexcept
     {
         switch (error)
@@ -292,6 +793,7 @@ namespace mayasaba::kernel
         case Error::Cancelled: return "cancelled";
         case Error::CaptureFailed: return "stream capture failed";
         case Error::UnsafeWorkingDirectory: return "unsafe working directory";
+        case Error::ConfinementSetupFailed: return "confinement setup failed";
         }
         return "unknown";
     }
@@ -355,11 +857,30 @@ namespace mayasaba::kernel
         // another thread while the loop samples.
         std::atomic<std::size_t> peakProcesses{ 0 };
         std::uint32_t resumePreviousSuspendCount{ 0 };
+        ConfinementMode confinementApplied{ ConfinementMode::None };
+        std::uint32_t effectiveIntegrityRid{ 0 };
+        bool isRestrictedToken{ false };
+        bool isAppContainer{ false };
+        ConfinementState confinement;
         bool completed{ false };
         Outcome result;
         StreamCapture out;
         StreamCapture err;
         std::thread stdinWriter;
+
+        void ReleaseResources() noexcept
+        {
+            // Ownership has to hold on every path, including a caller that drops the
+            // Process without waiting. Kill the job, then let the capture threads see
+            // EOF, then join them: releasing the pipe handles while a thread is still
+            // reading them is a use-after-close.
+            if (job) TerminateJobObject(job.value, 1);
+            if (process) WaitForSingleObject(process.value, 5000);
+            if (stdinWriter.joinable()) stdinWriter.join();
+            out.Join(std::chrono::milliseconds(1000));
+            err.Join(std::chrono::milliseconds(1000));
+            confinement.Cleanup();
+        }
     };
 
     Process::Process(Process&& other) noexcept : impl_(std::exchange(other.impl_, nullptr)) {}
@@ -368,7 +889,11 @@ namespace mayasaba::kernel
     {
         if (this != &other)
         {
-            delete impl_;
+            if (impl_)
+            {
+                impl_->ReleaseResources();
+                delete impl_;
+            }
             impl_ = std::exchange(other.impl_, nullptr);
         }
         return *this;
@@ -377,15 +902,7 @@ namespace mayasaba::kernel
     Process::~Process()
     {
         if (!impl_) return;
-        // Ownership has to hold on every path, including a caller that drops the
-        // Process without waiting. Kill the job, then let the capture threads see
-        // EOF, then join them: releasing the pipe handles while a thread is still
-        // reading them is a use-after-close.
-        if (impl_->job) TerminateJobObject(impl_->job.value, 1);
-        if (impl_->process) WaitForSingleObject(impl_->process.value, 5000);
-        if (impl_->stdinWriter.joinable()) impl_->stdinWriter.join();
-        impl_->out.Join(std::chrono::milliseconds(1000));
-        impl_->err.Join(std::chrono::milliseconds(1000));
+        impl_->ReleaseResources();
         delete impl_;
     }
 
@@ -529,8 +1046,16 @@ namespace mayasaba::kernel
         state.result.outputTruncated = state.out.truncated || state.err.truncated;
         state.result.peakTreeProcesses = state.peakProcesses.load(std::memory_order_acquire);
         state.result.resumePreviousSuspendCount = state.resumePreviousSuspendCount;
+        state.result.confinementApplied = state.confinementApplied;
+        state.result.effectiveIntegrityRid = state.effectiveIntegrityRid;
+        state.result.isRestrictedToken = state.isRestrictedToken;
+        state.result.isAppContainer = state.isAppContainer;
         state.result.elapsed = elapsed();
         state.result.processId = state.processId;
+
+        // Child and all job descendants are dead now; clean up ephemeral ACLs and
+        // AppContainer profile immediately rather than waiting for ~Process().
+        state.confinement.Cleanup();
 
         if (terminated)
         {
@@ -565,6 +1090,7 @@ namespace mayasaba::kernel
 
         auto fail = [&](Error error, std::wstring diagnostic)
         {
+            state->confinement.Cleanup();
             Outcome outcome;
             outcome.error = error;
             outcome.diagnostic = std::move(diagnostic);
@@ -577,6 +1103,12 @@ namespace mayasaba::kernel
             process.impl_ = state.release();
             return process;
         };
+
+        if (spec.requireConfinement && spec.confinementMode == ConfinementMode::None)
+        {
+            return fail(Error::ConfinementSetupFailed,
+                L"Unconfined launch refused: execution confinement is mandatory for this operation.");
+        }
 
         if (spec.applicationPath.empty())
             return fail(Error::EmptyApplicationPath, L"No application path was supplied.");
@@ -598,6 +1130,303 @@ namespace mayasaba::kernel
         {
             return fail(Error::ApplicationNotFound,
                 L"The application path does not name an existing file: " + spec.applicationPath);
+        }
+
+        // ---- OS-level confinement boundary setup -------------------------
+        std::wstring const localAppDataMayasaba = ResolveLocalAppDataMayasaba();
+        std::wstring canonicalProtectedRoot;
+        if (!spec.protectedCanonicalRoot.empty())
+        {
+            std::wstring err;
+            if (!InspectDirectoryNoReparse(spec.protectedCanonicalRoot, canonicalProtectedRoot, err))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Protected canonical project root inspection failed: " + err);
+            }
+        }
+
+        auto isProtectedPath = [&](std::wstring const& candidate) -> bool
+        {
+            if (candidate.empty()) return false;
+            if (!localAppDataMayasaba.empty() &&
+                (IsSubpathOrEqual(localAppDataMayasaba, candidate) ||
+                 IsSubpathOrEqual(candidate, localAppDataMayasaba)))
+            {
+                return true;
+            }
+            if (!canonicalProtectedRoot.empty() &&
+                (IsSubpathOrEqual(canonicalProtectedRoot, candidate) ||
+                 IsSubpathOrEqual(candidate, canonicalProtectedRoot)))
+            {
+                return true;
+            }
+            return false;
+        };
+
+        UniqueHandle restrictedToken;
+        SECURITY_CAPABILITIES securityCaps{};
+        std::vector<std::vector<BYTE>> capabilitySidBuffers;
+        std::vector<SID_AND_ATTRIBUTES> capabilityAttrs;
+        bool useSecurityCapabilities = false;
+
+        if (spec.confinementMode == ConfinementMode::AppContainer)
+        {
+            state->confinement.mode = ConfinementMode::AppContainer;
+            static std::atomic<std::uint64_t> s_acSeq{ 1 };
+            std::uint64_t const seq = s_acSeq.fetch_add(1, std::memory_order_relaxed);
+            wchar_t profileName[64]{};
+            swprintf_s(profileName, L"mayasaba.ac.%lu.%llu",
+                static_cast<unsigned long>(GetCurrentProcessId()),
+                static_cast<unsigned long long>(seq));
+
+            PSID acSid = nullptr;
+            HRESULT hr = CreateAppContainerProfile(
+                profileName,
+                L"Mayasaba Execution Sandbox",
+                L"Mayasaba ephemeral AppContainer confinement",
+                nullptr, 0, &acSid);
+            if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+            {
+                DeleteAppContainerProfile(profileName);
+                hr = CreateAppContainerProfile(
+                    profileName,
+                    L"Mayasaba Execution Sandbox",
+                    L"Mayasaba ephemeral AppContainer confinement",
+                    nullptr, 0, &acSid);
+            }
+            if (FAILED(hr) || !acSid)
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"CreateAppContainerProfile failed" + Win32Message(static_cast<DWORD>(hr)));
+            }
+            state->confinement.appContainerProfileName = profileName;
+            state->confinement.ownedSid = acSid;
+
+            std::vector<std::wstring> canonForbidden;
+            for (auto const& rawForb : spec.forbiddenPaths)
+            {
+                bool isDir = false;
+                std::wstring const canon = CanonicalizeExistingPath(rawForb, isDir);
+                if (!canon.empty()) canonForbidden.push_back(canon);
+            }
+
+            std::wstring aclErr;
+            for (auto const& rawRead : spec.allowedReadRoots)
+            {
+                bool isDir = false;
+                std::wstring const canon = CanonicalizeExistingPath(rawRead, isDir);
+                if (canon.empty())
+                    return fail(Error::ConfinementSetupFailed, L"Invalid or reparse-tainted allowedReadRoot: " + rawRead);
+                if (isProtectedPath(canon))
+                    return fail(Error::ConfinementSetupFailed, L"Refused ACL mutation on protected controller/project path: " + canon);
+                if (!ApplyDaclEntryForSid(canon, acSid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                        GRANT_ACCESS, isDir, state->confinement.aclRecords, aclErr))
+                {
+                    return fail(Error::ConfinementSetupFailed, aclErr);
+                }
+            }
+
+            for (auto const& rawWrite : spec.allowedWriteRoots)
+            {
+                bool isDir = false;
+                std::wstring const canon = CanonicalizeExistingPath(rawWrite, isDir);
+                if (canon.empty() || !isDir)
+                    return fail(Error::ConfinementSetupFailed, L"Invalid or non-directory allowedWriteRoot: " + rawWrite);
+                if (isProtectedPath(canon))
+                    return fail(Error::ConfinementSetupFailed, L"Refused write grant on protected canonical/controller path: " + canon);
+                if (!ApplyDaclEntryForSid(canon, acSid, FILE_ALL_ACCESS,
+                        GRANT_ACCESS, true, state->confinement.aclRecords, aclErr))
+                {
+                    return fail(Error::ConfinementSetupFailed, aclErr);
+                }
+            }
+
+            bool appIsDir = false;
+            std::wstring const canonApp = CanonicalizeExistingPath(spec.applicationPath, appIsDir);
+            if (!canonApp.empty() && !appIsDir && !IsSystemInstalledBinaryPath(canonApp) && !isProtectedPath(canonApp))
+            {
+                bool appForbidden = false;
+                for (auto const& f : canonForbidden)
+                {
+                    if (IsSubpathOrEqual(f, canonApp)) { appForbidden = true; break; }
+                }
+                if (!appForbidden)
+                {
+                    if (!ApplyDaclEntryForSid(canonApp, acSid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                            GRANT_ACCESS, false, state->confinement.aclRecords, aclErr))
+                    {
+                        return fail(Error::ConfinementSetupFailed, aclErr);
+                    }
+                }
+            }
+
+            for (auto const& rawForb : spec.forbiddenPaths)
+            {
+                bool isDir = false;
+                std::wstring const canon = CanonicalizeExistingPath(rawForb, isDir);
+                if (canon.empty()) continue;
+                // Never mutate ACLs on canonical project root or %LOCALAPPDATA%\Mayasaba.
+                if (isProtectedPath(canon)) continue;
+                if (!ApplyProtectedAppContainerDeny(canon, acSid, isDir, state->confinement.aclRecords, aclErr))
+                {
+                    return fail(Error::ConfinementSetupFailed, aclErr);
+                }
+            }
+
+            if (spec.allowNetwork)
+            {
+                for (WELL_KNOWN_SID_TYPE const capType : {
+                    WinCapabilityInternetClientSid,
+                    WinCapabilityPrivateNetworkClientServerSid })
+                {
+                    DWORD sidSize = SECURITY_MAX_SID_SIZE;
+                    std::vector<BYTE> buf(sidSize);
+                    if (!CreateWellKnownSid(capType, nullptr, buf.data(), &sidSize))
+                    {
+                        return fail(Error::ConfinementSetupFailed,
+                            L"Creating AppContainer network capability SID failed" + Win32Message(GetLastError()));
+                    }
+                    buf.resize(sidSize);
+                    capabilitySidBuffers.push_back(std::move(buf));
+                }
+                for (auto& buf : capabilitySidBuffers)
+                {
+                    SID_AND_ATTRIBUTES cap{};
+                    cap.Sid = buf.data();
+                    cap.Attributes = SE_GROUP_ENABLED;
+                    capabilityAttrs.push_back(cap);
+                }
+            }
+
+            securityCaps.AppContainerSid = acSid;
+            securityCaps.Capabilities = capabilityAttrs.empty() ? nullptr : capabilityAttrs.data();
+            securityCaps.CapabilityCount = static_cast<DWORD>(capabilityAttrs.size());
+            securityCaps.Reserved = 0;
+            useSecurityCapabilities = true;
+        }
+        else if (spec.confinementMode == ConfinementMode::RestrictedLowIntegrity)
+        {
+            state->confinement.mode = ConfinementMode::RestrictedLowIntegrity;
+
+            static std::atomic<std::uint64_t> s_restrictSeq{ 1 };
+            std::uint64_t const seq = s_restrictSeq.fetch_add(1, std::memory_order_relaxed);
+            SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+            PSID rawSandboxSid = nullptr;
+            if (!AllocateAndInitializeSid(
+                    &ntAuth,
+                    4,
+                    88,
+                    GetCurrentProcessId(),
+                    static_cast<DWORD>(seq >> 32),
+                    static_cast<DWORD>(seq & 0xFFFFFFFFu),
+                    0, 0, 0, 0,
+                    &rawSandboxSid))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Allocating restricted sandbox SID failed" + Win32Message(GetLastError()));
+            }
+            state->confinement.ownedSid = rawSandboxSid;
+
+            HANDLE rawSelfToken = nullptr;
+            if (!OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY,
+                    &rawSelfToken))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"OpenProcessToken failed when preparing restricted token" + Win32Message(GetLastError()));
+            }
+            UniqueHandle selfToken(rawSelfToken);
+
+            DWORD userBufLen = 0;
+            GetTokenInformation(selfToken.value, TokenUser, nullptr, 0, &userBufLen);
+            std::vector<BYTE> userBuf(userBufLen);
+            if (userBufLen == 0 || !GetTokenInformation(selfToken.value, TokenUser, userBuf.data(), userBufLen, &userBufLen))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Reading TokenUser failed when preparing restricted token" + Win32Message(GetLastError()));
+            }
+            PSID userSid = reinterpret_cast<TOKEN_USER const*>(userBuf.data())->User.Sid;
+
+            SID_AND_ATTRIBUTES restrictSids[2]{};
+            restrictSids[0].Sid = userSid;
+            restrictSids[0].Attributes = 0;
+            restrictSids[1].Sid = rawSandboxSid;
+            restrictSids[1].Attributes = 0;
+
+            HANDLE rawRestricted = nullptr;
+            if (!CreateRestrictedToken(
+                    selfToken.value,
+                    DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
+                    0, nullptr,
+                    0, nullptr,
+                    2, restrictSids,
+                    &rawRestricted))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"CreateRestrictedToken failed" + Win32Message(GetLastError()));
+            }
+            restrictedToken.reset(rawRestricted);
+
+            SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+            PSID rawLowSid = nullptr;
+            if (!AllocateAndInitializeSid(
+                    &mlAuth, 1, SECURITY_MANDATORY_LOW_RID,
+                    0, 0, 0, 0, 0, 0, 0, &rawLowSid))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Allocating Low Mandatory Integrity SID failed" + Win32Message(GetLastError()));
+            }
+            UniqueSid lowSid;
+            lowSid.sid = rawLowSid;
+
+            TOKEN_MANDATORY_LABEL tml{};
+            tml.Label.Attributes = SE_GROUP_INTEGRITY;
+            tml.Label.Sid = lowSid.sid;
+            if (!SetTokenInformation(restrictedToken.value, TokenIntegrityLevel, &tml, sizeof(tml)))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Setting Low Mandatory Integrity level on restricted token failed" + Win32Message(GetLastError()));
+            }
+
+            std::wstring aclErr;
+            for (auto const& rawWrite : spec.allowedWriteRoots)
+            {
+                bool isDir = false;
+                std::wstring const canon = CanonicalizeExistingPath(rawWrite, isDir);
+                if (canon.empty() || !isDir)
+                {
+                    return fail(Error::ConfinementSetupFailed,
+                        L"Invalid or non-directory allowedWriteRoot: " + rawWrite);
+                }
+                if (isProtectedPath(canon))
+                {
+                    return fail(Error::ConfinementSetupFailed,
+                        L"Refused write grant on protected canonical/controller path: " + canon);
+                }
+                if (!ApplyDaclEntryForSid(canon, rawSandboxSid, FILE_ALL_ACCESS,
+                        GRANT_ACCESS, true, state->confinement.aclRecords, aclErr))
+                {
+                    return fail(Error::ConfinementSetupFailed, aclErr);
+                }
+                if (!ApplyLowIntegrityLabel(canon, lowSid.sid, true, state->confinement.aclRecords, aclErr))
+                {
+                    return fail(Error::ConfinementSetupFailed, aclErr);
+                }
+            }
+
+            for (auto const& rawForb : spec.forbiddenPaths)
+            {
+                bool isDir = false;
+                std::wstring const canon = CanonicalizeExistingPath(rawForb, isDir);
+                if (canon.empty()) continue;
+                if (isProtectedPath(canon)) continue;
+                if (!ApplyDaclEntryForSid(canon, rawSandboxSid, FILE_ALL_ACCESS,
+                        DENY_ACCESS, isDir, state->confinement.aclRecords, aclErr))
+                {
+                    return fail(Error::ConfinementSetupFailed, aclErr);
+                }
+            }
         }
 
         SECURITY_ATTRIBUTES inheritable{};
@@ -650,19 +1479,20 @@ namespace mayasaba::kernel
             stdinHandle = childStdinRead.value;
         }
 
-        // ---- restricted handle inheritance -------------------------------
+        // ---- restricted handle inheritance & security capabilities --------
         //
         // Only these three handles cross into the child. `STARTUPINFOEX` with
         // PROC_THREAD_ATTRIBUTE_HANDLE_LIST is the restriction; setting
         // bInheritHandles alone would hand the child every inheritable handle in
         // the process, which on a WinUI process is a large and growing set.
         HANDLE const inherited[] = { stdinHandle, childStdoutWrite.value, childStderrWrite.value };
+        DWORD const attrCount = useSecurityCapabilities ? 2 : 1;
 
         SIZE_T attributeBytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
+        InitializeProcThreadAttributeList(nullptr, attrCount, 0, &attributeBytes);
         std::vector<unsigned char> attributeStorage(attributeBytes);
         auto* attributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-        if (!InitializeProcThreadAttributeList(attributeList, 1, 0, &attributeBytes))
+        if (!InitializeProcThreadAttributeList(attributeList, attrCount, 0, &attributeBytes))
             return fail(Error::AttributeListFailed, L"Initializing the attribute list failed" + Win32Message(GetLastError()));
 
         struct AttributeListCloser
@@ -675,6 +1505,16 @@ namespace mayasaba::kernel
                 const_cast<HANDLE*>(inherited), sizeof(inherited), nullptr, nullptr))
         {
             return fail(Error::AttributeListFailed, L"Restricting handle inheritance failed" + Win32Message(GetLastError()));
+        }
+
+        if (useSecurityCapabilities)
+        {
+            if (!UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    &securityCaps, sizeof(securityCaps), nullptr, nullptr))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Applying AppContainer SECURITY_CAPABILITIES failed" + Win32Message(GetLastError()));
+            }
         }
 
         // ---- job object --------------------------------------------------
@@ -695,6 +1535,25 @@ namespace mayasaba::kernel
         jobLimits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (!SetInformationJobObject(jobHandle, JobObjectExtendedLimitInformation, &jobLimits, sizeof(jobLimits)))
             return fail(Error::JobCreateFailed, L"Configuring the job object failed" + Win32Message(GetLastError()));
+
+        if (spec.confinementMode != ConfinementMode::None)
+        {
+            JOBOBJECT_BASIC_UI_RESTRICTIONS uiLimits{};
+            uiLimits.UIRestrictionsClass =
+                JOB_OBJECT_UILIMIT_HANDLES |
+                JOB_OBJECT_UILIMIT_READCLIPBOARD |
+                JOB_OBJECT_UILIMIT_WRITECLIPBOARD |
+                JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
+                JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+                JOB_OBJECT_UILIMIT_GLOBALATOMS |
+                JOB_OBJECT_UILIMIT_EXITWINDOWS |
+                JOB_OBJECT_UILIMIT_DESKTOP;
+            if (!SetInformationJobObject(jobHandle, JobObjectBasicUIRestrictions, &uiLimits, sizeof(uiLimits)))
+            {
+                return fail(Error::ConfinementSetupFailed,
+                    L"Configuring Job Object UI restrictions failed" + Win32Message(GetLastError()));
+            }
+        }
 
         // ---- command line and launch -------------------------------------
         std::wstring commandLine = QuoteArgument(spec.applicationPath);
@@ -717,10 +1576,29 @@ namespace mayasaba::kernel
         // process does not own.
         DWORD const flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
         std::wstring const directory = spec.workingDirectory;
-        if (!CreateProcessW(spec.applicationPath.c_str(), mutableCommandLine.data(), nullptr, nullptr,
+        BOOL created = FALSE;
+        if (spec.confinementMode == ConfinementMode::RestrictedLowIntegrity)
+        {
+            created = CreateProcessAsUserW(
+                restrictedToken.value,
+                spec.applicationPath.c_str(),
+                mutableCommandLine.data(),
+                nullptr, nullptr,
                 TRUE, flags, nullptr,
                 directory.empty() ? nullptr : directory.c_str(),
-                &startup.StartupInfo, &info))
+                &startup.StartupInfo, &info);
+        }
+        else
+        {
+            created = CreateProcessW(
+                spec.applicationPath.c_str(),
+                mutableCommandLine.data(),
+                nullptr, nullptr,
+                TRUE, flags, nullptr,
+                directory.empty() ? nullptr : directory.c_str(),
+                &startup.StartupInfo, &info);
+        }
+        if (!created)
         {
             return fail(Error::CreateProcessFailed,
                 L"Creating the process failed" + Win32Message(GetLastError()) + L" for " + spec.applicationPath);
@@ -753,6 +1631,47 @@ namespace mayasaba::kernel
         }
 
         state->job = std::move(job);
+
+        // ---- verify actual child token telemetry before resume -----------
+        {
+            std::wstring tokenErr;
+            if (!QueryTokenTelemetry(
+                    state->process.value,
+                    state->effectiveIntegrityRid,
+                    state->isRestrictedToken,
+                    state->isAppContainer,
+                    tokenErr))
+            {
+                TerminateJobObject(state->job.value, 1);
+                WaitForSingleObject(state->process.value, 5000);
+                childStdinWrite = UniqueHandle{};
+                childStdoutRead = UniqueHandle{};
+                childStderrRead = UniqueHandle{};
+                return fail(Error::ConfinementSetupFailed, tokenErr);
+            }
+            if (spec.confinementMode == ConfinementMode::AppContainer && !state->isAppContainer)
+            {
+                TerminateJobObject(state->job.value, 1);
+                WaitForSingleObject(state->process.value, 5000);
+                childStdinWrite = UniqueHandle{};
+                childStdoutRead = UniqueHandle{};
+                childStderrRead = UniqueHandle{};
+                return fail(Error::ConfinementSetupFailed,
+                    L"Launched process token did not verify as an AppContainer.");
+            }
+            if (spec.confinementMode == ConfinementMode::RestrictedLowIntegrity &&
+                (!state->isRestrictedToken || state->effectiveIntegrityRid != SECURITY_MANDATORY_LOW_RID))
+            {
+                TerminateJobObject(state->job.value, 1);
+                WaitForSingleObject(state->process.value, 5000);
+                childStdinWrite = UniqueHandle{};
+                childStdoutRead = UniqueHandle{};
+                childStderrRead = UniqueHandle{};
+                return fail(Error::ConfinementSetupFailed,
+                    L"Launched process token did not verify as Restricted + Low Mandatory Integrity.");
+            }
+            state->confinementApplied = spec.confinementMode;
+        }
 
         // ---- resume ------------------------------------------------------
         //

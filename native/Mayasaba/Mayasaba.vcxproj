@@ -131,6 +131,7 @@
     <ClInclude Include="AgentGateway.h" />
     <ClInclude Include="CliAdapters.h" />
     <ClInclude Include="TurnOrchestrator.h" />
+    <ClInclude Include="WorkflowCoordinator.h" />
     <ClInclude Include="PolicyEngine.h" />
     <ClInclude Include="WorkspaceManager.h" />
     <ClInclude Include="TaskDagEngine.h" />
@@ -165,6 +166,7 @@
     <ClCompile Include="AgentGateway.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="CliAdapters.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="TurnOrchestrator.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="WorkflowCoordinator.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="PolicyEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="WorkspaceManager.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="TaskDagEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

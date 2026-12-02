@@ -313,6 +313,48 @@ namespace mayasaba::policy
         return normCandidate.rfind(normRoot, 0) == 0 && normCandidate[normRoot.size()] == L'\\';
     }
 
+    PolicyDecision PolicyEngine::ValidateConfinementPolicy(
+        OperationProfile const& profile,
+        ActorKind actor,
+        MaterialAction action)
+    {
+        if (profile.profileId.empty())
+        {
+            return Deny(ErrorCode::PolicyDenied, RetryKind::AfterReconciliation,
+                "PROFILE_ID_EMPTY", "OperationProfile identity is empty; failing closed.");
+        }
+        if (profile.confinementMode == ConfinementMode::Unproven || !profile.confinementProven)
+        {
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_UNPROVEN", "Execution confinement profile is unproven; admission denied fail-closed.");
+        }
+        if (actor == ActorKind::Agent &&
+            (action == MaterialAction::ExecuteCommand || action == MaterialAction::WriteWorkspace ||
+             action == MaterialAction::ReadWorkspace))
+        {
+            if (profile.requireOsNetworkIsolation && profile.confinementMode != ConfinementMode::AppContainer)
+            {
+                return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                    "NETWORK_CONFINEMENT_UNPROVEN",
+                    "OS-level network isolation requires AppContainer without network capabilities; failing closed.");
+            }
+            if ((profile.confinementMode == ConfinementMode::RestrictedToken ||
+                 profile.confinementMode == ConfinementMode::RestrictedLowIntegrity) &&
+                profile.networkPolicy == NetworkPolicy::Denied)
+            {
+                return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                    "NETWORK_CONFINEMENT_UNPROVEN",
+                    "RestrictedToken/RestrictedLowIntegrity does not enforce OS-level network denial; AppContainer is required when network is denied.");
+            }
+        }
+        if (!IsAllowedAction(profile, action))
+        {
+            return Deny(ErrorCode::PolicyDenied, RetryKind::Never,
+                "ACTION_NOT_IN_PROFILE", "Requested material action is not permitted by the bound OperationProfile.");
+        }
+        return AllowDecision();
+    }
+
     PolicyDecision PolicyEngine::Evaluate(ActionRequest const& request, PolicyStateSnapshot const& state)
     {
         // 1. Fail closed on unknown enum values and missing identities.
@@ -393,20 +435,12 @@ namespace mayasaba::policy
                 "PROFILE_MISSING", "No OperationProfile is bound; failing closed.");
         }
         OperationProfile const& profile = *state.operationProfile;
-        if (profile.profileId.empty())
         {
-            return Deny(ErrorCode::PolicyDenied, RetryKind::AfterReconciliation,
-                "PROFILE_ID_EMPTY", "OperationProfile identity is empty; failing closed.");
-        }
-        if (profile.confinementMode == ConfinementMode::Unproven || !profile.confinementProven)
-        {
-            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
-                "CONFINEMENT_UNPROVEN", "Execution confinement profile is unproven; admission denied fail-closed.");
-        }
-        if (!IsAllowedAction(profile, request.action))
-        {
-            return Deny(ErrorCode::PolicyDenied, RetryKind::Never,
-                "ACTION_NOT_IN_PROFILE", "Requested material action is not permitted by the bound OperationProfile.");
+            PolicyDecision const confDecision = ValidateConfinementPolicy(profile, request.actor, request.action);
+            if (!confDecision.allowed)
+            {
+                return confDecision;
+            }
         }
 
         // 5. Controller-only publication boundary.

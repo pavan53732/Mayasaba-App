@@ -4,21 +4,6 @@
 #include "CouncilEngine.h"
 #include "Storage.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#if defined(__has_include)
-#if __has_include(<winsqlite3.h>)
-#include <winsqlite3.h>
-#define MAYASABA_HAVE_SYSTEM_WINSQLITE3 1
-#endif
-#endif
-#ifndef MAYASABA_HAVE_SYSTEM_WINSQLITE3
-#include "winsqlite3_compat.h"
-#endif
-#else
-#include <sqlite3.h>
-#endif
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -822,38 +807,6 @@ namespace mayasaba::council
             r.roles.roundNumber = r.roundNumber;
             return r;
         }
-
-        struct SqliteStmt
-        {
-            sqlite3_stmt* stmt{ nullptr };
-            ~SqliteStmt() { if (stmt) sqlite3_finalize(stmt); }
-            SqliteStmt() = default;
-            SqliteStmt(SqliteStmt const&) = delete;
-            SqliteStmt& operator=(SqliteStmt const&) = delete;
-        };
-
-        bool Prepare(sqlite3* db, char const* sql, SqliteStmt& out, std::string& errorEn)
-        {
-            if (sqlite3_prepare_v2(db, sql, -1, &out.stmt, nullptr) != SQLITE_OK)
-            {
-                errorEn = sqlite3_errmsg(db);
-                return false;
-            }
-            return true;
-        }
-
-        void BindText(sqlite3_stmt* stmt, int idx, std::string const& s)
-        {
-            sqlite3_bind_text(stmt, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
-        }
-
-        std::string ColText(sqlite3_stmt* stmt, int idx)
-        {
-            auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(stmt, idx));
-            int const bytes = sqlite3_column_bytes(stmt, idx);
-            if (!ptr || bytes <= 0) return {};
-            return std::string(ptr, static_cast<std::size_t>(bytes));
-        }
     }
 
     // ------------------------------------------------------------------
@@ -1085,109 +1038,76 @@ namespace mayasaba::council
     }
 
     // ------------------------------------------------------------------
-    // SqliteCouncilRepository
+    // SqliteCouncilRepository (delegates all durable state to Storage)
     // ------------------------------------------------------------------
 
     struct SqliteCouncilRepository::Impl
     {
-        sqlite3* db{ nullptr };
-        mutable std::mutex mutex;
+        mayasaba::Storage& storage;
 
-        explicit Impl(std::string const& dbPath)
+        explicit Impl(mayasaba::Storage& s)
+            : storage(s)
         {
-            if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK)
-            {
-                std::string const msg = db ? sqlite3_errmsg(db) : "Failed to open SQLite council DB.";
-                if (db) { sqlite3_close(db); db = nullptr; }
-                throw std::runtime_error(msg);
-            }
-            sqlite3_busy_timeout(db, 5000);
-            Exec("PRAGMA journal_mode=WAL;");
-            Exec(
-                "CREATE TABLE IF NOT EXISTS project_point_counters ("
-                "  project_id TEXT PRIMARY KEY,"
-                "  next_ordinal INTEGER NOT NULL"
-                ");"
-                "CREATE TABLE IF NOT EXISTS decision_points ("
-                "  decision_point_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  project_point_ordinal INTEGER NOT NULL,"
-                "  trigger_key TEXT NOT NULL,"
-                "  trigger_class INTEGER NOT NULL,"
-                "  normalized_subject TEXT NOT NULL,"
-                "  question_en TEXT NOT NULL,"
-                "  approved_epoch INTEGER NOT NULL,"
-                "  context_digest TEXT NOT NULL,"
-                "  affected_authority_ids_json TEXT NOT NULL,"
-                "  baseline_contract_digest TEXT NOT NULL,"
-                "  predecessor_decision_id TEXT NOT NULL,"
-                "  terminal INTEGER NOT NULL,"
-                "  terminal_outcome INTEGER NOT NULL,"
-                "  current_round_number INTEGER NOT NULL,"
-                "  round_ids_json TEXT NOT NULL,"
-                "  created_at_utc TEXT NOT NULL,"
-                "  UNIQUE(project_id, project_point_ordinal)"
-                ");"
-                "CREATE TABLE IF NOT EXISTS council_rounds ("
-                "  round_id TEXT PRIMARY KEY,"
-                "  decision_point_id TEXT NOT NULL,"
-                "  project_id TEXT NOT NULL,"
-                "  round_number INTEGER NOT NULL,"
-                "  phase INTEGER NOT NULL,"
-                "  external_outcome INTEGER NOT NULL,"
-                "  payload_json TEXT NOT NULL"
-                ");");
-        }
-
-        ~Impl()
-        {
-            if (db) sqlite3_close(db);
-        }
-
-        void Exec(char const* sql)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                std::string msg = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                throw std::runtime_error(msg);
-            }
-        }
-
-        bool BeginImmediate(std::string& errorEn)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                errorEn = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                return false;
-            }
-            return true;
-        }
-
-        bool Commit(std::string& errorEn)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                errorEn = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
-                return false;
-            }
-            return true;
-        }
-
-        void Rollback() noexcept
-        {
-            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
         }
     };
 
-    SqliteCouncilRepository::SqliteCouncilRepository(std::string const& dbPath)
-        : impl_(std::make_unique<Impl>(dbPath))
+    namespace
+    {
+        CouncilDecisionPointStorageRecord ToStoragePoint(DecisionPointRecord const& p)
+        {
+            CouncilDecisionPointStorageRecord s;
+            s.decisionPointId = p.decisionPointId;
+            s.projectId = p.projectId;
+            s.projectPointOrdinal = p.projectPointOrdinal;
+            s.triggerKey = p.triggerKey;
+            s.triggerClass = static_cast<int>(p.triggerClass);
+            s.normalizedSubject = p.normalizedSubject;
+            s.questionEn = p.questionEn;
+            s.approvedEpoch = p.approvedEpoch;
+            s.contextDigest = p.contextDigest;
+            s.affectedAuthorityIdsJson = SerializeStringArray(p.affectedAuthorityIds);
+            s.baselineContractDigest = p.baselineContractDigest;
+            s.predecessorDecisionId = p.predecessorDecisionId;
+            s.terminal = p.terminal;
+            s.terminalOutcome = static_cast<int>(p.terminalOutcome);
+            s.currentRoundNumber = p.currentRoundNumber;
+            s.roundIdsJson = SerializeStringArray(p.roundIds);
+            s.createdAtUtc = p.createdAtUtc;
+            return s;
+        }
+
+        DecisionPointRecord FromStoragePoint(CouncilDecisionPointStorageRecord const& s)
+        {
+            DecisionPointRecord p;
+            p.decisionPointId = s.decisionPointId;
+            p.projectId = s.projectId;
+            p.projectPointOrdinal = s.projectPointOrdinal;
+            p.triggerKey = s.triggerKey;
+            p.triggerClass = static_cast<TriggerClass>(s.triggerClass);
+            p.normalizedSubject = s.normalizedSubject;
+            p.questionEn = s.questionEn;
+            p.approvedEpoch = s.approvedEpoch;
+            p.contextDigest = s.contextDigest;
+            {
+                JsonCursor cur{ s.affectedAuthorityIdsJson, 0 };
+                p.affectedAuthorityIds = cur.ReadStringArray();
+            }
+            p.baselineContractDigest = s.baselineContractDigest;
+            p.predecessorDecisionId = s.predecessorDecisionId;
+            p.terminal = s.terminal;
+            p.terminalOutcome = static_cast<ExternalRoundOutcome>(s.terminalOutcome);
+            p.currentRoundNumber = s.currentRoundNumber;
+            {
+                JsonCursor cur{ s.roundIdsJson, 0 };
+                p.roundIds = cur.ReadStringArray();
+            }
+            p.createdAtUtc = s.createdAtUtc;
+            return p;
+        }
+    }
+
+    SqliteCouncilRepository::SqliteCouncilRepository(mayasaba::Storage& storage)
+        : impl_(std::make_unique<Impl>(storage))
     {
     }
 
@@ -1195,237 +1115,83 @@ namespace mayasaba::council
 
     std::uint64_t SqliteCouncilRepository::AllocateProjectPointOrdinal(std::string const& projectId)
     {
-        std::lock_guard lock(impl_->mutex);
-        std::string err;
-        if (!impl_->BeginImmediate(err)) throw std::runtime_error(err);
-
-        std::uint64_t current = 0;
-        {
-            SqliteStmt q;
-            if (!Prepare(impl_->db, "SELECT next_ordinal FROM project_point_counters WHERE project_id=?1;", q, err))
-            {
-                impl_->Rollback();
-                throw std::runtime_error(err);
-            }
-            BindText(q.stmt, 1, projectId);
-            if (sqlite3_step(q.stmt) == SQLITE_ROW)
-            {
-                current = static_cast<std::uint64_t>(sqlite3_column_int64(q.stmt, 0));
-            }
-        }
-
-        {
-            SqliteStmt up;
-            if (!Prepare(impl_->db,
-                "INSERT INTO project_point_counters (project_id, next_ordinal) VALUES (?1, ?2)"
-                " ON CONFLICT(project_id) DO UPDATE SET next_ordinal=excluded.next_ordinal;", up, err))
-            {
-                impl_->Rollback();
-                throw std::runtime_error(err);
-            }
-            BindText(up.stmt, 1, projectId);
-            sqlite3_bind_int64(up.stmt, 2, static_cast<sqlite3_int64>(current + 1));
-            if (sqlite3_step(up.stmt) != SQLITE_DONE)
-            {
-                err = sqlite3_errmsg(impl_->db);
-                impl_->Rollback();
-                throw std::runtime_error(err);
-            }
-        }
-
-        if (!impl_->Commit(err)) throw std::runtime_error(err);
-        return current;
+        return impl_->storage.AllocateCouncilPointOrdinal(projectId);
     }
 
     bool SqliteCouncilRepository::SaveDecisionPoint(DecisionPointRecord const& p, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO decision_points ("
-            "  decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class,"
-            "  normalized_subject, question_en, approved_epoch, context_digest,"
-            "  affected_authority_ids_json, baseline_contract_digest, predecessor_decision_id,"
-            "  terminal, terminal_outcome, current_round_number, round_ids_json, created_at_utc"
-            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
-            " ON CONFLICT(decision_point_id) DO UPDATE SET"
-            "  terminal=excluded.terminal, terminal_outcome=excluded.terminal_outcome,"
-            "  current_round_number=excluded.current_round_number, round_ids_json=excluded.round_ids_json;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-
-        BindText(stmt.stmt, 1, p.decisionPointId);
-        BindText(stmt.stmt, 2, p.projectId);
-        sqlite3_bind_int64(stmt.stmt, 3, static_cast<sqlite3_int64>(p.projectPointOrdinal));
-        BindText(stmt.stmt, 4, p.triggerKey);
-        sqlite3_bind_int(stmt.stmt, 5, static_cast<int>(p.triggerClass));
-        BindText(stmt.stmt, 6, p.normalizedSubject);
-        BindText(stmt.stmt, 7, p.questionEn);
-        sqlite3_bind_int64(stmt.stmt, 8, static_cast<sqlite3_int64>(p.approvedEpoch));
-        BindText(stmt.stmt, 9, p.contextDigest);
-        BindText(stmt.stmt, 10, SerializeStringArray(p.affectedAuthorityIds));
-        BindText(stmt.stmt, 11, p.baselineContractDigest);
-        BindText(stmt.stmt, 12, p.predecessorDecisionId);
-        sqlite3_bind_int(stmt.stmt, 13, p.terminal ? 1 : 0);
-        sqlite3_bind_int(stmt.stmt, 14, static_cast<int>(p.terminalOutcome));
-        sqlite3_bind_int(stmt.stmt, 15, static_cast<int>(p.currentRoundNumber));
-        BindText(stmt.stmt, 16, SerializeStringArray(p.roundIds));
-        BindText(stmt.stmt, 17, p.createdAtUtc);
-
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
-            return false;
+            impl_->storage.SaveCouncilDecisionPoint(ToStoragePoint(p));
+            return true;
         }
-        return impl_->Commit(errorEn);
-    }
-
-    namespace
-    {
-        DecisionPointRecord ReadPointRow(sqlite3_stmt* stmt)
+        catch (std::exception const& ex)
         {
-            DecisionPointRecord p;
-            p.decisionPointId = ColText(stmt, 0);
-            p.projectId = ColText(stmt, 1);
-            p.projectPointOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 2));
-            p.triggerKey = ColText(stmt, 3);
-            p.triggerClass = static_cast<TriggerClass>(sqlite3_column_int(stmt, 4));
-            p.normalizedSubject = ColText(stmt, 5);
-            p.questionEn = ColText(stmt, 6);
-            p.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 7));
-            p.contextDigest = ColText(stmt, 8);
-            {
-                std::string s = ColText(stmt, 9);
-                JsonCursor cur{ s, 0 };
-                p.affectedAuthorityIds = cur.ReadStringArray();
-            }
-            p.baselineContractDigest = ColText(stmt, 10);
-            p.predecessorDecisionId = ColText(stmt, 11);
-            p.terminal = sqlite3_column_int(stmt, 12) != 0;
-            p.terminalOutcome = static_cast<ExternalRoundOutcome>(sqlite3_column_int(stmt, 13));
-            p.currentRoundNumber = static_cast<std::uint32_t>(sqlite3_column_int(stmt, 14));
-            {
-                std::string s = ColText(stmt, 15);
-                JsonCursor cur{ s, 0 };
-                p.roundIds = cur.ReadStringArray();
-            }
-            p.createdAtUtc = ColText(stmt, 16);
-            return p;
+            errorEn = ex.what();
+            return false;
         }
     }
 
     std::optional<DecisionPointRecord> SqliteCouncilRepository::GetDecisionPoint(std::string const& decisionPointId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class,"
-            " normalized_subject, question_en, approved_epoch, context_digest,"
-            " affected_authority_ids_json, baseline_contract_digest, predecessor_decision_id,"
-            " terminal, terminal_outcome, current_round_number, round_ids_json, created_at_utc"
-            " FROM decision_points WHERE decision_point_id=?1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, decisionPointId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return ReadPointRow(stmt.stmt);
+        auto rec = impl_->storage.GetCouncilDecisionPoint(decisionPointId);
+        if (!rec.has_value()) return std::nullopt;
+        return FromStoragePoint(*rec);
     }
 
     std::optional<DecisionPointRecord> SqliteCouncilRepository::FindNonterminalByTriggerKey(std::string const& triggerKey) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class,"
-            " normalized_subject, question_en, approved_epoch, context_digest,"
-            " affected_authority_ids_json, baseline_contract_digest, predecessor_decision_id,"
-            " terminal, terminal_outcome, current_round_number, round_ids_json, created_at_utc"
-            " FROM decision_points WHERE trigger_key=?1 AND terminal=0 LIMIT 1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, triggerKey);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return ReadPointRow(stmt.stmt);
+        auto rec = impl_->storage.FindNonterminalCouncilDecisionPointByTriggerKey(triggerKey);
+        if (!rec.has_value()) return std::nullopt;
+        return FromStoragePoint(*rec);
     }
 
     std::vector<DecisionPointRecord> SqliteCouncilRepository::ListDecisionPoints(std::string const& projectId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class,"
-            " normalized_subject, question_en, approved_epoch, context_digest,"
-            " affected_authority_ids_json, baseline_contract_digest, predecessor_decision_id,"
-            " terminal, terminal_outcome, current_round_number, round_ids_json, created_at_utc"
-            " FROM decision_points WHERE project_id=?1 ORDER BY project_point_ordinal ASC;";
         std::vector<DecisionPointRecord> out;
-        if (!Prepare(impl_->db, sql, stmt, err)) return out;
-        BindText(stmt.stmt, 1, projectId);
-        while (sqlite3_step(stmt.stmt) == SQLITE_ROW)
+        for (auto const& rec : impl_->storage.ListCouncilDecisionPoints(projectId))
         {
-            out.push_back(ReadPointRow(stmt.stmt));
+            out.push_back(FromStoragePoint(rec));
         }
         return out;
     }
 
     bool SqliteCouncilRepository::SaveRound(CouncilRoundRecord const& r, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO council_rounds ("
-            "  round_id, decision_point_id, project_id, round_number, phase, external_outcome, payload_json"
-            ") VALUES (?1,?2,?3,?4,?5,?6,?7)"
-            " ON CONFLICT(round_id) DO UPDATE SET"
-            "  phase=excluded.phase, external_outcome=excluded.external_outcome, payload_json=excluded.payload_json;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-
-        BindText(stmt.stmt, 1, r.roundId);
-        BindText(stmt.stmt, 2, r.decisionPointId);
-        BindText(stmt.stmt, 3, r.projectId);
-        sqlite3_bind_int(stmt.stmt, 4, static_cast<int>(r.roundNumber));
-        sqlite3_bind_int(stmt.stmt, 5, static_cast<int>(r.phase));
-        sqlite3_bind_int(stmt.stmt, 6, static_cast<int>(r.externalOutcome));
-        BindText(stmt.stmt, 7, SerializeRound(r));
-
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            CouncilRoundStorageRecord s;
+            s.roundId = r.roundId;
+            s.decisionPointId = r.decisionPointId;
+            s.projectId = r.projectId;
+            s.roundNumber = r.roundNumber;
+            s.phase = static_cast<int>(r.phase);
+            s.externalOutcome = static_cast<int>(r.externalOutcome);
+            s.payloadJson = SerializeRound(r);
+            s.updatedAtUtc = r.updatedAtUtc;
+            impl_->storage.SaveCouncilRound(s);
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     std::optional<CouncilRoundRecord> SqliteCouncilRepository::GetRound(std::string const& roundId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql = "SELECT payload_json FROM council_rounds WHERE round_id=?1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, roundId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return DeserializeRound(ColText(stmt.stmt, 0));
+        auto rec = impl_->storage.GetCouncilRound(roundId);
+        if (!rec.has_value()) return std::nullopt;
+        return DeserializeRound(rec->payloadJson);
     }
 
     std::vector<CouncilRoundRecord> SqliteCouncilRepository::ListRoundsForPoint(std::string const& decisionPointId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql = "SELECT payload_json FROM council_rounds WHERE decision_point_id=?1 ORDER BY round_number ASC;";
         std::vector<CouncilRoundRecord> out;
-        if (!Prepare(impl_->db, sql, stmt, err)) return out;
-        BindText(stmt.stmt, 1, decisionPointId);
-        while (sqlite3_step(stmt.stmt) == SQLITE_ROW)
+        for (auto const& rec : impl_->storage.ListCouncilRoundsForPoint(decisionPointId))
         {
-            out.push_back(DeserializeRound(ColText(stmt.stmt, 0)));
+            out.push_back(DeserializeRound(rec.payloadJson));
         }
         return out;
     }

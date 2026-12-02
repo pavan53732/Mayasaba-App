@@ -13,6 +13,7 @@
 #include "ActionCenterPresenter.h"
 #include "AgentGateway.h"
 #include "TurnOrchestrator.h"
+#include "WorkflowCoordinator.h"
 #include "TimelineScrollPolicy.h"
 #include "UiTraceBudget.h"
 #include <array>
@@ -586,15 +587,24 @@ namespace winrt::Mayasaba::implementation
         std::vector<mayasaba::Contribution> historyCache_;
         std::vector<TurnTimelineBundle> turnBundles_;
         std::vector<mayasaba::AgentSessionRecord> sessionCache_;
+        std::vector<mayasaba::WorkflowRunRecord> workflowCache_;
+        std::vector<mayasaba::TaskRecord> taskCache_;
+        std::vector<mayasaba::ValidationVerdictStorageRecord> validationCache_;
+        std::vector<mayasaba::DeliverySummaryStorageRecord> deliveryCache_;
+        std::map<std::string, std::string> workflowIdByTaskId_;
         std::string renderedTurnSignature_;
         std::string ComputeTurnRenderSignature() const;
 
         std::unique_ptr<mayasaba::orchestrator::TurnOrchestrator> orchestrator_;
+        std::unique_ptr<mayasaba::orchestrator::WorkflowCoordinator> workflow_;
         mayasaba::SerialQueue orchestratorQueue_;
         bool startInFlight_{false};
         std::atomic<bool> turnRunInFlight_{false};
+        std::atomic<bool> workflowRunInFlight_{false};
         std::mutex testHookMutex_;
         std::string oneShotWithholdReceiptMatch_;
+
+        winrt::fire_and_forget HandleTimelineActionAsync(std::string actionId);
 
         winrt::fire_and_forget StartSessionsAsync(std::string projectId, uint64_t gen);
         winrt::fire_and_forget PauseSessionsAsync(std::string projectId, uint64_t gen);

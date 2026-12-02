@@ -1,7 +1,10 @@
 #include "CouncilEngine.h"
 #include "PlanSyncService.h"
 #include "RequirementDecisionService.h"
+#include "Storage.h"
 
+#include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -57,6 +60,25 @@ namespace
         }
     }
 
+    std::filesystem::path MakeTempTestDir(char const* tag)
+    {
+        auto dir = std::filesystem::temp_directory_path() /
+            (std::string("mayasaba-council-") + tag + "-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(dir);
+        return dir;
+    }
+
+    struct TempDirCleanup
+    {
+        std::filesystem::path dir;
+        ~TempDirCleanup()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+
     // ------------------------------------------------------------------
     // Test 1: Role rotation formula i = (d + r - 1) mod 3 & 6 directed critiques
     // ------------------------------------------------------------------
@@ -79,7 +101,10 @@ namespace
         auto r31 = CouncilEngine::ComputeRoles(3, 1);
         EXPECT(r31.chairProposer == Cli::Hermes);
 
-        InMemoryCouncilRepository repo;
+        auto tmp = MakeTempTestDir("m3-1");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteCouncilRepository repo(storage);
         CouncilEngine engine(repo);
 
         std::string const projId = "proj-council-1";
@@ -202,7 +227,10 @@ namespace
     // ------------------------------------------------------------------
     void TestFullCouncilLifecycleToConsensus()
     {
-        InMemoryCouncilRepository repo;
+        auto tmp = MakeTempTestDir("m3-2");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteCouncilRepository repo(storage);
         CouncilEngine engine(repo);
 
         std::string const projId = "proj-council-2";
@@ -447,7 +475,10 @@ namespace
         EXPECT(!CouncilEngine::ValidateCouncilEnglishProse("Dies ist ein deutscher Text."));
         EXPECT(!CouncilEngine::ValidateCouncilEnglishProse("这是一段中文测试文本。"));
 
-        InMemoryCouncilRepository repo;
+        auto tmp = MakeTempTestDir("m3-3");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteCouncilRepository repo(storage);
         CouncilEngine engine(repo);
 
         std::string const ctxDig = std::string(64, '0');
@@ -538,7 +569,10 @@ namespace
     // ------------------------------------------------------------------
     void TestRequirementDecisionAuthority()
     {
-        InMemoryRequirementDecisionRepository repo;
+        auto tmp = MakeTempTestDir("m3-4");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteRequirementDecisionRepository repo(storage);
         RequirementDecisionService service(repo);
 
         std::string const projId = "proj-dec-1";
@@ -642,11 +676,14 @@ namespace
     // ------------------------------------------------------------------
     void TestSixStepPlanSyncWorkflowAndBarrier()
     {
-        InMemoryRequirementDecisionRepository decRepo;
+        auto tmp = MakeTempTestDir("m3-5");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteRequirementDecisionRepository decRepo(storage);
         RequirementDecisionService decService(decRepo);
-        InMemoryCouncilRepository councilRepo;
+        SqliteCouncilRepository councilRepo(storage);
         CouncilEngine councilEngine(councilRepo);
-        InMemoryPlanSyncRepository syncRepo;
+        SqlitePlanSyncRepository syncRepo(storage);
         PlanSyncService syncService(syncRepo, decService, councilEngine);
 
         std::string const projId = "proj-sync-1";
@@ -819,6 +856,146 @@ namespace
         EXPECT(readinessFinal.readyForTaskLeases);
         EXPECT(readinessFinal.pendingOrMismatchedClis.empty());
     }
+
+    // ------------------------------------------------------------------
+    // Test 6: Storage reopen persistence & quarantine admission enforcement
+    // ------------------------------------------------------------------
+    void TestUnifiedStorageReopenAndQuarantine()
+    {
+        auto tmp = MakeTempTestDir("m3-6");
+        TempDirCleanup cleanup{ tmp };
+        auto const dbPath = tmp / "unified.db";
+        std::string const projId = "proj-unified-1";
+        std::string const ctxDig = std::string(64, '5');
+        std::string dpId;
+        std::string roundId;
+        std::string reqId;
+        std::string syncReqId;
+
+        {
+            Storage storage(dbPath);
+            storage.BindProject(projId, "Unified", "C:/Projects/Unified");
+
+            SqliteCouncilRepository cRepo(storage);
+            CouncilEngine cEngine(cRepo);
+            SqliteRequirementDecisionRepository rdRepo(storage);
+            RequirementDecisionService rdService(rdRepo);
+            SqlitePlanSyncRepository psRepo(storage);
+            PlanSyncService psService(psRepo, rdService, cEngine);
+
+            CreateDecisionPointRequest dpReq;
+            dpReq.projectId = projId;
+            dpReq.triggerClass = TriggerClass::LifecycleGate;
+            dpReq.normalizedSubject = "Unified store check";
+            dpReq.questionEn = "Does unified Storage persist council, decisions, and plan sync?";
+            dpReq.approvedEpoch = 1;
+            dpReq.contextDigest = ctxDig;
+            dpReq.baselineContractDigest = std::string(64, 'd');
+            auto dpRes = cEngine.CreateCouncilPoint(dpReq);
+            EXPECT(dpRes.ok);
+            dpId = dpRes.point->decisionPointId;
+            roundId = dpRes.initialRound->roundId;
+
+            auto propRes = rdService.ProposeRequirement(
+                projId, 1, ctxDig, "contrib-u1", "wr-u1",
+                "REQ-U1", "Storage must own all durable tables.", { "AC-1: Reopen restores records." }, "idem-u1");
+            EXPECT_OP(propRes);
+            reqId = propRes.value->requirementId;
+
+            EngineeringRequestInput erIn;
+            erIn.projectId = projId;
+            erIn.contributionId = "contrib-u1";
+            erIn.submissionId = "sub-u1";
+            erIn.requestText = "Verify unified Storage persistence.";
+            erIn.approvedEpoch = 1;
+            erIn.projectRootPath = "C:\\Projects\\Unified";
+            erIn.operationId = "op-u1";
+            erIn.idempotencyKey = "idem-er-u1";
+            erIn.contributionPersistedConfirmed = true;
+            erIn.projectOpen = true;
+            auto erRes = psService.InitiateEngineeringRequest(erIn);
+            EXPECT_OP(erRes);
+            syncReqId = erRes.value->requestId;
+        }
+
+        // Reopen Storage and verify all three repositories restore cleanly + quarantine blocks writes
+        {
+            Storage storage(dbPath);
+            SqliteCouncilRepository cRepo(storage);
+            CouncilEngine cEngine(cRepo);
+            SqliteRequirementDecisionRepository rdRepo(storage);
+            RequirementDecisionService rdService(rdRepo);
+            SqlitePlanSyncRepository psRepo(storage);
+            PlanSyncService psService(psRepo, rdService, cEngine);
+
+            auto dp = cRepo.GetDecisionPoint(dpId);
+            EXPECT(dp.has_value());
+            EXPECT(dp->normalizedSubject == "Unified store check");
+            EXPECT(cRepo.GetRound(roundId).has_value());
+
+            auto req = rdService.GetRequirement(reqId);
+            EXPECT(req.has_value());
+            EXPECT(req->title == "REQ-U1");
+
+            auto er = psService.GetRequest(syncReqId);
+            EXPECT(er.has_value());
+            EXPECT(er->requestContext.contextDigest.size() == 64);
+
+            // Quarantine the store via injected commit + rollback failure on a write
+            storage.SetForceCommitFailureForTesting(true);
+            storage.SetForceRollbackFailureForTesting(true);
+            bool threw = false;
+            try
+            {
+                storage.StageSubmission(projId, "sub-quarantine", "force quarantine");
+            }
+            catch (std::exception const&)
+            {
+                threw = true;
+            }
+            EXPECT(threw);
+            EXPECT(storage.IsQuarantinedForTesting());
+
+            // All 3 services must refuse writes when Storage is quarantined!
+            bool councilThrew = false;
+            try
+            {
+                CreateDecisionPointRequest dpReq2;
+                dpReq2.projectId = projId;
+                dpReq2.triggerClass = TriggerClass::MaterialScopeChange;
+                dpReq2.normalizedSubject = "Refused while quarantined";
+                dpReq2.questionEn = "Should this write be refused?";
+                dpReq2.approvedEpoch = 1;
+                dpReq2.contextDigest = ctxDig;
+                dpReq2.baselineContractDigest = std::string(64, 'e');
+                (void)cEngine.CreateCouncilPoint(dpReq2);
+            }
+            catch (std::exception const&)
+            {
+                councilThrew = true;
+            }
+            EXPECT(councilThrew);
+
+            auto rdBlocked = rdService.ProposeRequirement(
+                projId, 1, ctxDig, "contrib-u2", "wr-u2",
+                "REQ-U2", "Should be refused while quarantined.", { "AC" }, "idem-u2");
+            EXPECT(!rdBlocked.ok);
+
+            EngineeringRequestInput erBlockedIn;
+            erBlockedIn.projectId = projId;
+            erBlockedIn.contributionId = "contrib-u2";
+            erBlockedIn.submissionId = "sub-u2";
+            erBlockedIn.requestText = "Refused while quarantined.";
+            erBlockedIn.approvedEpoch = 1;
+            erBlockedIn.projectRootPath = "C:\\Projects\\Unified";
+            erBlockedIn.operationId = "op-u2";
+            erBlockedIn.idempotencyKey = "idem-er-u2";
+            erBlockedIn.contributionPersistedConfirmed = true;
+            erBlockedIn.projectOpen = true;
+            auto psBlocked = psService.InitiateEngineeringRequest(erBlockedIn);
+            EXPECT(!psBlocked.ok);
+        }
+    }
 }
 
 int main()
@@ -829,6 +1006,7 @@ int main()
     Run("M3-3", "English-only prose enforcement & hollow/ACK critique refusal", TestEnglishProseAndHollowRefusal);
     Run("M3-4", "Requirement & Binding Decision authority invariants", TestRequirementDecisionAuthority);
     Run("M3-5", "Six-step PlanSyncService & Synchronization Barrier (#8)", TestSixStepPlanSyncWorkflowAndBarrier);
+    Run("M3-6", "Unified Storage reopen persistence & quarantine admission refusal", TestUnifiedStorageReopenAndQuarantine);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

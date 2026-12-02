@@ -33,6 +33,12 @@ namespace mayasaba::adapters
         gateway::Cli cli{ gateway::Cli::Hermes };
         OperationProfile operationProfile{ OperationProfile::ChatReadOnly };
         bool workspaceWriteAuthorized{ false };
+        // OS-level confinement boundary; None is never admitted for agent profiles.
+        kernel::ConfinementMode confinementMode{ kernel::ConfinementMode::RestrictedLowIntegrity };
+        // When false, OS-level network denial is required (AppContainer only).
+        bool allowNetwork{ true };
+        std::vector<std::wstring> allowedReadRoots;
+        std::vector<std::wstring> forbiddenPaths;
         std::wstring executablePath;
         std::string expectedSha256;
         std::wstring projectRoot;
@@ -58,6 +64,10 @@ namespace mayasaba::adapters
         std::uint32_t processId{ 0 };
         std::size_t peakTreeProcesses{ 0 };
         std::chrono::milliseconds elapsed{ 0 };
+        kernel::ConfinementMode confinementApplied{ kernel::ConfinementMode::None };
+        std::uint32_t effectiveIntegrityRid{ 0 };
+        bool isRestrictedToken{ false };
+        bool isAppContainer{ false };
     };
 
     struct SessionAdmissionCheck
@@ -69,15 +79,17 @@ namespace mayasaba::adapters
 
     // Validates project root, execution directory containment (rejecting
     // FILE_ATTRIBUTE_REPARSE_POINT inside the execution target), pinned SHA-256
-    // identity, operation profile validity, and strict absence of forbidden
-    // bypass/model/provider flags.
+    // identity, operation profile validity, OS confinement boundary proof, and
+    // strict absence of forbidden bypass/model/provider flags.
     SessionAdmissionCheck VerifySessionAdmissionAndConfinement(
         gateway::Cli cli,
         std::wstring const& executablePath,
         std::string const& expectedSha256,
         std::wstring const& projectRoot,
         std::wstring const& executionDirectory,
-        OperationProfile profile = OperationProfile::ChatReadOnly);
+        OperationProfile profile = OperationProfile::ChatReadOnly,
+        kernel::ConfinementMode confinementMode = kernel::ConfinementMode::RestrictedLowIntegrity,
+        bool allowNetwork = true);
 
     // Builds the controller-issued CLI argument string (without shell interpolation
     // or model/provider overrides) and verifies it contains no forbidden switches.

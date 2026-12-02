@@ -26,9 +26,23 @@
 #include <cstdint>
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace mayasaba::kernel
 {
+    // OS-level access confinement mode enforced at process creation.
+    // `None` is strictly reserved for bounded non-mutating `--version` probes
+    // or explicit internal lifecycle tests; agent execution profiles MUST NOT
+    // run unconfined.
+    enum class ConfinementMode
+    {
+        None = 0,
+        AppContainer,
+        RestrictedLowIntegrity
+    };
+
+    char const* ConfinementModeText(ConfinementMode) noexcept;
+
     // Registered launch outcomes. `None` means the process was created, assigned
     // to its job and observed to exit; every other value names the stage that
     // failed, because "the launch failed" is not a usable diagnosis.
@@ -47,6 +61,7 @@ namespace mayasaba::kernel
         Cancelled,
         CaptureFailed,
         UnsafeWorkingDirectory,
+        ConfinementSetupFailed,
     };
 
     char const* ErrorText(Error) noexcept;
@@ -98,6 +113,20 @@ namespace mayasaba::kernel
         // missing, contains a reparse point, or escapes `confinedRootDirectory`.
         bool requireSafeWorkingDirectory{ false };
         std::wstring confinedRootDirectory;
+        // Canonical project root protected from any write grant or ACL mutation
+        // (distinct from `confinedRootDirectory` when running in disjoint staging).
+        std::wstring protectedCanonicalRoot;
+
+        // OS-level confinement settings.
+        ConfinementMode confinementMode{ ConfinementMode::None };
+        // When true, Launch() refuses ConfinementMode::None with ConfinementSetupFailed.
+        bool requireConfinement{ false };
+        std::vector<std::wstring> allowedReadRoots;
+        std::vector<std::wstring> allowedWriteRoots;
+        std::vector<std::wstring> forbiddenPaths;
+        // Network sockets are blocked by AppContainer (no internetClient capability)
+        // when allowNetwork == false.
+        bool allowNetwork{ false };
     };
 
     struct Outcome
@@ -136,6 +165,12 @@ namespace mayasaba::kernel
         // the source, and a claim about the source cannot fail when the flag is
         // removed.
         std::uint32_t resumePreviousSuspendCount{ 0 };
+        // Truthful OS confinement telemetry observed directly via GetTokenInformation
+        // / IsTokenRestricted on the running child process token.
+        ConfinementMode confinementApplied{ ConfinementMode::None };
+        std::uint32_t effectiveIntegrityRid{ 0 };
+        bool isRestrictedToken{ false };
+        bool isAppContainer{ false };
         std::string standardOutput;
         std::string standardError;
         std::chrono::milliseconds elapsed{ 0 };

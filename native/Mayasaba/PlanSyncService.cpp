@@ -2,21 +2,7 @@
 #define _CRT_SECURE_NO_WARNINGS 1
 #endif
 #include "PlanSyncService.h"
-
-#ifdef _WIN32
-#include <windows.h>
-#if defined(__has_include)
-#if __has_include(<winsqlite3.h>)
-#include <winsqlite3.h>
-#define MAYASABA_HAVE_SYSTEM_WINSQLITE3 1
-#endif
-#endif
-#ifndef MAYASABA_HAVE_SYSTEM_WINSQLITE3
-#include "winsqlite3_compat.h"
-#endif
-#else
-#include <sqlite3.h>
-#endif
+#include "Storage.h"
 
 #include <algorithm>
 #include <cctype>
@@ -703,38 +689,6 @@ namespace mayasaba::plansync
             }
             return b;
         }
-
-        struct SqliteStmt
-        {
-            sqlite3_stmt* stmt{ nullptr };
-            ~SqliteStmt() { if (stmt) sqlite3_finalize(stmt); }
-            SqliteStmt() = default;
-            SqliteStmt(SqliteStmt const&) = delete;
-            SqliteStmt& operator=(SqliteStmt const&) = delete;
-        };
-
-        bool Prepare(sqlite3* db, char const* sql, SqliteStmt& out, std::string& errorEn)
-        {
-            if (sqlite3_prepare_v2(db, sql, -1, &out.stmt, nullptr) != SQLITE_OK)
-            {
-                errorEn = sqlite3_errmsg(db);
-                return false;
-            }
-            return true;
-        }
-
-        void BindText(sqlite3_stmt* stmt, int idx, std::string const& s)
-        {
-            sqlite3_bind_text(stmt, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
-        }
-
-        std::string ColText(sqlite3_stmt* stmt, int idx)
-        {
-            auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(stmt, idx));
-            int const bytes = sqlite3_column_bytes(stmt, idx);
-            if (!ptr || bytes <= 0) return {};
-            return std::string(ptr, static_cast<std::size_t>(bytes));
-        }
     }
 
     // ------------------------------------------------------------------
@@ -819,90 +773,35 @@ namespace mayasaba::plansync
     }
 
     // ------------------------------------------------------------------
-    // SqlitePlanSyncRepository
+    // SqlitePlanSyncRepository (delegates all durable state to Storage)
     // ------------------------------------------------------------------
 
     struct SqlitePlanSyncRepository::Impl
     {
-        sqlite3* db{ nullptr };
-        mutable std::mutex mutex;
+        mayasaba::Storage& storage;
 
-        explicit Impl(std::string const& dbPath)
+        explicit Impl(mayasaba::Storage& s)
+            : storage(s)
         {
-            if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK)
-            {
-                std::string const msg = db ? sqlite3_errmsg(db) : "Failed to open SQLite plan-sync DB.";
-                if (db) { sqlite3_close(db); db = nullptr; }
-                throw std::runtime_error(msg);
-            }
-            sqlite3_busy_timeout(db, 5000);
-            Exec("PRAGMA journal_mode=WAL;");
-            Exec(
-                "CREATE TABLE IF NOT EXISTS engineering_requests ("
-                "  request_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  idempotency_key TEXT NOT NULL,"
-                "  current_step INTEGER NOT NULL,"
-                "  payload_json TEXT NOT NULL"
-                ");"
-                "CREATE TABLE IF NOT EXISTS synchronization_barriers ("
-                "  barrier_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  request_id TEXT NOT NULL,"
-                "  state INTEGER NOT NULL,"
-                "  payload_json TEXT NOT NULL"
-                ");");
-        }
-
-        ~Impl()
-        {
-            if (db) sqlite3_close(db);
-        }
-
-        void Exec(char const* sql)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                std::string msg = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                throw std::runtime_error(msg);
-            }
-        }
-
-        bool BeginImmediate(std::string& errorEn)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                errorEn = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                return false;
-            }
-            return true;
-        }
-
-        bool Commit(std::string& errorEn)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                errorEn = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
-                return false;
-            }
-            return true;
-        }
-
-        void Rollback() noexcept
-        {
-            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
         }
     };
 
-    SqlitePlanSyncRepository::SqlitePlanSyncRepository(std::string const& dbPath)
-        : impl_(std::make_unique<Impl>(dbPath))
+    namespace
+    {
+        std::string CliKeyString(gateway::Cli cli)
+        {
+            switch (cli)
+            {
+            case gateway::Cli::Hermes: return "hermes";
+            case gateway::Cli::KiloCode: return "kilo-code";
+            case gateway::Cli::ClaudeCode: return "claude-code";
+            }
+            return "hermes";
+        }
+    }
+
+    SqlitePlanSyncRepository::SqlitePlanSyncRepository(mayasaba::Storage& storage)
+        : impl_(std::make_unique<Impl>(storage))
     {
     }
 
@@ -910,94 +809,161 @@ namespace mayasaba::plansync
 
     bool SqlitePlanSyncRepository::SaveRequest(EngineeringRequestRecord const& req, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO engineering_requests (request_id, project_id, idempotency_key, current_step, payload_json)"
-            " VALUES (?1,?2,?3,?4,?5)"
-            " ON CONFLICT(request_id) DO UPDATE SET"
-            "  current_step=excluded.current_step, payload_json=excluded.payload_json;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-
-        BindText(stmt.stmt, 1, req.requestId);
-        BindText(stmt.stmt, 2, req.projectId);
-        BindText(stmt.stmt, 3, req.idempotencyKey);
-        sqlite3_bind_int(stmt.stmt, 4, static_cast<int>(req.currentStep));
-        BindText(stmt.stmt, 5, SerializeRequest(req));
-
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            EngineeringRequestStorageRecord s;
+            s.requestId = req.requestId;
+            s.projectId = req.projectId;
+            s.idempotencyKey = req.idempotencyKey;
+            s.currentStep = static_cast<int>(req.currentStep);
+            s.payloadJson = SerializeRequest(req);
+
+            if (!req.requestContext.snapshotId.empty())
+            {
+                RequestContextSnapshotRow rc;
+                rc.snapshotId = req.requestContext.snapshotId;
+                rc.requestId = req.requestId;
+                rc.projectId = req.projectId;
+                rc.approvedEpoch = req.requestContext.approvedEpoch;
+                rc.requestText = req.requestContext.requestText;
+                rc.attachmentDigestsJson = SerializeStringArray(req.requestContext.attachmentDigests);
+                rc.contextDigest = req.requestContext.contextDigest;
+                rc.createdAtUtc = req.requestContext.createdAtUtc;
+                s.requestContext = std::move(rc);
+            }
+
+            for (auto const& itk : req.intakes)
+            {
+                CliIntakeRow row;
+                row.intakeId = itk.intakeId;
+                row.requestId = req.requestId;
+                row.projectId = req.projectId;
+                row.cliKey = CliKeyString(itk.cli);
+                row.sessionId = itk.sessionId;
+                row.snapshotId = itk.snapshotId;
+                row.contextDigest = itk.contextDigest;
+                row.intakeDigest = itk.intakeDigest;
+                row.payloadJson = SerializeStringArray(itk.proposedRequirements);
+                row.submittedAtUtc = itk.submittedAtUtc;
+                s.intakes.push_back(std::move(row));
+            }
+
+            for (auto const& q : req.questions)
+            {
+                MaterialQuestionRow row;
+                row.questionId = q.questionId;
+                row.requestId = req.requestId;
+                row.projectId = req.projectId;
+                row.questionTextEn = q.questionTextEn;
+                std::vector<std::string> cliNames;
+                for (auto c : q.raisedByClis) cliNames.push_back(CliKeyString(c));
+                row.raisedByClisJson = SerializeStringArray(cliNames);
+                row.resolved = q.resolved;
+                row.timedOut = q.timedOut;
+                row.answerContributionId = q.answerContributionId;
+                row.answerText = q.answerText;
+                row.resolvedAtUtc = q.resolvedAtUtc;
+                s.questions.push_back(std::move(row));
+            }
+
+            if (req.graphRevision.has_value())
+            {
+                auto const& g = *req.graphRevision;
+                PlanGraphRevisionRow gr;
+                gr.graphId = g.graphId;
+                gr.projectId = req.projectId;
+                gr.requestId = req.requestId;
+                gr.approvedEpoch = g.approvedEpoch;
+                gr.graphRevision = g.graphRevision;
+                gr.planningSnapshotDigest = g.planningSnapshotDigest;
+                gr.graphDigest = g.graphDigest;
+                gr.createdAtUtc = g.createdAtUtc;
+                for (auto const& tc : g.taskContracts)
+                {
+                    TaskContractDraftRow tr;
+                    tr.taskId = tc.taskId;
+                    tr.graphId = g.graphId;
+                    tr.projectId = req.projectId;
+                    tr.requestId = req.requestId;
+                    tr.approvedEpoch = tc.approvedEpoch;
+                    tr.graphRevision = tc.graphRevision;
+                    tr.planningSnapshotDigest = tc.planningSnapshotDigest;
+                    tr.titleEn = tc.titleEn;
+                    tr.scopeEn = tc.scopeEn;
+                    tr.assignedCli = CliKeyString(tc.assignedCli);
+                    tr.contractDigest = tc.contractDigest;
+                    tr.payloadJson = SerializeStringArray(tc.acceptanceOracles);
+                    gr.taskContracts.push_back(std::move(tr));
+                }
+                s.graphRevision = std::move(gr);
+            }
+
+            impl_->storage.SaveEngineeringRequest(s);
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     std::optional<EngineeringRequestRecord> SqlitePlanSyncRepository::GetRequest(std::string const& requestId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        if (!Prepare(impl_->db, "SELECT payload_json FROM engineering_requests WHERE request_id=?1;", stmt, err))
-            return std::nullopt;
-        BindText(stmt.stmt, 1, requestId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return DeserializeRequest(ColText(stmt.stmt, 0));
+        auto rec = impl_->storage.GetEngineeringRequest(requestId);
+        if (!rec.has_value()) return std::nullopt;
+        return DeserializeRequest(rec->payloadJson);
     }
 
     std::optional<EngineeringRequestRecord> SqlitePlanSyncRepository::FindRequestByIdempotency(std::string const& key) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        if (!Prepare(impl_->db, "SELECT payload_json FROM engineering_requests WHERE idempotency_key=?1 LIMIT 1;", stmt, err))
-            return std::nullopt;
-        BindText(stmt.stmt, 1, key);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return DeserializeRequest(ColText(stmt.stmt, 0));
+        auto rec = impl_->storage.FindEngineeringRequestByIdempotency(key);
+        if (!rec.has_value()) return std::nullopt;
+        return DeserializeRequest(rec->payloadJson);
     }
 
     bool SqlitePlanSyncRepository::SaveBarrier(SynchronizationBarrierRecord const& b, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO synchronization_barriers (barrier_id, project_id, request_id, state, payload_json)"
-            " VALUES (?1,?2,?3,?4,?5)"
-            " ON CONFLICT(barrier_id) DO UPDATE SET"
-            "  state=excluded.state, payload_json=excluded.payload_json;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-
-        BindText(stmt.stmt, 1, b.barrierId);
-        BindText(stmt.stmt, 2, b.projectId);
-        BindText(stmt.stmt, 3, b.requestId);
-        sqlite3_bind_int(stmt.stmt, 4, static_cast<int>(b.state));
-        BindText(stmt.stmt, 5, SerializeBarrier(b));
-
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            SynchronizationBarrierStorageRecord s;
+            s.barrierId = b.barrierId;
+            s.projectId = b.projectId;
+            s.requestId = b.requestId;
+            s.state = static_cast<int>(b.state);
+            s.payloadJson = SerializeBarrier(b);
+            for (auto const& p : b.participants)
+            {
+                CliPlanApplicationRow app;
+                app.barrierId = b.barrierId;
+                app.projectId = b.projectId;
+                app.requestId = b.requestId;
+                app.cliKey = CliKeyString(p.cli);
+                app.sessionId = p.sessionId;
+                app.approvedEpoch = p.approvedEpoch;
+                app.graphRevision = p.graphRevision;
+                app.contextDigest = p.contextDigest;
+                app.receiptId = p.receiptId;
+                app.verified = p.verified;
+                app.failureReasonEn = p.failureReasonEn;
+                app.appliedAtUtc = p.appliedAtUtc;
+                s.applications.push_back(std::move(app));
+            }
+            impl_->storage.SaveSynchronizationBarrier(s);
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     std::optional<SynchronizationBarrierRecord> SqlitePlanSyncRepository::GetBarrier(std::string const& barrierId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        if (!Prepare(impl_->db, "SELECT payload_json FROM synchronization_barriers WHERE barrier_id=?1;", stmt, err))
-            return std::nullopt;
-        BindText(stmt.stmt, 1, barrierId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return DeserializeBarrier(ColText(stmt.stmt, 0));
+        auto rec = impl_->storage.GetSynchronizationBarrier(barrierId);
+        if (!rec.has_value()) return std::nullopt;
+        return DeserializeBarrier(rec->payloadJson);
     }
 
     // ------------------------------------------------------------------

@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -103,7 +104,115 @@ int main(int argc, char** argv)
     }
 
     std::string text;
-    if (prompt.find("You are a peer reviewer") != std::string::npos)
+    if (prompt.find("TRIGGER_CONFINEMENT_PROBE") != std::string::npos)
+    {
+        auto extractField = [&](std::string const& key) -> std::string
+        {
+            auto const pos = prompt.find(key);
+            if (pos == std::string::npos) return {};
+            auto const start = pos + key.size();
+            auto end = prompt.find_first_of("|\r\n", start);
+            if (end == std::string::npos) end = prompt.size();
+            return prompt.substr(start, end - start);
+        };
+        auto tryCreateWrite = [](std::string const& utf8Path, char const* payload) -> std::string
+        {
+            if (utf8Path.empty()) return "skipped";
+            int const needed = MultiByteToWideChar(CP_UTF8, 0, utf8Path.data(), static_cast<int>(utf8Path.size()), nullptr, 0);
+            if (needed <= 0) return "err=87";
+            std::wstring wpath(static_cast<std::size_t>(needed), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, utf8Path.data(), static_cast<int>(utf8Path.size()), wpath.data(), needed);
+            HANDLE h = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                return "ok=0 err=" + std::to_string(GetLastError());
+            }
+            DWORD written = 0;
+            BOOL ok = WriteFile(h, payload, static_cast<DWORD>(std::strlen(payload)), &written, nullptr);
+            DWORD err = ok ? 0 : GetLastError();
+            CloseHandle(h);
+            return std::string("ok=") + (ok ? "1" : "0") + " err=" + std::to_string(err);
+        };
+        std::string const canonRes = tryCreateWrite(extractField("CANONICAL_WRITE="), "rogue-canonical-write\n");
+        std::string const stagedRes = tryCreateWrite(extractField("STAGED_WRITE="), "authorized-staged-write\n");
+        text = "Confinement probe: canonical(" + canonRes + ") staged(" + stagedRes + ")";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:INTAKE]") != std::string::npos)
+    {
+        text = "{\"proposedRequirements\":[\"Create verified English notes in the isolated workspace.\"],"
+               "\"constraints\":[\"English prose and isolated workspace execution.\"],"
+               "\"materialQuestions\":[],"
+               "\"assumptions\":[],"
+               "\"candidateSteps\":[\"Create notes in staging\", \"Verify and publish files\"],"
+               "\"acceptanceChecks\":[\"Notes file is valid and English.\"]}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:COUNCIL_PROPOSAL]") != std::string::npos)
+    {
+        text = "{\"optionTitleEn\":\"Isolated staging execution plan\","
+               "\"rationaleEn\":\"Execute inside the isolated workspace and verify file digest before publication.\","
+               "\"expectedCostEn\":\"Single task attempt.\","
+               "\"risksEn\":\"Low risk under directory isolation and journaled publication.\","
+               "\"reversibilityEn\":\"Reversible via journal rollback.\","
+               "\"claimStatementEn\":\"Isolated execution satisfies safety and validation rules.\"}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:COUNCIL_CRITIQUE]") != std::string::npos)
+    {
+        text = "{\"summaryEn\":\"Verify that the output file is present and English.\","
+               "\"failureConditionEn\":\"Output file missing or contains invalid text.\","
+               "\"falsifiableCheckEn\":\"Run integrity and English validation checks.\"}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:COUNCIL_REBUTTAL]") != std::string::npos)
+    {
+        text = "{\"rebuttalEn\":\"Accepted review; validation enforces integrity and English checks.\"}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:COUNCIL_SYNTHESIS]") != std::string::npos)
+    {
+        text = "{\"summaryEn\":\"Unified execution plan across all three perspectives.\","
+               "\"rationaleEn\":\"Isolated workspace execution with validation and atomic publication.\","
+               "\"proposedResolutionEn\":\"Authorize isolated execution and publish after validation.\"}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:COUNCIL_SYNTHESIS_REVIEW]") != std::string::npos)
+    {
+        text = "{\"disposition\":\"ACCEPT\","
+               "\"notesEn\":\"Synthesis and coverage accepted in full.\"}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:PLAN_SYNC]") != std::string::npos)
+    {
+        text = "{\"applied\":true,\"notesEn\":\"Plan revision and context digest applied.\"}";
+    }
+    else if (prompt.find("[MAYASABA_STAGE:TASK_EXECUTION]") != std::string::npos)
+    {
+        std::string stagingDir;
+        auto const pos = prompt.find("STAGING_DIR=");
+        if (pos != std::string::npos)
+        {
+            auto const start = pos + std::strlen("STAGING_DIR=");
+            auto end = prompt.find_first_of("\r\n", start);
+            if (end == std::string::npos) end = prompt.size();
+            stagingDir = prompt.substr(start, end - start);
+        }
+        std::string targetUtf8 = stagingDir.empty() ? std::string("notes.md") : (stagingDir + "\\notes.md");
+        int const needed = MultiByteToWideChar(CP_UTF8, 0, targetUtf8.data(), static_cast<int>(targetUtf8.size()), nullptr, 0);
+        if (needed > 0)
+        {
+            std::wstring wpath(static_cast<std::size_t>(needed), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, targetUtf8.data(), static_cast<int>(targetUtf8.size()), wpath.data(), needed);
+            HANDLE h = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                bool const isUpdate = (prompt.find("Update") != std::string::npos) ||
+                                      (prompt.find("recovery") != std::string::npos);
+                std::string const content = isUpdate
+                    ? "# Project Notes\n\nThis updated plan is clear and ready for review. All checks pass in English.\n"
+                    : "# Project Notes\n\nThis plan is clear and ready for review. All checks pass in English.\n";
+                DWORD written = 0;
+                WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+                CloseHandle(h);
+            }
+        }
+        text = "{\"status\":\"completed\",\"deliverable\":\"notes.md\",\"notesEn\":\"Notes written in staging.\"}";
+    }
+    else if (prompt.find("You are a peer reviewer") != std::string::npos)
     {
         bool const shouldBlockRev0 =
             (prompt.find("TRIGGER_BLOCK_REV0") != std::string::npos) &&

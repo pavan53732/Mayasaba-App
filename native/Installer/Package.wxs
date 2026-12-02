@@ -125,7 +125,7 @@
     <Launch Condition="Installed OR (WIN_EDITION_ID ~&lt;&lt; &quot;Core&quot; OR WIN_EDITION_ID ~= &quot;Professional&quot; OR WIN_EDITION_ID ~= &quot;ProfessionalN&quot; OR WIN_EDITION_ID ~= &quot;Education&quot; OR WIN_EDITION_ID ~= &quot;EducationN&quot; OR WIN_EDITION_ID ~= &quot;Enterprise&quot; OR WIN_EDITION_ID ~= &quot;EnterpriseN&quot;)"
             Message="Mayasaba requires Windows 11 25H2 Home, Pro, Education, or Enterprise desktop edition. The detected edition is outside the supported matrix." />
 
-    <Launch Condition="(MAYASABA_AUTO_UPDATE = &quot;0&quot;) AND (MAYASABA_SIGNED_ACTIVATION_REQUIRED = &quot;1&quot;) AND (NOT MAYASABA_ALLOW_UNVERIFIED_UPDATE)"
+    <Launch Condition="(MAYASABA_AUTO_UPDATE = &quot;0&quot;) AND (MAYASABA_SIGNED_ACTIVATION_REQUIRED = &quot;1&quot;) AND (MAYASABA_UPDATE_POLICY = &quot;ExplicitSignedActivationOnly&quot;) AND (NOT MAYASABA_ALLOW_UNVERIFIED_UPDATE)"
             Message="Mayasaba prohibits autonomous or unverified updates. Updates require explicit user approval and signed MSI activation." />
 
     <Launch Condition="Installed OR (NOT WIX_UPGRADE_DETECTED) OR (UILevel &gt; 2) OR (MAYASABA_EXPLICIT_UPDATE_APPROVED = &quot;1&quot;)"

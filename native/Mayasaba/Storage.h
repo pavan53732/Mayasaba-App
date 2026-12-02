@@ -409,6 +409,21 @@ namespace mayasaba
         std::uint64_t recordVersion{1};
         std::string createdAtUtc;
         std::string updatedAtUtc;
+        std::string workRequestId;
+        std::string snapshotDigest;
+        std::string dependenciesJson{"[]"};
+        std::string readScopeJson{"[]"};
+        std::string writeScopeJson{"[]"};
+        std::string forbiddenPathsJson{"[]"};
+        std::string allowedCapabilitiesJson{"[]"};
+        std::string blockingCriteriaJson{"[]"};
+        bool writeCapable{true};
+        std::uint64_t maxActiveDurationMs{3600000ULL};
+        std::uint64_t attemptSequence{0};
+        std::string activeAttemptId;
+        std::string activeLeaseId;
+        std::uint64_t minimumValidFencingVersion{1};
+        std::string lastErrorEn;
     };
 
     struct LeaseRecord
@@ -425,6 +440,406 @@ namespace mayasaba
         std::uint64_t consumedActiveMs{0};
         std::string createdAtUtc;
         std::string updatedAtUtc;
+        std::uint64_t recordVersion{1};
+        std::uint64_t renewCount{0};
+        bool fenced{false};
+        std::uint64_t issuedAtActiveMs{0};
+        std::uint64_t expiresAtActiveMs{0};
+        std::uint64_t maxExpiresAtActiveMs{0};
+        std::string lastErrorEn;
+    };
+
+    // ------------------------------------------------------------------
+    // Schema v7: Unified Durable State (Council, Requirements/Decisions,
+    // PlanSync, Fencing, Holds, Handoff #9, WorkflowRuns, Workspaces,
+    // Evidence, Validation/Repair, PublicationJournal, DeliverySummary)
+    // ------------------------------------------------------------------
+
+    struct FencingWatermarkRecord
+    {
+        std::string scopeKey;
+        std::string projectId;
+        std::string taskId;
+        std::uint64_t minValidFencingVersion{1};
+        std::uint64_t nextFencingVersion{1};
+        std::string updatedAtUtc;
+    };
+
+    struct SchedulingHoldRecord
+    {
+        std::string holdId;
+        std::string projectId;
+        std::string holdKind;
+        std::string ownerId;
+        bool active{true};
+        std::string reasonEn;
+        std::string createdAtUtc;
+        std::string releasedAtUtc;
+    };
+
+    struct HandoffStorageRecord
+    {
+        std::string handoffId;
+        std::string idempotencyKey;
+        std::string requestDigest;
+        std::string projectId;
+        std::string cliKey;
+        std::string sourceSessionId;
+        std::string successorSessionId;
+        std::string rejectedSuccessorsJson{"[]"};
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string snapshotDigest;
+        std::string affectedOperationsJson{"[]"};
+        std::string state{"ABSENT"};
+        std::string resumeTargetPhase{"FENCING_SOURCE"};
+        bool holdActive{false};
+        std::uint64_t recordVersion{0};
+        std::uint64_t startedAtActiveMs{0};
+        std::uint64_t deadlineActiveMs{0};
+        bool sourceLeasesFenced{false};
+        std::uint64_t sourceFenceFloor{0};
+        bool sourceRetiredByGateway{false};
+        bool sourceEffectsCeased{false};
+        bool successorProbed{false};
+        bool contextAndBarrierApplied{false};
+        std::string blockedErrorCode;
+        std::string blockedMessageEn;
+        std::string updatedAtUtc;
+    };
+
+    struct WorkflowRunRecord
+    {
+        std::string workflowId;
+        std::string projectId;
+        std::string contributionId;
+        std::string submissionId;
+        std::string requestId;
+        std::string workKind;
+        std::string phase;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string contextDigest;
+        bool active{true};
+        std::string blockedReasonEn;
+        std::string updatedAtUtc;
+    };
+
+    struct TaskWorkspaceStorageRecord
+    {
+        std::string workspaceId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::string canonicalProjectRoot;
+        std::string stagingRoot;
+        std::string allowedWriteScopeJson{"[]"};
+        std::string forbiddenPathsJson{"[]"};
+        std::string baselineJson{"{}"};
+        bool active{false};
+        std::string updatedAtUtc;
+    };
+
+    struct EvidenceManifestStorageRecord
+    {
+        std::string manifestId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::uint64_t fencingVersion{0};
+        std::string manifestDigest;
+        std::string payloadJson;
+        std::string createdAtUtc;
+    };
+
+    struct ValidationVerdictStorageRecord
+    {
+        std::string matrixId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::string workKind;
+        std::string state{"PENDING"};
+        bool allBlockingPassed{false};
+        std::string manifestDigest;
+        std::string payloadJson;
+        std::string createdAtUtc;
+    };
+
+    struct RepairAttemptStorageRecord
+    {
+        std::string repairId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::uint64_t attemptNumber{0};
+        std::string state{"DIAGNOSED"};
+        std::string failureSignature;
+        std::string payloadJson;
+        std::string createdAtUtc;
+    };
+
+    struct PublicationJournalStorageRecord
+    {
+        std::string publicationId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::uint64_t fencingVersion{0};
+        std::string state{"INTENDED"};
+        std::string journalDirectory;
+        std::string payloadJson;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct DeliverySummaryStorageRecord
+    {
+        std::string summaryId;
+        std::string publicationId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::string disposition{"FAILED"};
+        std::string cardTitleEn;
+        std::string summaryEn;
+        std::string payloadJson;
+        std::string createdAtUtc;
+    };
+
+    struct CouncilDecisionPointStorageRecord
+    {
+        std::string decisionPointId;
+        std::string projectId;
+        std::uint64_t projectPointOrdinal{0};
+        std::string triggerKey;
+        int triggerClass{0};
+        std::string normalizedSubject;
+        std::string questionEn;
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string affectedAuthorityIdsJson{"[]"};
+        std::string baselineContractDigest;
+        std::string predecessorDecisionId;
+        bool terminal{false};
+        int terminalOutcome{0};
+        std::uint32_t currentRoundNumber{1};
+        std::string roundIdsJson{"[]"};
+        std::string createdAtUtc;
+    };
+
+    struct CouncilRoundStorageRecord
+    {
+        std::string roundId;
+        std::string decisionPointId;
+        std::string projectId;
+        std::uint32_t roundNumber{1};
+        int phase{0};
+        int externalOutcome{0};
+        std::string payloadJson;
+        std::string updatedAtUtc;
+    };
+
+    struct RequirementStorageRecord
+    {
+        std::string requirementId;
+        std::string projectId;
+        std::uint64_t version{1};
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string sourceContributionId;
+        std::string sourceWorkRequestId;
+        std::string title;
+        std::string statement;
+        std::string acceptanceCriteriaJson{"[]"};
+        std::string linkedDecisionIdsJson{"[]"};
+        std::string status{"PROPOSED"};
+        std::string predecessorRequirementId;
+        std::string approvalId;
+        std::string recordDigest;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct DecisionStorageRecord
+    {
+        std::string decisionId;
+        std::string projectId;
+        std::string decisionPointId;
+        std::string sourceRoundId;
+        std::string sourceOutcome;
+        std::uint64_t version{1};
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string question;
+        std::string resolution;
+        std::string rationale;
+        std::string alternativesJson{"[]"};
+        std::string rejectedAlternativesJson{"[]"};
+        std::string residualRisksJson{"[]"};
+        std::string claimIdsJson{"[]"};
+        std::string positionIdsJson{"[]"};
+        std::string evidenceIdsJson{"[]"};
+        std::string synthesisId;
+        std::string synthesisDigest;
+        std::string evaluationMatrixDigest;
+        std::string authorityCommandId;
+        std::string userApprovalId;
+        std::string disposition{"OPEN"};
+        std::string affectedRequirementIdsJson{"[]"};
+        std::string affectedContractIdsJson{"[]"};
+        std::string affectedTaskIdsJson{"[]"};
+        std::string predecessorDecisionId;
+        bool quarantined{false};
+        std::string quarantineReasonEn;
+        std::string schemaVersion{"1.0.0"};
+        std::string recordDigest;
+        std::string createdAtUtc;
+    };
+
+    struct DecisionValidityStorageRecord
+    {
+        std::string assessmentId;
+        std::string projectId;
+        std::string decisionId;
+        std::uint64_t evaluatedEpoch{0};
+        bool valid{false};
+        bool staleEvidence{false};
+        bool requirementConflict{false};
+        bool quarantined{false};
+        std::string invalidatedEvidenceIdsJson{"[]"};
+        std::string affectedTaskIdsJson{"[]"};
+        std::string summaryEn;
+        std::string assessedAtUtc;
+    };
+
+    struct WorkRequestStorageRecord
+    {
+        std::string workRequestId;
+        std::string projectId;
+        std::string contributionId;
+        std::string operationId;
+        std::string idempotencyKey;
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string normalizedScope;
+        std::string requirementIdsJson{"[]"};
+        std::string decisionIdsJson{"[]"};
+        std::string status{"REQUESTED"};
+        std::string authorizationCommandId;
+        std::string policyRuleId;
+        std::string blockReasonEn;
+        std::string recordDigest;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct RequestContextSnapshotRow
+    {
+        std::string snapshotId;
+        std::string requestId;
+        std::string projectId;
+        std::uint64_t approvedEpoch{0};
+        std::string requestText;
+        std::string attachmentDigestsJson{"[]"};
+        std::string contextDigest;
+        std::string createdAtUtc;
+    };
+
+    struct CliIntakeRow
+    {
+        std::string intakeId;
+        std::string requestId;
+        std::string projectId;
+        std::string cliKey;
+        std::string sessionId;
+        std::string snapshotId;
+        std::string contextDigest;
+        std::string intakeDigest;
+        std::string payloadJson;
+        std::string submittedAtUtc;
+    };
+
+    struct MaterialQuestionRow
+    {
+        std::string questionId;
+        std::string requestId;
+        std::string projectId;
+        std::string questionTextEn;
+        std::string raisedByClisJson{"[]"};
+        bool resolved{false};
+        bool timedOut{false};
+        std::string answerContributionId;
+        std::string answerText;
+        std::string resolvedAtUtc;
+    };
+
+    struct TaskContractDraftRow
+    {
+        std::string taskId;
+        std::string graphId;
+        std::string projectId;
+        std::string requestId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string planningSnapshotDigest;
+        std::string titleEn;
+        std::string scopeEn;
+        std::string assignedCli;
+        std::string contractDigest;
+        std::string payloadJson;
+    };
+
+    struct PlanGraphRevisionRow
+    {
+        std::string graphId;
+        std::string projectId;
+        std::string requestId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string planningSnapshotDigest;
+        std::string graphDigest;
+        std::string createdAtUtc;
+        std::vector<TaskContractDraftRow> taskContracts;
+    };
+
+    struct EngineeringRequestStorageRecord
+    {
+        std::string requestId;
+        std::string projectId;
+        std::string idempotencyKey;
+        int currentStep{1};
+        std::string payloadJson;
+        std::optional<RequestContextSnapshotRow> requestContext;
+        std::vector<CliIntakeRow> intakes;
+        std::vector<MaterialQuestionRow> questions;
+        std::optional<PlanGraphRevisionRow> graphRevision;
+    };
+
+    struct CliPlanApplicationRow
+    {
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey;
+        std::string sessionId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string contextDigest;
+        std::string receiptId;
+        bool verified{false};
+        std::string failureReasonEn;
+        std::string appliedAtUtc;
+    };
+
+    struct SynchronizationBarrierStorageRecord
+    {
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        int state{0};
+        std::string payloadJson;
+        std::vector<CliPlanApplicationRow> applications;
     };
 
     struct BackupVerificationResult
@@ -1092,13 +1507,106 @@ namespace mayasaba
             std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
 
         // ------------------------------------------------------------------
-        // Schema v6: Tasks/Leases, Quiescent Closure, Epoch & Backup Verification
+        // Schema v6/v7: Tasks/Leases, Quiescent Closure, Epoch & Backup Verification
         // ------------------------------------------------------------------
         void UpsertTask(TaskRecord const& task);
+        std::optional<TaskRecord> GetTask(std::string const& taskId);
         std::vector<TaskRecord> LoadTasks(std::string const& projectId);
         void UpsertLease(LeaseRecord const& lease);
+        std::optional<LeaseRecord> GetLease(std::string const& leaseId);
         std::vector<LeaseRecord> LoadLeases(std::string const& projectId);
         void SetProjectApprovedEpoch(std::string const& projectId, std::uint64_t approvedEpoch);
+
+        // ------------------------------------------------------------------
+        // Schema v7: Fencing Watermarks, Scheduling Holds, Handoffs (#9),
+        // Workflow Runs, Task Workspaces, Evidence, Validation/Repair,
+        // Publication Journals & Delivery Summaries
+        // ------------------------------------------------------------------
+        static std::string TaskFencingScopeKey(std::string const& projectId, std::string const& taskId);
+        FencingWatermarkRecord UpsertFencingWatermark(FencingWatermarkRecord const& watermark);
+        std::optional<FencingWatermarkRecord> GetFencingWatermark(std::string const& scopeKey);
+        std::vector<FencingWatermarkRecord> LoadFencingWatermarks(std::string const& projectId);
+        std::uint64_t AllocateFencingVersion(std::string const& scopeKey,
+                                             std::string const& projectId,
+                                             std::string const& taskId = "");
+        bool ValidateFencingVersion(std::string const& scopeKey,
+                                    std::uint64_t fencingVersion,
+                                    std::string* reasonEn = nullptr);
+        bool ValidateTaskFencingVersion(std::string const& projectId,
+                                        std::string const& taskId,
+                                        std::uint64_t fencingVersion,
+                                        std::string* reasonEn = nullptr);
+
+        void UpsertSchedulingHold(SchedulingHoldRecord const& hold);
+        std::optional<SchedulingHoldRecord> GetSchedulingHold(std::string const& holdId);
+        std::vector<SchedulingHoldRecord> LoadSchedulingHolds(std::string const& projectId, bool activeOnly = false);
+        bool ReleaseSchedulingHold(std::string const& holdId, std::string const& reasonEn = "");
+
+        void UpsertHandoff(HandoffStorageRecord const& handoff);
+        std::optional<HandoffStorageRecord> GetHandoff(std::string const& handoffId);
+        std::optional<HandoffStorageRecord> FindHandoffByIdempotency(std::string const& idempotencyKey);
+        std::vector<HandoffStorageRecord> LoadHandoffs(std::string const& projectId);
+
+        void UpsertWorkflowRun(WorkflowRunRecord const& run);
+        std::optional<WorkflowRunRecord> GetWorkflowRun(std::string const& workflowId);
+        std::vector<WorkflowRunRecord> LoadWorkflowRuns(std::string const& projectId, bool activeOnly = false);
+
+        void UpsertTaskWorkspace(TaskWorkspaceStorageRecord const& workspace);
+        std::optional<TaskWorkspaceStorageRecord> GetTaskWorkspace(std::string const& workspaceId);
+        std::vector<TaskWorkspaceStorageRecord> LoadTaskWorkspaces(std::string const& projectId);
+
+        void SaveEvidenceManifest(EvidenceManifestStorageRecord const& manifest);
+        std::optional<EvidenceManifestStorageRecord> GetEvidenceManifest(std::string const& manifestId);
+        std::vector<EvidenceManifestStorageRecord> LoadEvidenceManifests(std::string const& projectId, std::string const& taskId = "");
+
+        void SaveValidationVerdict(ValidationVerdictStorageRecord const& verdict);
+        std::optional<ValidationVerdictStorageRecord> GetValidationVerdict(std::string const& matrixId);
+        std::vector<ValidationVerdictStorageRecord> LoadValidationVerdicts(std::string const& projectId, std::string const& taskId = "");
+
+        void SaveRepairAttempt(RepairAttemptStorageRecord const& attempt);
+        std::vector<RepairAttemptStorageRecord> LoadRepairAttempts(std::string const& projectId, std::string const& taskId = "");
+
+        void UpsertPublicationJournal(PublicationJournalStorageRecord const& journal);
+        std::optional<PublicationJournalStorageRecord> GetPublicationJournal(std::string const& publicationId);
+        std::vector<PublicationJournalStorageRecord> LoadPublicationJournals(std::string const& projectId);
+        std::vector<PublicationJournalStorageRecord> LoadUnreconciledPublicationJournals(std::string const& projectId = "");
+
+        void SaveDeliverySummary(DeliverySummaryStorageRecord const& summary);
+        std::optional<DeliverySummaryStorageRecord> GetDeliverySummary(std::string const& summaryId);
+        std::vector<DeliverySummaryStorageRecord> LoadDeliverySummaries(std::string const& projectId, std::string const& taskId = "");
+
+        // ------------------------------------------------------------------
+        // Schema v7: Unified Council, Requirements/Decisions/WorkRequests & PlanSync
+        // ------------------------------------------------------------------
+        std::uint64_t AllocateCouncilPointOrdinal(std::string const& projectId);
+        void SaveCouncilDecisionPoint(CouncilDecisionPointStorageRecord const& point);
+        std::optional<CouncilDecisionPointStorageRecord> GetCouncilDecisionPoint(std::string const& decisionPointId);
+        std::optional<CouncilDecisionPointStorageRecord> FindNonterminalCouncilDecisionPointByTriggerKey(std::string const& triggerKey);
+        std::vector<CouncilDecisionPointStorageRecord> ListCouncilDecisionPoints(std::string const& projectId);
+        void SaveCouncilRound(CouncilRoundStorageRecord const& round);
+        std::optional<CouncilRoundStorageRecord> GetCouncilRound(std::string const& roundId);
+        std::vector<CouncilRoundStorageRecord> ListCouncilRoundsForPoint(std::string const& decisionPointId);
+
+        void SaveRequirement(RequirementStorageRecord const& record);
+        std::optional<RequirementStorageRecord> GetRequirement(std::string const& requirementId);
+        std::vector<RequirementStorageRecord> ListRequirements(std::string const& projectId);
+        void SaveDecision(DecisionStorageRecord const& record);
+        std::optional<DecisionStorageRecord> GetDecision(std::string const& decisionId);
+        std::vector<DecisionStorageRecord> ListDecisions(std::string const& projectId);
+        bool SetDecisionQuarantine(std::string const& decisionId, bool quarantined, std::string const& reasonEn);
+        void SaveDecisionValidityAssessment(DecisionValidityStorageRecord const& assessment);
+        std::vector<DecisionValidityStorageRecord> ListDecisionValidityAssessments(std::string const& decisionId);
+        void SaveWorkRequest(WorkRequestStorageRecord const& record);
+        std::optional<WorkRequestStorageRecord> GetWorkRequest(std::string const& workRequestId);
+        std::vector<WorkRequestStorageRecord> ListWorkRequests(std::string const& projectId);
+        std::optional<std::pair<std::string, std::string>> FindRequirementDecisionIdempotency(std::string const& key);
+        void SaveRequirementDecisionIdempotency(std::string const& key, std::string const& payloadDigest, std::string const& resultRecordId);
+
+        void SaveEngineeringRequest(EngineeringRequestStorageRecord const& req);
+        std::optional<EngineeringRequestStorageRecord> GetEngineeringRequest(std::string const& requestId);
+        std::optional<EngineeringRequestStorageRecord> FindEngineeringRequestByIdempotency(std::string const& key);
+        void SaveSynchronizationBarrier(SynchronizationBarrierStorageRecord const& barrier);
+        std::optional<SynchronizationBarrierStorageRecord> GetSynchronizationBarrier(std::string const& barrierId);
 
         ProjectClosureCheck CanCloseProject(std::string const& projectId);
         ProjectClosureOutcome CloseProject(std::string const& projectId, int expectedVersion,
@@ -1111,7 +1619,7 @@ namespace mayasaba
                                                        std::filesystem::path const& verifyTempDir);
         static BackupVerificationResult VerifyAndRestoreBackup(std::filesystem::path const& backupDbPath,
                                                                std::filesystem::path const& restoreTargetPath);
-        static int SchemaVersion() noexcept { return 6; }
+        static int SchemaVersion() noexcept { return 7; }
 
 
         // Testing hooks for race and concurrency verification

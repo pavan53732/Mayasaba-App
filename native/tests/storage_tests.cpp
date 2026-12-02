@@ -9469,6 +9469,434 @@ fs::remove(bigManaged);
 
             CASES_END();
         }
+
+        // 118. Schema v7 migration from empty & v6 stores (PRAGMA user_version=7)
+        {
+            CASES_BEGIN("118. Schema v7 migration from empty & v6 stores");
+            EXPECT(mayasaba::Storage::SchemaVersion() == 7);
+
+            // Empty store initializes directly to user_version=7 with all v7 tables
+            auto freshDb = folder / "case118_fresh_v7.db";
+            {
+                mayasaba::Storage store(freshDb);
+                EXPECT(store.SchemaVersion() == 7);
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(freshDb.wstring().c_str(), &raw) == SQLITE_OK);
+                sqlite3_stmt* st = nullptr;
+                EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
+                EXPECT(sqlite3_step(st) == SQLITE_ROW);
+                EXPECT(sqlite3_column_int(st, 0) == 7);
+                sqlite3_finalize(st);
+
+                for (char const* tbl : {
+                    "council_point_counters", "council_decision_points", "council_trigger_dedups", "council_rounds",
+                    "requirements", "decisions", "decision_validity_assessments", "work_requests", "rd_idempotency",
+                    "engineering_requests", "request_context_snapshots", "cli_intakes", "material_questions",
+                    "plan_graph_revisions", "task_contract_drafts", "synchronization_barriers", "cli_plan_applications",
+                    "fencing_watermarks", "scheduling_holds", "handoffs", "workflow_runs", "task_workspaces",
+                    "evidence_manifests", "validation_verdicts", "repair_attempts", "publication_journals", "delivery_summaries"
+                })
+                {
+                    std::string sql = std::string("SELECT name FROM sqlite_master WHERE type='table' AND name='") + tbl + "';";
+                    sqlite3_stmt* qt = nullptr;
+                    EXPECT(sqlite3_prepare_v2(raw, sql.c_str(), -1, &qt, nullptr) == SQLITE_OK);
+                    EXPECT(sqlite3_step(qt) == SQLITE_ROW);
+                    sqlite3_finalize(qt);
+                }
+                sqlite3_close(raw);
+            }
+
+            // Simulate a v6 store (legacy tasks/leases shape + user_version=6) and verify lossless migration to v7
+            auto v6Db = folder / "case118_v6_to_v7.db";
+            {
+                mayasaba::Storage seed(v6Db);
+                seed.BindProject("proj-v6", "V6 Project", "C:/Projects/V6");
+                seed.SaveDraft("proj-v6", "preserved v6 draft");
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(v6Db.wstring().c_str(), &raw) == SQLITE_OK);
+                char const* const downgradeToV6 =
+                    "DROP TABLE tasks; DROP TABLE leases; "
+                    "DROP TABLE council_point_counters; DROP TABLE council_decision_points; "
+                    "DROP TABLE council_trigger_dedups; DROP TABLE council_rounds; "
+                    "DROP TABLE requirements; DROP TABLE decisions; "
+                    "DROP TABLE decision_validity_assessments; DROP TABLE work_requests; DROP TABLE rd_idempotency; "
+                    "DROP TABLE engineering_requests; DROP TABLE request_context_snapshots; DROP TABLE cli_intakes; "
+                    "DROP TABLE material_questions; DROP TABLE plan_graph_revisions; DROP TABLE task_contract_drafts; "
+                    "DROP TABLE synchronization_barriers; DROP TABLE cli_plan_applications; "
+                    "DROP TABLE fencing_watermarks; DROP TABLE scheduling_holds; DROP TABLE handoffs; "
+                    "DROP TABLE workflow_runs; DROP TABLE task_workspaces; DROP TABLE evidence_manifests; "
+                    "DROP TABLE validation_verdicts; DROP TABLE repair_attempts; "
+                    "DROP TABLE publication_journals; DROP TABLE delivery_summaries; "
+                    "CREATE TABLE tasks(task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), "
+                    "  approved_epoch INTEGER NOT NULL DEFAULT 0, graph_revision INTEGER NOT NULL DEFAULT 0, "
+                    "  task_contract_digest TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'PROPOSED', "
+                    "  assigned_cli TEXT NOT NULL DEFAULT '', record_version INTEGER NOT NULL DEFAULT 1, "
+                    "  created_at_utc TEXT NOT NULL DEFAULT '', updated_at_utc TEXT NOT NULL DEFAULT ''); "
+                    "INSERT INTO tasks(task_id, project_id, approved_epoch, graph_revision, state, assigned_cli) "
+                    "  VALUES('task-v6-1', 'proj-v6', 2, 1, 'READY', 'hermes'); "
+                    "CREATE TABLE leases(lease_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), "
+                    "  task_id TEXT NOT NULL REFERENCES tasks(task_id), attempt_id TEXT NOT NULL, cli_key TEXT NOT NULL, "
+                    "  session_id TEXT NOT NULL DEFAULT '', approved_epoch INTEGER NOT NULL DEFAULT 0, "
+                    "  fencing_version INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'RELEASED', "
+                    "  consumed_active_ms INTEGER NOT NULL DEFAULT 0, created_at_utc TEXT NOT NULL DEFAULT '', "
+                    "  updated_at_utc TEXT NOT NULL DEFAULT ''); "
+                    "PRAGMA user_version=6;";
+                EXPECT(sqlite3_exec(raw, downgradeToV6, nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+            {
+                mayasaba::Storage migrated(v6Db);
+                auto p = migrated.Project("proj-v6");
+                EXPECT(p.has_value());
+                EXPECT(p->draft == "preserved v6 draft");
+                auto tasks = migrated.LoadTasks("proj-v6");
+                EXPECT(tasks.size() == 1);
+                EXPECT(tasks[0].taskId == "task-v6-1");
+                EXPECT(tasks[0].minimumValidFencingVersion == 1);
+                EXPECT(tasks[0].writeCapable);
+                EXPECT(fs::exists(v6Db.wstring() + L".pre_migration.bak"));
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(v6Db.wstring().c_str(), &raw) == SQLITE_OK);
+                sqlite3_stmt* st = nullptr;
+                EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
+                EXPECT(sqlite3_step(st) == SQLITE_ROW);
+                EXPECT(sqlite3_column_int(st, 0) == 7);
+                sqlite3_finalize(st);
+                sqlite3_close(raw);
+            }
+            CASES_END();
+        }
+
+        // 119. Schema v7 durable persistence & mid-work crash/restart recovery
+        {
+            CASES_BEGIN("119. Schema v7 durable persistence, fencing & crash recovery");
+            auto v7Db = folder / "case119_v7_recovery.db";
+            std::string const projId = "proj-119";
+            {
+                mayasaba::Storage store(v7Db);
+                store.BindProject(projId, "Case 119 V7", "C:/Projects/Case119");
+
+                // 1. Running task + active lease + fencing watermark
+                auto const fenceScope = mayasaba::Storage::TaskFencingScopeKey(projId, "task-run-1");
+                auto const f1 = store.AllocateFencingVersion(fenceScope, projId, "task-run-1");
+                EXPECT(f1 == 1);
+                EXPECT(store.ValidateTaskFencingVersion(projId, "task-run-1", 1));
+
+                mayasaba::TaskRecord tRun;
+                tRun.taskId = "task-run-1";
+                tRun.projectId = projId;
+                tRun.approvedEpoch = 1;
+                tRun.graphRevision = 1;
+                tRun.taskContractDigest = std::string(64, 'a');
+                tRun.state = "RUNNING";
+                tRun.assignedCli = "hermes";
+                tRun.workRequestId = "wr-1";
+                tRun.writeScopeJson = "[\"src/\"]";
+                tRun.activeAttemptId = "att-1";
+                tRun.activeLeaseId = "lease-run-1";
+                tRun.minimumValidFencingVersion = 1;
+                store.UpsertTask(tRun);
+
+                mayasaba::LeaseRecord lRun;
+                lRun.leaseId = "lease-run-1";
+                lRun.projectId = projId;
+                lRun.taskId = "task-run-1";
+                lRun.attemptId = "att-1";
+                lRun.cliKey = "hermes";
+                lRun.sessionId = "sess-h1";
+                lRun.approvedEpoch = 1;
+                lRun.fencingVersion = 1;
+                lRun.state = "ACTIVE";
+                store.UpsertLease(lRun);
+
+                // 2. Verifying task + revoking lease
+                mayasaba::TaskRecord tVer;
+                tVer.taskId = "task-ver-2";
+                tVer.projectId = projId;
+                tVer.approvedEpoch = 1;
+                tVer.graphRevision = 1;
+                tVer.state = "VERIFYING";
+                tVer.assignedCli = "kilo-code";
+                tVer.minimumValidFencingVersion = 2;
+                store.UpsertTask(tVer);
+
+                mayasaba::LeaseRecord lRev;
+                lRev.leaseId = "lease-rev-2";
+                lRev.projectId = projId;
+                lRev.taskId = "task-ver-2";
+                lRev.attemptId = "att-2";
+                lRev.cliKey = "kilo-code";
+                lRev.sessionId = "sess-k1";
+                lRev.approvedEpoch = 1;
+                lRev.fencingVersion = 2;
+                lRev.state = "REVOKING";
+                store.UpsertLease(lRev);
+
+                // 3. Non-terminal handoff #9
+                mayasaba::HandoffStorageRecord ho;
+                ho.handoffId = "handoff-119";
+                ho.idempotencyKey = "idem-ho-119";
+                ho.requestDigest = std::string(64, 'b');
+                ho.projectId = projId;
+                ho.cliKey = "hermes";
+                ho.sourceSessionId = "sess-h1";
+                ho.approvedEpoch = 1;
+                ho.graphRevision = 1;
+                ho.snapshotDigest = std::string(64, 'c');
+                ho.state = "SYNCHRONIZING";
+                ho.resumeTargetPhase = "SYNCHRONIZING";
+                ho.holdActive = false; // deliberately test recovery restores hold_active=1
+                ho.recordVersion = 3;
+                ho.sourceFenceFloor = 1;
+                store.UpsertHandoff(ho);
+
+                // 4. Active workflow_run
+                mayasaba::WorkflowRunRecord wf;
+                wf.workflowId = "wf-119";
+                wf.projectId = projId;
+                wf.contributionId = "contrib-119";
+                wf.submissionId = "sub-119";
+                wf.requestId = "req-119";
+                wf.workKind = "SOFTWARE_CODE";
+                wf.phase = "EXECUTING";
+                wf.approvedEpoch = 1;
+                wf.graphRevision = 1;
+                wf.contextDigest = std::string(64, 'd');
+                wf.active = true;
+                store.UpsertWorkflowRun(wf);
+
+                // 5. Task workspace, evidence manifest, validation verdict, repair attempt,
+                //    COMMITTING publication journal, and delivery summary
+                mayasaba::TaskWorkspaceStorageRecord ws;
+                ws.workspaceId = "ws-119";
+                ws.projectId = projId;
+                ws.taskId = "task-run-1";
+                ws.attemptId = "att-1";
+                ws.canonicalProjectRoot = "C:\\Projects\\Case119";
+                ws.stagingRoot = "C:\\Staging\\ws-119";
+                ws.allowedWriteScopeJson = "[\"src/\"]";
+                ws.active = true;
+                store.UpsertTaskWorkspace(ws);
+
+                mayasaba::EvidenceManifestStorageRecord em;
+                em.manifestId = "em-119";
+                em.projectId = projId;
+                em.taskId = "task-run-1";
+                em.attemptId = "att-1";
+                em.fencingVersion = 1;
+                em.manifestDigest = std::string(64, 'e');
+                em.payloadJson = "{\"artifacts\":[\"a.cpp\"]}";
+                store.SaveEvidenceManifest(em);
+
+                mayasaba::ValidationVerdictStorageRecord vv;
+                vv.matrixId = "vv-119";
+                vv.projectId = projId;
+                vv.taskId = "task-run-1";
+                vv.attemptId = "att-1";
+                vv.workKind = "SOFTWARE_CODE";
+                vv.state = "PASS";
+                vv.allBlockingPassed = true;
+                vv.manifestDigest = em.manifestDigest;
+                vv.payloadJson = "{\"verdict\":\"PASS\"}";
+                store.SaveValidationVerdict(vv);
+
+                mayasaba::RepairAttemptStorageRecord ra;
+                ra.repairId = "ra-119";
+                ra.projectId = projId;
+                ra.taskId = "task-run-1";
+                ra.attemptId = "att-1";
+                ra.attemptNumber = 1;
+                ra.state = "SUCCEEDED";
+                ra.failureSignature = "sig-1";
+                ra.payloadJson = "{\"hypothesis\":\"fix include\"}";
+                store.SaveRepairAttempt(ra);
+
+                mayasaba::PublicationJournalStorageRecord pj;
+                pj.publicationId = "pub-119";
+                pj.projectId = projId;
+                pj.taskId = "task-run-1";
+                pj.attemptId = "att-1";
+                pj.fencingVersion = 1;
+                pj.state = "COMMITTING";
+                pj.journalDirectory = "C:\\Staging\\pub-119";
+                pj.payloadJson = "{\"state\":\"COMMITTING\"}";
+                store.UpsertPublicationJournal(pj);
+
+                mayasaba::DeliverySummaryStorageRecord ds;
+                ds.summaryId = "sum-119";
+                ds.publicationId = "pub-119";
+                ds.projectId = projId;
+                ds.taskId = "task-run-1";
+                ds.attemptId = "att-1";
+                ds.disposition = "INTERRUPTED_UNKNOWN";
+                ds.cardTitleEn = "Publication interrupted";
+                ds.summaryEn = "Recover interrupted publication before resuming.";
+                ds.payloadJson = "{\"disposition\":\"INTERRUPTED_UNKNOWN\"}";
+                store.SaveDeliverySummary(ds);
+            }
+
+            // Reopen Storage -> constructor automatically runs ReconcileCrashOperations()!
+            {
+                mayasaba::Storage reopened(v7Db);
+
+                // Tasks transitioned to BLOCKED + minimumValidFencingVersion bumped
+                auto t1 = reopened.GetTask("task-run-1");
+                EXPECT(t1.has_value());
+                EXPECT(t1->state == "BLOCKED");
+                EXPECT(t1->minimumValidFencingVersion >= 2);
+                EXPECT(t1->lastErrorEn.find("restart") != std::string::npos);
+
+                auto t2 = reopened.GetTask("task-ver-2");
+                EXPECT(t2.has_value());
+                EXPECT(t2->state == "BLOCKED");
+                EXPECT(t2->minimumValidFencingVersion >= 3);
+
+                // Stale fencing versions from prior process are rejected!
+                std::string staleReason;
+                EXPECT(!reopened.ValidateTaskFencingVersion(projId, "task-run-1", 1, &staleReason));
+                EXPECT(!staleReason.empty());
+                EXPECT(reopened.ValidateTaskFencingVersion(projId, "task-run-1", t1->minimumValidFencingVersion));
+
+                std::string staleReason2;
+                EXPECT(!reopened.ValidateTaskFencingVersion(projId, "task-ver-2", 2, &staleReason2));
+                EXPECT(!staleReason2.empty());
+
+                // Leases transitioned to EXPIRED / REVOKED with fenced = true
+                auto l1 = reopened.GetLease("lease-run-1");
+                EXPECT(l1.has_value());
+                EXPECT(l1->state == "EXPIRED");
+                EXPECT(l1->fenced);
+
+                auto l2 = reopened.GetLease("lease-rev-2");
+                EXPECT(l2.has_value());
+                EXPECT(l2->state == "REVOKED");
+                EXPECT(l2->fenced);
+
+                // Attempting to upsert a new ACTIVE lease with stale fencingVersion must be refused
+                mayasaba::LeaseRecord staleLease;
+                staleLease.leaseId = "lease-stale-attempt";
+                staleLease.projectId = projId;
+                staleLease.taskId = "task-run-1";
+                staleLease.attemptId = "att-stale";
+                staleLease.cliKey = "hermes";
+                staleLease.fencingVersion = 1;
+                staleLease.state = "ACTIVE";
+                bool staleRefused = false;
+                try { reopened.UpsertLease(staleLease); }
+                catch (std::exception const&) { staleRefused = true; }
+                EXPECT(staleRefused);
+
+                // Handoff #9 preserves hold_active = 1, active scheduling_hold row, and source fence floor
+                auto ho = reopened.GetHandoff("handoff-119");
+                EXPECT(ho.has_value());
+                EXPECT(ho->holdActive);
+                EXPECT(ho->sourceLeasesFenced);
+                EXPECT(ho->sourceFenceFloor >= 1);
+                auto holds = reopened.LoadSchedulingHolds(projId, true);
+                EXPECT(!holds.empty());
+                EXPECT(holds[0].holdId == "handoff:handoff-119");
+                EXPECT(holds[0].active);
+
+                // Unreconciled publication journal preserved visibly for RecoverInterruptedPublication
+                auto unreconciledPubs = reopened.LoadUnreconciledPublicationJournals(projId);
+                EXPECT(unreconciledPubs.size() == 1);
+                EXPECT(unreconciledPubs[0].publicationId == "pub-119");
+                EXPECT(unreconciledPubs[0].state == "COMMITTING");
+
+                // Active workflow_run remains active and flagged for explicit Start + recovery resume
+                auto wf = reopened.GetWorkflowRun("wf-119");
+                EXPECT(wf.has_value());
+                EXPECT(wf->active);
+                EXPECT(wf->blockedReasonEn.find("Start") != std::string::npos);
+
+                // Workspaces, evidence, validation, repair, delivery summaries all persisted & restored
+                EXPECT(reopened.GetTaskWorkspace("ws-119").has_value());
+                EXPECT(reopened.GetEvidenceManifest("em-119").has_value());
+                EXPECT(reopened.GetValidationVerdict("vv-119").has_value());
+                EXPECT(reopened.LoadRepairAttempts(projId, "task-run-1").size() == 1);
+                EXPECT(reopened.GetDeliverySummary("sum-119").has_value());
+            }
+            CASES_END();
+        }
+
+        // 120. Quarantined Storage refuses writes across all Schema v7 owners
+        {
+            CASES_BEGIN("120. Quarantined Storage refuses all Schema v7 writes");
+            auto qDb = folder / "case120_quarantine_v7.db";
+            mayasaba::Storage store(qDb);
+            std::string const projId = "proj-120";
+            store.BindProject(projId, "Case 120", "C:/Projects/Case120");
+
+            store.SetForceCommitFailureForTesting(true);
+            store.SetForceRollbackFailureForTesting(true);
+            bool forceFailed = false;
+            try { store.StageSubmission(projId, "sub-q", "trigger quarantine"); }
+            catch (std::exception const&) { forceFailed = true; }
+            EXPECT(forceFailed);
+            EXPECT(store.IsQuarantinedForTesting());
+
+            auto expectRefused = [&](auto fn) {
+                bool threw = false;
+                try { fn(); }
+                catch (std::exception const&) { threw = true; }
+                EXPECT(threw);
+            };
+
+            mayasaba::TaskRecord t; t.taskId = "t-q"; t.projectId = projId;
+            expectRefused([&]() { store.UpsertTask(t); });
+
+            mayasaba::LeaseRecord l; l.leaseId = "l-q"; l.projectId = projId; l.taskId = "t-q";
+            expectRefused([&]() { store.UpsertLease(l); });
+
+            mayasaba::FencingWatermarkRecord fw; fw.scopeKey = "s-q"; fw.projectId = projId;
+            expectRefused([&]() { (void)store.UpsertFencingWatermark(fw); });
+            expectRefused([&]() { (void)store.AllocateFencingVersion("s-q", projId); });
+
+            mayasaba::SchedulingHoldRecord sh; sh.holdId = "h-q"; sh.projectId = projId; sh.holdKind = "STOP"; sh.ownerId = "hermes";
+            expectRefused([&]() { store.UpsertSchedulingHold(sh); });
+
+            mayasaba::HandoffStorageRecord ho; ho.handoffId = "ho-q"; ho.projectId = projId; ho.cliKey = "hermes"; ho.sourceSessionId = "s1";
+            expectRefused([&]() { store.UpsertHandoff(ho); });
+
+            mayasaba::WorkflowRunRecord wf; wf.workflowId = "wf-q"; wf.projectId = projId; wf.contributionId = "c"; wf.submissionId = "s"; wf.workKind = "SOFTWARE_CODE"; wf.phase = "INIT";
+            expectRefused([&]() { store.UpsertWorkflowRun(wf); });
+
+            mayasaba::TaskWorkspaceStorageRecord ws; ws.workspaceId = "ws-q"; ws.projectId = projId; ws.taskId = "t-q";
+            expectRefused([&]() { store.UpsertTaskWorkspace(ws); });
+
+            mayasaba::EvidenceManifestStorageRecord em; em.manifestId = "em-q"; em.projectId = projId; em.taskId = "t-q";
+            expectRefused([&]() { store.SaveEvidenceManifest(em); });
+
+            mayasaba::ValidationVerdictStorageRecord vv; vv.matrixId = "vv-q"; vv.projectId = projId; vv.taskId = "t-q";
+            expectRefused([&]() { store.SaveValidationVerdict(vv); });
+
+            mayasaba::RepairAttemptStorageRecord ra; ra.repairId = "ra-q"; ra.projectId = projId; ra.taskId = "t-q";
+            expectRefused([&]() { store.SaveRepairAttempt(ra); });
+
+            mayasaba::PublicationJournalStorageRecord pj; pj.publicationId = "pj-q"; pj.projectId = projId; pj.taskId = "t-q";
+            expectRefused([&]() { store.UpsertPublicationJournal(pj); });
+
+            mayasaba::DeliverySummaryStorageRecord ds; ds.summaryId = "ds-q"; ds.projectId = projId; ds.taskId = "t-q";
+            expectRefused([&]() { store.SaveDeliverySummary(ds); });
+
+            expectRefused([&]() { (void)store.AllocateCouncilPointOrdinal(projId); });
+
+            mayasaba::RequirementStorageRecord rq; rq.requirementId = "rq-q"; rq.projectId = projId;
+            expectRefused([&]() { store.SaveRequirement(rq); });
+
+            mayasaba::EngineeringRequestStorageRecord er; er.requestId = "er-q"; er.projectId = projId;
+            expectRefused([&]() { store.SaveEngineeringRequest(er); });
+
+            EXPECT(store.LoadTasks(projId).empty());
+            EXPECT(store.LoadHandoffs(projId).empty());
+            CASES_END();
+        }
         }
 
         fs::remove_all(folder);

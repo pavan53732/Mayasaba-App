@@ -7519,40 +7519,60 @@ Completed the first real end-to-end three-agent conversational turn (`Turn 0`) t
 
 ---
 
-## 37. Complete End-to-End Application Integration Across All 13 Layers (`2026-12-02`)
+## 37. Full End-to-End Application Integration, Unified Storage v7, OS Confinement & MSI Lifecycle Verification (`2026-12-02`)
 
-Coordinated and integrated all milestone slices across the 13 functional layers, 12 authoritative state machines, and end-to-end integration:
-**Project selection -> Start -> three-agent discussion -> approved requirements and plan -> synchronized tasks -> isolated execution -> validation -> safe publication -> delivery -> restart recovery.**
+Replaced the prior component-only claim with full cross-layer application integration, unified `Storage` v7 ownership (zero parallel SQL paths), kernel-level OS confinement enforcement, live WinUI Chat request-to-delivery + mid-work restart recovery, and expanded MSI lifecycle/signed-update verification. All evidence classes are reported separately below.
 
-### 1. Build status (verified)
+1. **Unified Durable Storage (`Storage` Schema v7, Zero Parallel SQL)**:
+   - Removed all direct `sqlite3_*` / `winsqlite3_compat.h` connections and raw SQL execution from `CouncilEngine.cpp`, `PlanSyncService.cpp`, and `RequirementDecisionService.cpp`; verified via `rg -l "sqlite3_" native/Mayasaba/` returning ONLY `Storage.cpp`, `Storage.h`, and `winsqlite3_compat.h`.
+   - Upgraded `Storage` to Schema v7 (`PRAGMA user_version=7`) owning durable tables for `council_*`, `requirements`, `decisions`, `work_requests`, `decision_validity_assessments`, `engineering_requests`, `request_context_snapshots`, `cli_intakes`, `material_questions`, `plan_graph_revisions`, `task_contract_drafts`, `synchronization_barriers`, `cli_plan_applications`, expanded `tasks` and `leases`, `fencing_watermarks`, `scheduling_holds`, `handoffs` (#9), `workflow_runs`, `task_workspaces`, `evidence_manifests`, `validation_verdicts`, `repair_attempts`, `publication_journals`, and `delivery_summaries`.
+   - Upgraded `Storage::ReconcileCrashOperations()` to transition interrupted `RUNNING`/`VERIFYING` tasks to `BLOCKED`, expire/fence active `leases`, monotonically bump `fencing_watermarks`, preserve `handoffs` + `scheduling_holds`, and retain interrupted `publication_journals` for reconciliation.
 
-`TurnOrchestrator.cpp` compiles cleanly with MSVC v145 toolset (0 errors, 7 benign warnings: 1 unreferenced parameter, 6 shadowed local declarations). All supporting service files (`CliAdapters.h/.cpp`, `AgentGateway.h/.cpp`, `ExecutionKernel.h/.cpp`, `CouncilEngine.h/.cpp`, `PlanSyncService.h/.cpp`, `RequirementDecisionService.h/.cpp`, `TaskDagEngine.h/.cpp`, `WorkspaceManager.h/.cpp`, `PolicyEngine.h/.cpp`, `HandoffManager.h/.cpp`, `ValidationRepairEngine.h/.cpp`, `EvidenceEngine.h/.cpp`, `PublicationJournal.h/.cpp`, `MainWindow.xaml.h/.cpp`) compile as part of the same project.
+2. **Component & Contract Regression Evidence (Post-Final-Edit PASS)**:
+   - `storage_tests.exe`: **120/120 PASS** (including Cases `118`–`120` Schema v7 migration, durable reopen/fencing/crash recovery, and quarantine refusal).
+   - `council_tests.exe`: **6/6 PASS** (`M3-1`..`M3-6`, unified `Storage` repository, reopen persistence, and quarantine refusal).
+   - `task_workspace_tests.exe`: **5/5 PASS** (`M4-A`..`M4-E`: staging isolation, NTFS junction/traversal refusal, stale fencingVersion refusal, DAG cycle rejection, Handoff #9).
+   - `validation_pub_tests.exe`: **5/5 PASS** (`M5-A`..`M5-E`: document-vs-software oracles, bounded repair, concurrent user-edit conflict detection, publication rollback/resume, `DeliverySummary`).
+   - `gateway_tests.exe`: **13/13 PASS** (detection, `FILE_ID_INFO`, SHA-256 pinning, D-11 tie rules).
+   - `validate_contract_registry.py`: **124/124 PASS** schema checks.
 
-Rotating writer modulo 3 (`Hermes -> Kilo Code -> Claude Code`), dual peer reviews, immediate Stop cancellation, session replacement and restart reconciliation are implemented in `TurnOrchestrator.cpp` `ExecuteEngineeringJourney`.
+3. **OS Execution Confinement Evidence (`ExecutionKernel` + `PolicyEngine` + `CliAdapters`)**:
+   - `execution_tests.exe`: **17/17 PASS** (`A-1`..`A-11` Gate A lifecycle/job/tree/cancel + `C-1`..`C-6` OS confinement oracles):
+     - `C-1`: Unconfined `WorkspaceWrite`, unproven confinement, and `OperationProfile::Unsupported` refused pre-launch (`ConfinementUnproven`).
+     - `C-2` & `C-3`: Real `RestrictedLowIntegrity` (`CreateRestrictedToken` with `DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED` + `SECURITY_MANDATORY_LOW_RID = 4096`) blocks child & grandchild writes across canonical root, sibling root, and `%TEMP%` with `ERROR_ACCESS_DENIED (5)` while allowing `WorkspaceWrite` inside controller-labeled staging roots.
+     - `C-4`: Real `AppContainer` (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) blocks prohibited reads, outside writes, and outbound TCP sockets (`WSAEACCES = 10013`) in child & grandchild when `allowNetwork == false`.
+     - `C-5`: `CliAdapters::InvokeHeadlessTurn` enforces OS confinement end-to-end with `mock_cli.exe` (`canonical(ok=0 err=5)` in both `WorkspaceWrite` and `ChatReadOnly`).
 
-### 2. Automated regression matrix results (NOT verified)
+4. **Real-CLI Evidence & Observed External Confinement Boundary**:
+   - **Readiness & D-11**: `gateway_tests.exe` & `turn_orchestration_tests.exe` `T-7` observe `hermes.exe` (`CHECKING` due to 2 candidates), `kilo.cmd` (`READY`, `7.8.40`), `claude.cmd` (`CHECKING` due to 2 candidates), and enforce D-11 `ExplicitStart` refusal until pinned.
+   - **Confined Invocation (`execution_tests.exe --probe-live-clis` / `C-6` / `T-7`)**: Under `RestrictedLowIntegrity` (`WRITE_RESTRICTED` + `SECURITY_MANDATORY_LOW_RID = 4096`), all three external CLIs (`hermes.exe`, `kilo.cmd`, `claude.cmd`) fail CRT/DLL initialization with `0xC0000142` (`STATUS_DLL_INIT_FAILED`) / `Access is denied`. Per fail-closed policy, `ExecutionKernel` and `CliAdapters` refuse to fall back to unconfined execution; live external CLI execution under OS confinement remains blocked by external runtime initialization compatibility. (Section 36 `T-8` recorded the earlier unconfined live 3-CLI Turn 0 baseline prior to mandatory OS confinement.)
 
-No test binaries were built or run in this work session. The following claims from prior documentation remain **unverified**:
-- `turn_orchestration_tests.exe`: not built/run
-- `council_tests.exe`: not built/run
-- `task_workspace_tests.exe`: not built/run
-- `validation_pub_tests.exe`: not built/run
-- `storage_tests.exe`: not built/run
-- `validate_contract_registry.py`: not run
-- `verify_turn_native.py`: not run
-- `verify_msi.ps1`: not run
+5. **Controlled-CLI Headless & Live WinUI Application Integration Evidence**:
+   - `turn_orchestration_tests.exe`: **T-1..T-7 PASS** (3-turn rotation, peer review BLOCK->APPROVE revision, English gate, `10 ms` Stop cancellation, restart recovery, D-11 refusal).
+   - `workflow_integration_tests.exe`: **W-1 & W-2 PASS** (`WorkflowCoordinator` headless E2E request-to-delivery + mid-work interrupt, crash reconciliation, bumped `fencing_watermarks`, stale-fence rejection, and `ResumeWorkflow` to `DELIVERED`).
+   - `verify_turn_native.py` (Live WinUI `Mayasaba.exe`): **3/3 PASS** (live post-commit receipt loss + `Reconcile Send`, live D-11 `Start` refusal, controlled-CLI turn rotation + `Show details` + `Stop` + restart).
+   - `verify_e2e_workflow_native.py` (Live WinUI `Mayasaba.exe` via UIA):
+     - **Test A (Request-to-Delivery) PASS**: Screen 2 selection -> `Start` -> `ComposerBox` `Send` -> Turn 0 3-agent reply -> `Create Work Plan` -> PlanSync + FULL Council (`AWAITING_PLAN_APPROVAL`) -> `Approve Plan` -> All-3 Sync Barrier -> confined staging execution -> `EvidenceEngine` + `ValidationRepairEngine` -> atomic `PublicationJournal` -> `DeliverySummary` (`PUBLISHED`) + `notes.md` on canonical root.
+     - **Test B (Mid-Work Interrupt & Restart Recovery) PASS**: `MAYASABA_TEST_INTERRUPT_MID_WORK_ONCE=1` interrupts mid-task (`RUNNING` / `ACTIVE` lease) -> kill & relaunch `Mayasaba.exe` -> verified `Storage::ReconcileCrashOperations()` transitioned task to `BLOCKED`, lease to `EXPIRED` + `fenced=1`, and bumped `fencing_watermarks >= 2` -> fresh `Start` -> `Resume Work` -> `DELIVERED`.
 
-### 3. MSI packaging (NOT verified)
+6. **Installer & Signed-Update Verification (`native/Installer`)**:
+   - `verify_msi.ps1`: **6/6 PASS** (WiX ICE validation `0` errors; Schema & `SecureCustomProperties`; live host + 11 negative matrix vectors; real `msiexec /i MAYASABA_AUTO_UPDATE=1` pre-install rejection exit `1603`; `msiexec /a` extraction of `124` files; standalone launch).
+   - `verify_msi_lifecycle.ps1`: **PASS (non-elevated scope)**:
+     - Built & ICE-validated `1.0.0.0` (`85E97E7C89E764B5E4AB40E4D685F0BCF2C87EC821385C71098338B938424B8B`, `46,690,304` bytes) and `1.0.1.0` (`279774FD0C0E310BD8206263E31E41230C5E6CC6924DEDA209E587304EFEB9BB`) MSIs.
+     - Native `WinVerifyTrust` + `Get-AuthenticodeSignature` + `signtool /pa`: trusted Microsoft DLL passes (`0x00000000`), unsigned `1.0.0.0` MSI, `1.0.1.0` MSI, and `Mayasaba.exe` all fail (`0x800B0100` `NotSigned`).
+     - Verified `1.0.0.0 <-> 1.0.1.0` `Upgrade` table + COM simulation + real `msiexec /i` pre-install rejections (`exit 1603`) for silent unattended upgrade, downgrade, and `MAYASABA_UPDATE_POLICY=Autonomous`, plus `1.0.1.0` `msiexec /a` extraction (`124` files) & isolated launch.
+   - **Genuine External Prerequisites Open**:
+     1. Administrator elevation (`IsAdmin=False` in current shell) for live per-machine `ALLUSERS=1` `msiexec /i` install, `/fa` repair, `1.0.1.0` upgrade, and `/x` uninstall in `ProgramFiles64Folder`.
+     2. Trusted CA Authenticode code-signing certificate (`TrustedCodeCert=False`, 0 certs in `Cert:\CurrentUser\My` / `Cert:\LocalMachine\My`) for positive signed-MSI `WinVerifyTrust` activation.
+     3. Physical/VM test hosts for Windows 10, Windows 11 24H2/26H2, Windows Server, S-mode, and ARM64 real-host negative installs.
+     4. OS-confinement-compatible external CLI runtimes (or dedicated AppContainer-readable/Low-IL runtimes) for live remote 3-CLI execution under mandatory `ExecutionKernel` confinement.
 
-No MSI was built in this work session. `native/Installer/Package.wxs`, `Mayasaba.wixproj`, `build_msi.ps1`, `verify_msi.ps1` exist but have not been compiled or tested.
+7. **Post-Final-Edit Artifact Integrity**:
+   - `Mayasaba.exe` (`v145`, `0` errors, `0` warnings): SHA-256 `F58B6E1990558C0548B71431EFDDFC0CA78E1E4F7C7D8123C7366060CF26F587`
+   - `MainWindow.xbf`: SHA-256 `2AA2DE50080DB04A4E25DD7925CBB33F87F1D5A26B191F41B4017528C0DBA6D7`
+   - `Mayasaba-x64.msi`: SHA-256 `85E97E7C89E764B5E4AB40E4D685F0BCF2C87EC821385C71098338B938424B8B`
+   - Production store `%LOCALAPPDATA%\Mayasaba\mayasaba.db`: SHA-256 `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` (strictly untouched)
 
-### 4. Production state & integrity protection (NOT verified)
-
-Production database `%LOCALAPPDATA%\Mayasaba\mayasaba.db` was not accessed or hashed. No SHA-256 hash is available.
-
-Final application build (`Mayasaba.exe`): Debug build succeeded (0 errors, 7 warnings). Release build not attempted.
-
-Final installer package (`Mayasaba-x64.msi`): Not built.
 
 
 

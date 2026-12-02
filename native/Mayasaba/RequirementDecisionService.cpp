@@ -2,21 +2,7 @@
 #define _CRT_SECURE_NO_WARNINGS 1
 #endif
 #include "RequirementDecisionService.h"
-
-#ifdef _WIN32
-#include <windows.h>
-#if defined(__has_include)
-#if __has_include(<winsqlite3.h>)
-#include <winsqlite3.h>
-#define MAYASABA_HAVE_SYSTEM_WINSQLITE3 1
-#endif
-#endif
-#ifndef MAYASABA_HAVE_SYSTEM_WINSQLITE3
-#include "winsqlite3_compat.h"
-#endif
-#else
-#include <sqlite3.h>
-#endif
+#include "Storage.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -107,42 +93,6 @@ namespace mayasaba::decisions
             std::sort(items.begin(), items.end());
             items.erase(std::unique(items.begin(), items.end()), items.end());
             return SerializeStringList(items);
-        }
-
-        struct SqliteStmt
-        {
-            sqlite3_stmt* stmt{ nullptr };
-            ~SqliteStmt()
-            {
-                if (stmt) sqlite3_finalize(stmt);
-            }
-            SqliteStmt() = default;
-            SqliteStmt(SqliteStmt const&) = delete;
-            SqliteStmt& operator=(SqliteStmt const&) = delete;
-        };
-
-        bool Prepare(sqlite3* db, char const* sql, SqliteStmt& out, std::string& errorEn)
-        {
-            int const rc = sqlite3_prepare_v2(db, sql, -1, &out.stmt, nullptr);
-            if (rc != SQLITE_OK)
-            {
-                errorEn = sqlite3_errmsg(db);
-                return false;
-            }
-            return true;
-        }
-
-        void BindText(sqlite3_stmt* stmt, int idx, std::string const& s)
-        {
-            sqlite3_bind_text(stmt, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
-        }
-
-        std::string ColText(sqlite3_stmt* stmt, int idx)
-        {
-            auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(stmt, idx));
-            int const bytes = sqlite3_column_bytes(stmt, idx);
-            if (!ptr || bytes <= 0) return {};
-            return std::string(ptr, static_cast<std::size_t>(bytes));
         }
     }
 
@@ -431,168 +381,192 @@ namespace mayasaba::decisions
     }
 
     // ------------------------------------------------------------------
-    // SqliteRequirementDecisionRepository
+    // SqliteRequirementDecisionRepository (delegates all durable state to Storage)
     // ------------------------------------------------------------------
 
     struct SqliteRequirementDecisionRepository::Impl
     {
-        sqlite3* db{ nullptr };
-        mutable std::mutex mutex;
+        mayasaba::Storage& storage;
 
-        explicit Impl(std::string const& dbPath)
+        explicit Impl(mayasaba::Storage& s)
+            : storage(s)
         {
-            if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK)
-            {
-                std::string const msg = db ? sqlite3_errmsg(db) : "Failed to open SQLite database.";
-                if (db) { sqlite3_close(db); db = nullptr; }
-                throw std::runtime_error(msg);
-            }
-            sqlite3_busy_timeout(db, 5000);
-            Exec("PRAGMA journal_mode=WAL;");
-            Exec("PRAGMA foreign_keys=ON;");
-            Exec(
-                "CREATE TABLE IF NOT EXISTS requirements ("
-                "  requirement_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  version INTEGER NOT NULL,"
-                "  approved_epoch INTEGER NOT NULL,"
-                "  context_digest TEXT NOT NULL,"
-                "  source_contribution_id TEXT NOT NULL,"
-                "  source_work_request_id TEXT NOT NULL,"
-                "  title TEXT NOT NULL,"
-                "  statement TEXT NOT NULL,"
-                "  acceptance_criteria_json TEXT NOT NULL,"
-                "  linked_decision_ids_json TEXT NOT NULL,"
-                "  status TEXT NOT NULL,"
-                "  predecessor_requirement_id TEXT NOT NULL,"
-                "  approval_id TEXT NOT NULL,"
-                "  record_digest TEXT NOT NULL,"
-                "  created_at_utc TEXT NOT NULL,"
-                "  updated_at_utc TEXT NOT NULL"
-                ");"
-                "CREATE TABLE IF NOT EXISTS decisions ("
-                "  decision_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  decision_point_id TEXT NOT NULL,"
-                "  source_round_id TEXT NOT NULL,"
-                "  source_outcome TEXT NOT NULL,"
-                "  version INTEGER NOT NULL,"
-                "  approved_epoch INTEGER NOT NULL,"
-                "  context_digest TEXT NOT NULL,"
-                "  question TEXT NOT NULL,"
-                "  resolution TEXT NOT NULL,"
-                "  rationale TEXT NOT NULL,"
-                "  alternatives_json TEXT NOT NULL,"
-                "  rejected_alternatives_json TEXT NOT NULL,"
-                "  residual_risks_json TEXT NOT NULL,"
-                "  claim_ids_json TEXT NOT NULL,"
-                "  position_ids_json TEXT NOT NULL,"
-                "  evidence_ids_json TEXT NOT NULL,"
-                "  synthesis_id TEXT NOT NULL,"
-                "  synthesis_digest TEXT NOT NULL,"
-                "  evaluation_matrix_digest TEXT NOT NULL,"
-                "  authority_command_id TEXT NOT NULL,"
-                "  user_approval_id TEXT NOT NULL,"
-                "  disposition TEXT NOT NULL,"
-                "  affected_requirement_ids_json TEXT NOT NULL,"
-                "  affected_contract_ids_json TEXT NOT NULL,"
-                "  affected_task_ids_json TEXT NOT NULL,"
-                "  predecessor_decision_id TEXT NOT NULL,"
-                "  quarantined INTEGER NOT NULL,"
-                "  quarantine_reason_en TEXT NOT NULL,"
-                "  schema_version TEXT NOT NULL,"
-                "  record_digest TEXT NOT NULL,"
-                "  created_at_utc TEXT NOT NULL"
-                ");"
-                "CREATE TABLE IF NOT EXISTS decision_validity_assessments ("
-                "  assessment_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  decision_id TEXT NOT NULL,"
-                "  evaluated_epoch INTEGER NOT NULL,"
-                "  valid INTEGER NOT NULL,"
-                "  stale_evidence INTEGER NOT NULL,"
-                "  requirement_conflict INTEGER NOT NULL,"
-                "  quarantined INTEGER NOT NULL,"
-                "  invalidated_evidence_ids_json TEXT NOT NULL,"
-                "  affected_task_ids_json TEXT NOT NULL,"
-                "  summary_en TEXT NOT NULL,"
-                "  assessed_at_utc TEXT NOT NULL"
-                ");"
-                "CREATE TABLE IF NOT EXISTS work_requests ("
-                "  work_request_id TEXT PRIMARY KEY,"
-                "  project_id TEXT NOT NULL,"
-                "  contribution_id TEXT NOT NULL,"
-                "  operation_id TEXT NOT NULL,"
-                "  idempotency_key TEXT NOT NULL,"
-                "  approved_epoch INTEGER NOT NULL,"
-                "  context_digest TEXT NOT NULL,"
-                "  normalized_scope TEXT NOT NULL,"
-                "  requirement_ids_json TEXT NOT NULL,"
-                "  decision_ids_json TEXT NOT NULL,"
-                "  status TEXT NOT NULL,"
-                "  authorization_command_id TEXT NOT NULL,"
-                "  policy_rule_id TEXT NOT NULL,"
-                "  block_reason_en TEXT NOT NULL,"
-                "  record_digest TEXT NOT NULL,"
-                "  created_at_utc TEXT NOT NULL,"
-                "  updated_at_utc TEXT NOT NULL"
-                ");"
-                "CREATE TABLE IF NOT EXISTS rd_idempotency ("
-                "  idem_key TEXT PRIMARY KEY,"
-                "  payload_digest TEXT NOT NULL,"
-                "  result_record_id TEXT NOT NULL"
-                ");");
-        }
-
-        ~Impl()
-        {
-            if (db) sqlite3_close(db);
-        }
-
-        void Exec(char const* sql)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                std::string msg = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                throw std::runtime_error(msg);
-            }
-        }
-
-        bool BeginImmediate(std::string& errorEn)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                errorEn = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                return false;
-            }
-            return true;
-        }
-
-        bool Commit(std::string& errorEn)
-        {
-            char* err = nullptr;
-            if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &err) != SQLITE_OK)
-            {
-                errorEn = err ? err : sqlite3_errmsg(db);
-                if (err) sqlite3_free(err);
-                sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
-                return false;
-            }
-            return true;
-        }
-
-        void Rollback() noexcept
-        {
-            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
         }
     };
 
-    SqliteRequirementDecisionRepository::SqliteRequirementDecisionRepository(std::string const& dbPath)
-        : impl_(std::make_unique<Impl>(dbPath))
+    namespace
+    {
+        RequirementStorageRecord ToStorageReq(RequirementRecord const& r)
+        {
+            RequirementStorageRecord s;
+            s.requirementId = r.requirementId;
+            s.projectId = r.projectId;
+            s.version = r.version;
+            s.approvedEpoch = r.approvedEpoch;
+            s.contextDigest = r.contextDigest;
+            s.sourceContributionId = r.sourceContributionId;
+            s.sourceWorkRequestId = r.sourceWorkRequestId;
+            s.title = r.title;
+            s.statement = r.statement;
+            s.acceptanceCriteriaJson = SerializeStringList(r.acceptanceCriteria);
+            s.linkedDecisionIdsJson = SerializeStringList(r.linkedDecisionIds);
+            s.status = RequirementStatusText(r.status);
+            s.predecessorRequirementId = r.predecessorRequirementId;
+            s.approvalId = r.approvalId;
+            s.recordDigest = r.recordDigest;
+            s.createdAtUtc = r.createdAtUtc;
+            s.updatedAtUtc = r.updatedAtUtc;
+            return s;
+        }
+
+        RequirementRecord FromStorageReq(RequirementStorageRecord const& s)
+        {
+            RequirementRecord r;
+            r.requirementId = s.requirementId;
+            r.projectId = s.projectId;
+            r.version = s.version;
+            r.approvedEpoch = s.approvedEpoch;
+            r.contextDigest = s.contextDigest;
+            r.sourceContributionId = s.sourceContributionId;
+            r.sourceWorkRequestId = s.sourceWorkRequestId;
+            r.title = s.title;
+            r.statement = s.statement;
+            r.acceptanceCriteria = ParseStringList(s.acceptanceCriteriaJson);
+            r.linkedDecisionIds = ParseStringList(s.linkedDecisionIdsJson);
+            r.status = ParseRequirementStatus(s.status).value_or(RequirementStatus::Proposed);
+            r.predecessorRequirementId = s.predecessorRequirementId;
+            r.approvalId = s.approvalId;
+            r.recordDigest = s.recordDigest;
+            r.createdAtUtc = s.createdAtUtc;
+            r.updatedAtUtc = s.updatedAtUtc;
+            return r;
+        }
+
+        DecisionStorageRecord ToStorageDec(DecisionRecord const& d)
+        {
+            DecisionStorageRecord s;
+            s.decisionId = d.decisionId;
+            s.projectId = d.projectId;
+            s.decisionPointId = d.decisionPointId;
+            s.sourceRoundId = d.sourceRoundId;
+            s.sourceOutcome = d.sourceOutcome;
+            s.version = d.version;
+            s.approvedEpoch = d.approvedEpoch;
+            s.contextDigest = d.contextDigest;
+            s.question = d.question;
+            s.resolution = d.resolution;
+            s.rationale = d.rationale;
+            s.alternativesJson = SerializeStringList(d.alternativesConsidered);
+            s.rejectedAlternativesJson = SerializeStringList(d.rejectedAlternatives);
+            s.residualRisksJson = SerializeStringList(d.residualRisks);
+            s.claimIdsJson = SerializeStringList(d.claimIds);
+            s.positionIdsJson = SerializeStringList(d.positionIds);
+            s.evidenceIdsJson = SerializeStringList(d.evidenceIds);
+            s.synthesisId = d.synthesisId;
+            s.synthesisDigest = d.synthesisDigest;
+            s.evaluationMatrixDigest = d.evaluationMatrixDigest;
+            s.authorityCommandId = d.authorityCommandId;
+            s.userApprovalId = d.userApprovalId;
+            s.disposition = DecisionDispositionText(d.disposition);
+            s.affectedRequirementIdsJson = SerializeStringList(d.affectedRequirementIds);
+            s.affectedContractIdsJson = SerializeStringList(d.affectedContractIds);
+            s.affectedTaskIdsJson = SerializeStringList(d.affectedTaskIds);
+            s.predecessorDecisionId = d.predecessorDecisionId;
+            s.quarantined = d.quarantined;
+            s.quarantineReasonEn = d.quarantineReasonEn;
+            s.schemaVersion = d.schemaVersion;
+            s.recordDigest = d.recordDigest;
+            s.createdAtUtc = d.createdAtUtc;
+            return s;
+        }
+
+        DecisionRecord FromStorageDec(DecisionStorageRecord const& s)
+        {
+            DecisionRecord d;
+            d.decisionId = s.decisionId;
+            d.projectId = s.projectId;
+            d.decisionPointId = s.decisionPointId;
+            d.sourceRoundId = s.sourceRoundId;
+            d.sourceOutcome = s.sourceOutcome;
+            d.version = s.version;
+            d.approvedEpoch = s.approvedEpoch;
+            d.contextDigest = s.contextDigest;
+            d.question = s.question;
+            d.resolution = s.resolution;
+            d.rationale = s.rationale;
+            d.alternativesConsidered = ParseStringList(s.alternativesJson);
+            d.rejectedAlternatives = ParseStringList(s.rejectedAlternativesJson);
+            d.residualRisks = ParseStringList(s.residualRisksJson);
+            d.claimIds = ParseStringList(s.claimIdsJson);
+            d.positionIds = ParseStringList(s.positionIdsJson);
+            d.evidenceIds = ParseStringList(s.evidenceIdsJson);
+            d.synthesisId = s.synthesisId;
+            d.synthesisDigest = s.synthesisDigest;
+            d.evaluationMatrixDigest = s.evaluationMatrixDigest;
+            d.authorityCommandId = s.authorityCommandId;
+            d.userApprovalId = s.userApprovalId;
+            d.disposition = ParseDecisionDisposition(s.disposition).value_or(DecisionDisposition::Open);
+            d.affectedRequirementIds = ParseStringList(s.affectedRequirementIdsJson);
+            d.affectedContractIds = ParseStringList(s.affectedContractIdsJson);
+            d.affectedTaskIds = ParseStringList(s.affectedTaskIdsJson);
+            d.predecessorDecisionId = s.predecessorDecisionId;
+            d.quarantined = s.quarantined;
+            d.quarantineReasonEn = s.quarantineReasonEn;
+            d.schemaVersion = s.schemaVersion;
+            d.recordDigest = s.recordDigest;
+            d.createdAtUtc = s.createdAtUtc;
+            return d;
+        }
+
+        WorkRequestStorageRecord ToStorageWr(WorkRequestRecord const& w)
+        {
+            WorkRequestStorageRecord s;
+            s.workRequestId = w.workRequestId;
+            s.projectId = w.projectId;
+            s.contributionId = w.contributionId;
+            s.operationId = w.operationId;
+            s.idempotencyKey = w.idempotencyKey;
+            s.approvedEpoch = w.approvedEpoch;
+            s.contextDigest = w.contextDigest;
+            s.normalizedScope = w.normalizedScope;
+            s.requirementIdsJson = SerializeStringList(w.requirementIds);
+            s.decisionIdsJson = SerializeStringList(w.decisionIds);
+            s.status = WorkRequestStatusText(w.status);
+            s.authorizationCommandId = w.authorizationCommandId;
+            s.policyRuleId = w.policyRuleId;
+            s.blockReasonEn = w.blockReasonEn;
+            s.recordDigest = w.recordDigest;
+            s.createdAtUtc = w.createdAtUtc;
+            s.updatedAtUtc = w.updatedAtUtc;
+            return s;
+        }
+
+        WorkRequestRecord FromStorageWr(WorkRequestStorageRecord const& s)
+        {
+            WorkRequestRecord w;
+            w.workRequestId = s.workRequestId;
+            w.projectId = s.projectId;
+            w.contributionId = s.contributionId;
+            w.operationId = s.operationId;
+            w.idempotencyKey = s.idempotencyKey;
+            w.approvedEpoch = s.approvedEpoch;
+            w.contextDigest = s.contextDigest;
+            w.normalizedScope = s.normalizedScope;
+            w.requirementIds = ParseStringList(s.requirementIdsJson);
+            w.decisionIds = ParseStringList(s.decisionIdsJson);
+            w.status = ParseWorkRequestStatus(s.status).value_or(WorkRequestStatus::Requested);
+            w.authorizationCommandId = s.authorizationCommandId;
+            w.policyRuleId = s.policyRuleId;
+            w.blockReasonEn = s.blockReasonEn;
+            w.recordDigest = s.recordDigest;
+            w.createdAtUtc = s.createdAtUtc;
+            w.updatedAtUtc = s.updatedAtUtc;
+            return w;
+        }
+    }
+
+    SqliteRequirementDecisionRepository::SqliteRequirementDecisionRepository(mayasaba::Storage& storage)
+        : impl_(std::make_unique<Impl>(storage))
     {
     }
 
@@ -600,365 +574,128 @@ namespace mayasaba::decisions
 
     bool SqliteRequirementDecisionRepository::SaveRequirement(RequirementRecord const& r, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO requirements ("
-            "  requirement_id, project_id, version, approved_epoch, context_digest,"
-            "  source_contribution_id, source_work_request_id, title, statement,"
-            "  acceptance_criteria_json, linked_decision_ids_json, status,"
-            "  predecessor_requirement_id, approval_id, record_digest, created_at_utc, updated_at_utc"
-            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
-            " ON CONFLICT(requirement_id) DO UPDATE SET"
-            "  version=excluded.version, status=excluded.status, approval_id=excluded.approval_id,"
-            "  linked_decision_ids_json=excluded.linked_decision_ids_json,"
-            "  record_digest=excluded.record_digest, updated_at_utc=excluded.updated_at_utc;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-
-        BindText(stmt.stmt, 1, r.requirementId);
-        BindText(stmt.stmt, 2, r.projectId);
-        sqlite3_bind_int64(stmt.stmt, 3, static_cast<sqlite3_int64>(r.version));
-        sqlite3_bind_int64(stmt.stmt, 4, static_cast<sqlite3_int64>(r.approvedEpoch));
-        BindText(stmt.stmt, 5, r.contextDigest);
-        BindText(stmt.stmt, 6, r.sourceContributionId);
-        BindText(stmt.stmt, 7, r.sourceWorkRequestId);
-        BindText(stmt.stmt, 8, r.title);
-        BindText(stmt.stmt, 9, r.statement);
-        BindText(stmt.stmt, 10, SerializeStringList(r.acceptanceCriteria));
-        BindText(stmt.stmt, 11, SerializeStringList(r.linkedDecisionIds));
-        BindText(stmt.stmt, 12, RequirementStatusText(r.status));
-        BindText(stmt.stmt, 13, r.predecessorRequirementId);
-        BindText(stmt.stmt, 14, r.approvalId);
-        BindText(stmt.stmt, 15, r.recordDigest);
-        BindText(stmt.stmt, 16, r.createdAtUtc);
-        BindText(stmt.stmt, 17, r.updatedAtUtc);
-
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            impl_->storage.SaveRequirement(ToStorageReq(r));
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     std::optional<RequirementRecord> SqliteRequirementDecisionRepository::GetRequirement(std::string const& requirementId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT requirement_id, project_id, version, approved_epoch, context_digest,"
-            " source_contribution_id, source_work_request_id, title, statement,"
-            " acceptance_criteria_json, linked_decision_ids_json, status,"
-            " predecessor_requirement_id, approval_id, record_digest, created_at_utc, updated_at_utc"
-            " FROM requirements WHERE requirement_id=?1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, requirementId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-
-        RequirementRecord r;
-        r.requirementId = ColText(stmt.stmt, 0);
-        r.projectId = ColText(stmt.stmt, 1);
-        r.version = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 2));
-        r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 3));
-        r.contextDigest = ColText(stmt.stmt, 4);
-        r.sourceContributionId = ColText(stmt.stmt, 5);
-        r.sourceWorkRequestId = ColText(stmt.stmt, 6);
-        r.title = ColText(stmt.stmt, 7);
-        r.statement = ColText(stmt.stmt, 8);
-        r.acceptanceCriteria = ParseStringList(ColText(stmt.stmt, 9));
-        r.linkedDecisionIds = ParseStringList(ColText(stmt.stmt, 10));
-        r.status = ParseRequirementStatus(ColText(stmt.stmt, 11)).value_or(RequirementStatus::Proposed);
-        r.predecessorRequirementId = ColText(stmt.stmt, 12);
-        r.approvalId = ColText(stmt.stmt, 13);
-        r.recordDigest = ColText(stmt.stmt, 14);
-        r.createdAtUtc = ColText(stmt.stmt, 15);
-        r.updatedAtUtc = ColText(stmt.stmt, 16);
-        return r;
+        auto rec = impl_->storage.GetRequirement(requirementId);
+        if (!rec.has_value()) return std::nullopt;
+        return FromStorageReq(*rec);
     }
 
     std::vector<RequirementRecord> SqliteRequirementDecisionRepository::ListRequirements(std::string const& projectId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT requirement_id, project_id, version, approved_epoch, context_digest,"
-            " source_contribution_id, source_work_request_id, title, statement,"
-            " acceptance_criteria_json, linked_decision_ids_json, status,"
-            " predecessor_requirement_id, approval_id, record_digest, created_at_utc, updated_at_utc"
-            " FROM requirements WHERE project_id=?1 ORDER BY requirement_id ASC;";
         std::vector<RequirementRecord> out;
-        if (!Prepare(impl_->db, sql, stmt, err)) return out;
-        BindText(stmt.stmt, 1, projectId);
-        while (sqlite3_step(stmt.stmt) == SQLITE_ROW)
-        {
-            RequirementRecord r;
-            r.requirementId = ColText(stmt.stmt, 0);
-            r.projectId = ColText(stmt.stmt, 1);
-            r.version = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 2));
-            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 3));
-            r.contextDigest = ColText(stmt.stmt, 4);
-            r.sourceContributionId = ColText(stmt.stmt, 5);
-            r.sourceWorkRequestId = ColText(stmt.stmt, 6);
-            r.title = ColText(stmt.stmt, 7);
-            r.statement = ColText(stmt.stmt, 8);
-            r.acceptanceCriteria = ParseStringList(ColText(stmt.stmt, 9));
-            r.linkedDecisionIds = ParseStringList(ColText(stmt.stmt, 10));
-            r.status = ParseRequirementStatus(ColText(stmt.stmt, 11)).value_or(RequirementStatus::Proposed);
-            r.predecessorRequirementId = ColText(stmt.stmt, 12);
-            r.approvalId = ColText(stmt.stmt, 13);
-            r.recordDigest = ColText(stmt.stmt, 14);
-            r.createdAtUtc = ColText(stmt.stmt, 15);
-            r.updatedAtUtc = ColText(stmt.stmt, 16);
-            out.push_back(std::move(r));
-        }
+        for (auto const& rec : impl_->storage.ListRequirements(projectId))
+            out.push_back(FromStorageReq(rec));
         return out;
     }
 
     bool SqliteRequirementDecisionRepository::SaveDecision(DecisionRecord const& d, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO decisions ("
-            "  decision_id, project_id, decision_point_id, source_round_id, source_outcome,"
-            "  version, approved_epoch, context_digest, question, resolution, rationale,"
-            "  alternatives_json, rejected_alternatives_json, residual_risks_json,"
-            "  claim_ids_json, position_ids_json, evidence_ids_json,"
-            "  synthesis_id, synthesis_digest, evaluation_matrix_digest,"
-            "  authority_command_id, user_approval_id, disposition,"
-            "  affected_requirement_ids_json, affected_contract_ids_json, affected_task_ids_json,"
-            "  predecessor_decision_id, quarantined, quarantine_reason_en, schema_version,"
-            "  record_digest, created_at_utc"
-            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32);";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-
-        BindText(stmt.stmt, 1, d.decisionId);
-        BindText(stmt.stmt, 2, d.projectId);
-        BindText(stmt.stmt, 3, d.decisionPointId);
-        BindText(stmt.stmt, 4, d.sourceRoundId);
-        BindText(stmt.stmt, 5, d.sourceOutcome);
-        sqlite3_bind_int64(stmt.stmt, 6, static_cast<sqlite3_int64>(d.version));
-        sqlite3_bind_int64(stmt.stmt, 7, static_cast<sqlite3_int64>(d.approvedEpoch));
-        BindText(stmt.stmt, 8, d.contextDigest);
-        BindText(stmt.stmt, 9, d.question);
-        BindText(stmt.stmt, 10, d.resolution);
-        BindText(stmt.stmt, 11, d.rationale);
-        BindText(stmt.stmt, 12, SerializeStringList(d.alternativesConsidered));
-        BindText(stmt.stmt, 13, SerializeStringList(d.rejectedAlternatives));
-        BindText(stmt.stmt, 14, SerializeStringList(d.residualRisks));
-        BindText(stmt.stmt, 15, SerializeStringList(d.claimIds));
-        BindText(stmt.stmt, 16, SerializeStringList(d.positionIds));
-        BindText(stmt.stmt, 17, SerializeStringList(d.evidenceIds));
-        BindText(stmt.stmt, 18, d.synthesisId);
-        BindText(stmt.stmt, 19, d.synthesisDigest);
-        BindText(stmt.stmt, 20, d.evaluationMatrixDigest);
-        BindText(stmt.stmt, 21, d.authorityCommandId);
-        BindText(stmt.stmt, 22, d.userApprovalId);
-        BindText(stmt.stmt, 23, DecisionDispositionText(d.disposition));
-        BindText(stmt.stmt, 24, SerializeStringList(d.affectedRequirementIds));
-        BindText(stmt.stmt, 25, SerializeStringList(d.affectedContractIds));
-        BindText(stmt.stmt, 26, SerializeStringList(d.affectedTaskIds));
-        BindText(stmt.stmt, 27, d.predecessorDecisionId);
-        sqlite3_bind_int(stmt.stmt, 28, d.quarantined ? 1 : 0);
-        BindText(stmt.stmt, 29, d.quarantineReasonEn);
-        BindText(stmt.stmt, 30, d.schemaVersion);
-        BindText(stmt.stmt, 31, d.recordDigest);
-        BindText(stmt.stmt, 32, d.createdAtUtc);
-
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
-            return false;
+            impl_->storage.SaveDecision(ToStorageDec(d));
+            return true;
         }
-        return impl_->Commit(errorEn);
-    }
-
-    namespace
-    {
-        DecisionRecord ReadDecisionRow(sqlite3_stmt* stmt)
+        catch (std::exception const& ex)
         {
-            DecisionRecord d;
-            d.decisionId = ColText(stmt, 0);
-            d.projectId = ColText(stmt, 1);
-            d.decisionPointId = ColText(stmt, 2);
-            d.sourceRoundId = ColText(stmt, 3);
-            d.sourceOutcome = ColText(stmt, 4);
-            d.version = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 5));
-            d.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 6));
-            d.contextDigest = ColText(stmt, 7);
-            d.question = ColText(stmt, 8);
-            d.resolution = ColText(stmt, 9);
-            d.rationale = ColText(stmt, 10);
-            d.alternativesConsidered = ParseStringList(ColText(stmt, 11));
-            d.rejectedAlternatives = ParseStringList(ColText(stmt, 12));
-            d.residualRisks = ParseStringList(ColText(stmt, 13));
-            d.claimIds = ParseStringList(ColText(stmt, 14));
-            d.positionIds = ParseStringList(ColText(stmt, 15));
-            d.evidenceIds = ParseStringList(ColText(stmt, 16));
-            d.synthesisId = ColText(stmt, 17);
-            d.synthesisDigest = ColText(stmt, 18);
-            d.evaluationMatrixDigest = ColText(stmt, 19);
-            d.authorityCommandId = ColText(stmt, 20);
-            d.userApprovalId = ColText(stmt, 21);
-            d.disposition = ParseDecisionDisposition(ColText(stmt, 22)).value_or(DecisionDisposition::Open);
-            d.affectedRequirementIds = ParseStringList(ColText(stmt, 23));
-            d.affectedContractIds = ParseStringList(ColText(stmt, 24));
-            d.affectedTaskIds = ParseStringList(ColText(stmt, 25));
-            d.predecessorDecisionId = ColText(stmt, 26);
-            d.quarantined = sqlite3_column_int(stmt, 27) != 0;
-            d.quarantineReasonEn = ColText(stmt, 28);
-            d.schemaVersion = ColText(stmt, 29);
-            d.recordDigest = ColText(stmt, 30);
-            d.createdAtUtc = ColText(stmt, 31);
-            return d;
+            errorEn = ex.what();
+            return false;
         }
     }
 
     std::optional<DecisionRecord> SqliteRequirementDecisionRepository::GetDecision(std::string const& decisionId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT decision_id, project_id, decision_point_id, source_round_id, source_outcome,"
-            " version, approved_epoch, context_digest, question, resolution, rationale,"
-            " alternatives_json, rejected_alternatives_json, residual_risks_json,"
-            " claim_ids_json, position_ids_json, evidence_ids_json,"
-            " synthesis_id, synthesis_digest, evaluation_matrix_digest,"
-            " authority_command_id, user_approval_id, disposition,"
-            " affected_requirement_ids_json, affected_contract_ids_json, affected_task_ids_json,"
-            " predecessor_decision_id, quarantined, quarantine_reason_en, schema_version,"
-            " record_digest, created_at_utc"
-            " FROM decisions WHERE decision_id=?1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, decisionId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return ReadDecisionRow(stmt.stmt);
+        auto rec = impl_->storage.GetDecision(decisionId);
+        if (!rec.has_value()) return std::nullopt;
+        return FromStorageDec(*rec);
     }
 
     std::vector<DecisionRecord> SqliteRequirementDecisionRepository::ListDecisions(std::string const& projectId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT decision_id, project_id, decision_point_id, source_round_id, source_outcome,"
-            " version, approved_epoch, context_digest, question, resolution, rationale,"
-            " alternatives_json, rejected_alternatives_json, residual_risks_json,"
-            " claim_ids_json, position_ids_json, evidence_ids_json,"
-            " synthesis_id, synthesis_digest, evaluation_matrix_digest,"
-            " authority_command_id, user_approval_id, disposition,"
-            " affected_requirement_ids_json, affected_contract_ids_json, affected_task_ids_json,"
-            " predecessor_decision_id, quarantined, quarantine_reason_en, schema_version,"
-            " record_digest, created_at_utc"
-            " FROM decisions WHERE project_id=?1 ORDER BY created_at_utc ASC, decision_id ASC;";
         std::vector<DecisionRecord> out;
-        if (!Prepare(impl_->db, sql, stmt, err)) return out;
-        BindText(stmt.stmt, 1, projectId);
-        while (sqlite3_step(stmt.stmt) == SQLITE_ROW)
-        {
-            out.push_back(ReadDecisionRow(stmt.stmt));
-        }
+        for (auto const& rec : impl_->storage.ListDecisions(projectId))
+            out.push_back(FromStorageDec(rec));
         return out;
     }
 
     bool SqliteRequirementDecisionRepository::SetDecisionQuarantine(
         std::string const& decisionId, bool quarantined, std::string const& reasonEn, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-        SqliteStmt stmt;
-        char const* sql = "UPDATE decisions SET quarantined=?1, quarantine_reason_en=?2 WHERE decision_id=?3;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-        sqlite3_bind_int(stmt.stmt, 1, quarantined ? 1 : 0);
-        BindText(stmt.stmt, 2, reasonEn);
-        BindText(stmt.stmt, 3, decisionId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            if (!impl_->storage.SetDecisionQuarantine(decisionId, quarantined, reasonEn))
+            {
+                errorEn = "Decision record not found.";
+                return false;
+            }
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        if (sqlite3_changes(impl_->db) == 0)
-        {
-            errorEn = "Decision record not found.";
-            impl_->Rollback();
-            return false;
-        }
-        return impl_->Commit(errorEn);
     }
 
     bool SqliteRequirementDecisionRepository::SaveValidityAssessment(
         DecisionValidityAssessment const& a, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO decision_validity_assessments ("
-            "  assessment_id, project_id, decision_id, evaluated_epoch, valid,"
-            "  stale_evidence, requirement_conflict, quarantined,"
-            "  invalidated_evidence_ids_json, affected_task_ids_json, summary_en, assessed_at_utc"
-            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-        BindText(stmt.stmt, 1, a.assessmentId);
-        BindText(stmt.stmt, 2, a.projectId);
-        BindText(stmt.stmt, 3, a.decisionId);
-        sqlite3_bind_int64(stmt.stmt, 4, static_cast<sqlite3_int64>(a.evaluatedEpoch));
-        sqlite3_bind_int(stmt.stmt, 5, a.valid ? 1 : 0);
-        sqlite3_bind_int(stmt.stmt, 6, a.staleEvidence ? 1 : 0);
-        sqlite3_bind_int(stmt.stmt, 7, a.requirementConflict ? 1 : 0);
-        sqlite3_bind_int(stmt.stmt, 8, a.quarantined ? 1 : 0);
-        BindText(stmt.stmt, 9, SerializeStringList(a.invalidatedEvidenceIds));
-        BindText(stmt.stmt, 10, SerializeStringList(a.affectedTaskIds));
-        BindText(stmt.stmt, 11, a.summaryEn);
-        BindText(stmt.stmt, 12, a.assessedAtUtc);
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            DecisionValidityStorageRecord s;
+            s.assessmentId = a.assessmentId;
+            s.projectId = a.projectId;
+            s.decisionId = a.decisionId;
+            s.evaluatedEpoch = a.evaluatedEpoch;
+            s.valid = a.valid;
+            s.staleEvidence = a.staleEvidence;
+            s.requirementConflict = a.requirementConflict;
+            s.quarantined = a.quarantined;
+            s.invalidatedEvidenceIdsJson = SerializeStringList(a.invalidatedEvidenceIds);
+            s.affectedTaskIdsJson = SerializeStringList(a.affectedTaskIds);
+            s.summaryEn = a.summaryEn;
+            s.assessedAtUtc = a.assessedAtUtc;
+            impl_->storage.SaveDecisionValidityAssessment(s);
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     std::vector<DecisionValidityAssessment> SqliteRequirementDecisionRepository::ListValidityAssessments(
         std::string const& decisionId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT assessment_id, project_id, decision_id, evaluated_epoch, valid,"
-            " stale_evidence, requirement_conflict, quarantined,"
-            " invalidated_evidence_ids_json, affected_task_ids_json, summary_en, assessed_at_utc"
-            " FROM decision_validity_assessments WHERE decision_id=?1 ORDER BY assessed_at_utc ASC;";
         std::vector<DecisionValidityAssessment> out;
-        if (!Prepare(impl_->db, sql, stmt, err)) return out;
-        BindText(stmt.stmt, 1, decisionId);
-        while (sqlite3_step(stmt.stmt) == SQLITE_ROW)
+        for (auto const& s : impl_->storage.ListDecisionValidityAssessments(decisionId))
         {
             DecisionValidityAssessment a;
-            a.assessmentId = ColText(stmt.stmt, 0);
-            a.projectId = ColText(stmt.stmt, 1);
-            a.decisionId = ColText(stmt.stmt, 2);
-            a.evaluatedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 3));
-            a.valid = sqlite3_column_int(stmt.stmt, 4) != 0;
-            a.staleEvidence = sqlite3_column_int(stmt.stmt, 5) != 0;
-            a.requirementConflict = sqlite3_column_int(stmt.stmt, 6) != 0;
-            a.quarantined = sqlite3_column_int(stmt.stmt, 7) != 0;
-            a.invalidatedEvidenceIds = ParseStringList(ColText(stmt.stmt, 8));
-            a.affectedTaskIds = ParseStringList(ColText(stmt.stmt, 9));
-            a.summaryEn = ColText(stmt.stmt, 10);
-            a.assessedAtUtc = ColText(stmt.stmt, 11);
+            a.assessmentId = s.assessmentId;
+            a.projectId = s.projectId;
+            a.decisionId = s.decisionId;
+            a.evaluatedEpoch = s.evaluatedEpoch;
+            a.valid = s.valid;
+            a.staleEvidence = s.staleEvidence;
+            a.requirementConflict = s.requirementConflict;
+            a.quarantined = s.quarantined;
+            a.invalidatedEvidenceIds = ParseStringList(s.invalidatedEvidenceIdsJson);
+            a.affectedTaskIds = ParseStringList(s.affectedTaskIdsJson);
+            a.summaryEn = s.summaryEn;
+            a.assessedAtUtc = s.assessedAtUtc;
             out.push_back(std::move(a));
         }
         return out;
@@ -966,152 +703,52 @@ namespace mayasaba::decisions
 
     bool SqliteRequirementDecisionRepository::SaveWorkRequest(WorkRequestRecord const& w, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-        SqliteStmt stmt;
-        char const* sql =
-            "INSERT INTO work_requests ("
-            "  work_request_id, project_id, contribution_id, operation_id, idempotency_key,"
-            "  approved_epoch, context_digest, normalized_scope, requirement_ids_json,"
-            "  decision_ids_json, status, authorization_command_id, policy_rule_id,"
-            "  block_reason_en, record_digest, created_at_utc, updated_at_utc"
-            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
-            " ON CONFLICT(work_request_id) DO UPDATE SET"
-            "  status=excluded.status, authorization_command_id=excluded.authorization_command_id,"
-            "  policy_rule_id=excluded.policy_rule_id, block_reason_en=excluded.block_reason_en,"
-            "  record_digest=excluded.record_digest, updated_at_utc=excluded.updated_at_utc;";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-        BindText(stmt.stmt, 1, w.workRequestId);
-        BindText(stmt.stmt, 2, w.projectId);
-        BindText(stmt.stmt, 3, w.contributionId);
-        BindText(stmt.stmt, 4, w.operationId);
-        BindText(stmt.stmt, 5, w.idempotencyKey);
-        sqlite3_bind_int64(stmt.stmt, 6, static_cast<sqlite3_int64>(w.approvedEpoch));
-        BindText(stmt.stmt, 7, w.contextDigest);
-        BindText(stmt.stmt, 8, w.normalizedScope);
-        BindText(stmt.stmt, 9, SerializeStringList(w.requirementIds));
-        BindText(stmt.stmt, 10, SerializeStringList(w.decisionIds));
-        BindText(stmt.stmt, 11, WorkRequestStatusText(w.status));
-        BindText(stmt.stmt, 12, w.authorizationCommandId);
-        BindText(stmt.stmt, 13, w.policyRuleId);
-        BindText(stmt.stmt, 14, w.blockReasonEn);
-        BindText(stmt.stmt, 15, w.recordDigest);
-        BindText(stmt.stmt, 16, w.createdAtUtc);
-        BindText(stmt.stmt, 17, w.updatedAtUtc);
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            impl_->storage.SaveWorkRequest(ToStorageWr(w));
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     std::optional<WorkRequestRecord> SqliteRequirementDecisionRepository::GetWorkRequest(std::string const& workRequestId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT work_request_id, project_id, contribution_id, operation_id, idempotency_key,"
-            " approved_epoch, context_digest, normalized_scope, requirement_ids_json,"
-            " decision_ids_json, status, authorization_command_id, policy_rule_id,"
-            " block_reason_en, record_digest, created_at_utc, updated_at_utc"
-            " FROM work_requests WHERE work_request_id=?1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, workRequestId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        WorkRequestRecord w;
-        w.workRequestId = ColText(stmt.stmt, 0);
-        w.projectId = ColText(stmt.stmt, 1);
-        w.contributionId = ColText(stmt.stmt, 2);
-        w.operationId = ColText(stmt.stmt, 3);
-        w.idempotencyKey = ColText(stmt.stmt, 4);
-        w.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 5));
-        w.contextDigest = ColText(stmt.stmt, 6);
-        w.normalizedScope = ColText(stmt.stmt, 7);
-        w.requirementIds = ParseStringList(ColText(stmt.stmt, 8));
-        w.decisionIds = ParseStringList(ColText(stmt.stmt, 9));
-        w.status = ParseWorkRequestStatus(ColText(stmt.stmt, 10)).value_or(WorkRequestStatus::Requested);
-        w.authorizationCommandId = ColText(stmt.stmt, 11);
-        w.policyRuleId = ColText(stmt.stmt, 12);
-        w.blockReasonEn = ColText(stmt.stmt, 13);
-        w.recordDigest = ColText(stmt.stmt, 14);
-        w.createdAtUtc = ColText(stmt.stmt, 15);
-        w.updatedAtUtc = ColText(stmt.stmt, 16);
-        return w;
+        auto rec = impl_->storage.GetWorkRequest(workRequestId);
+        if (!rec.has_value()) return std::nullopt;
+        return FromStorageWr(*rec);
     }
 
     std::vector<WorkRequestRecord> SqliteRequirementDecisionRepository::ListWorkRequests(std::string const& projectId) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql =
-            "SELECT work_request_id, project_id, contribution_id, operation_id, idempotency_key,"
-            " approved_epoch, context_digest, normalized_scope, requirement_ids_json,"
-            " decision_ids_json, status, authorization_command_id, policy_rule_id,"
-            " block_reason_en, record_digest, created_at_utc, updated_at_utc"
-            " FROM work_requests WHERE project_id=?1 ORDER BY created_at_utc ASC;";
         std::vector<WorkRequestRecord> out;
-        if (!Prepare(impl_->db, sql, stmt, err)) return out;
-        BindText(stmt.stmt, 1, projectId);
-        while (sqlite3_step(stmt.stmt) == SQLITE_ROW)
-        {
-            WorkRequestRecord w;
-            w.workRequestId = ColText(stmt.stmt, 0);
-            w.projectId = ColText(stmt.stmt, 1);
-            w.contributionId = ColText(stmt.stmt, 2);
-            w.operationId = ColText(stmt.stmt, 3);
-            w.idempotencyKey = ColText(stmt.stmt, 4);
-            w.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.stmt, 5));
-            w.contextDigest = ColText(stmt.stmt, 6);
-            w.normalizedScope = ColText(stmt.stmt, 7);
-            w.requirementIds = ParseStringList(ColText(stmt.stmt, 8));
-            w.decisionIds = ParseStringList(ColText(stmt.stmt, 9));
-            w.status = ParseWorkRequestStatus(ColText(stmt.stmt, 10)).value_or(WorkRequestStatus::Requested);
-            w.authorizationCommandId = ColText(stmt.stmt, 11);
-            w.policyRuleId = ColText(stmt.stmt, 12);
-            w.blockReasonEn = ColText(stmt.stmt, 13);
-            w.recordDigest = ColText(stmt.stmt, 14);
-            w.createdAtUtc = ColText(stmt.stmt, 15);
-            w.updatedAtUtc = ColText(stmt.stmt, 16);
-            out.push_back(std::move(w));
-        }
+        for (auto const& rec : impl_->storage.ListWorkRequests(projectId))
+            out.push_back(FromStorageWr(rec));
         return out;
     }
 
     std::optional<std::pair<std::string, std::string>> SqliteRequirementDecisionRepository::FindIdempotency(
         std::string const& key) const
     {
-        std::lock_guard lock(impl_->mutex);
-        SqliteStmt stmt;
-        std::string err;
-        char const* sql = "SELECT payload_digest, result_record_id FROM rd_idempotency WHERE idem_key=?1;";
-        if (!Prepare(impl_->db, sql, stmt, err)) return std::nullopt;
-        BindText(stmt.stmt, 1, key);
-        if (sqlite3_step(stmt.stmt) != SQLITE_ROW) return std::nullopt;
-        return std::make_pair(ColText(stmt.stmt, 0), ColText(stmt.stmt, 1));
+        return impl_->storage.FindRequirementDecisionIdempotency(key);
     }
 
     bool SqliteRequirementDecisionRepository::SaveIdempotency(
         std::string const& key, std::string const& payloadDigest, std::string const& resultRecordId, std::string& errorEn)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->BeginImmediate(errorEn)) return false;
-        SqliteStmt stmt;
-        char const* sql = "INSERT OR IGNORE INTO rd_idempotency (idem_key, payload_digest, result_record_id) VALUES (?1,?2,?3);";
-        if (!Prepare(impl_->db, sql, stmt, errorEn)) { impl_->Rollback(); return false; }
-        BindText(stmt.stmt, 1, key);
-        BindText(stmt.stmt, 2, payloadDigest);
-        BindText(stmt.stmt, 3, resultRecordId);
-        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+        try
         {
-            errorEn = sqlite3_errmsg(impl_->db);
-            impl_->Rollback();
+            impl_->storage.SaveRequirementDecisionIdempotency(key, payloadDigest, resultRecordId);
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
             return false;
         }
-        return impl_->Commit(errorEn);
     }
 
     // ------------------------------------------------------------------

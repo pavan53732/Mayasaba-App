@@ -65,6 +65,7 @@ namespace mayasaba::ui
         bool Empty() const noexcept { return entries_.empty(); }
 
         void SetCopyHandler(std::function<void(winrt::hstring const&)> handler) { copy_ = std::move(handler); }
+        void SetActionHandler(std::function<void(std::string const&)> handler) { action_ = std::move(handler); }
         // Reports a reader-initiated detail toggle so the caller can persist it.
         void SetDetailsToggleHandler(std::function<void(std::string const&, bool)> handler)
         {
@@ -93,6 +94,7 @@ namespace mayasaba::ui
         int64_t nextToken_{1};
         winrt::Windows::Foundation::Collections::IObservableVector<winrt::Windows::Foundation::IInspectable> items_{nullptr};
         std::function<void(winrt::hstring const&)> copy_;
+        std::function<void(std::string const&)> action_;
         std::function<void(std::string const&, bool)> detailsToggle_;
         double measure_{720.0};
     };

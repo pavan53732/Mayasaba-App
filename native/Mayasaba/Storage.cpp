@@ -3681,7 +3681,7 @@ namespace mayasaba
                 Statement version(db_, "PRAGMA user_version;");
                 Check(sqlite3_step(version.value), db_);
                 schemaVersion = sqlite3_column_int(version.value, 0);
-                if (schemaVersion > 6) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
+                if (schemaVersion > 7) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
             }
             Exec("PRAGMA foreign_keys=ON;");
             Exec("PRAGMA journal_mode=WAL;");
@@ -3724,7 +3724,7 @@ namespace mayasaba
 
             // If migration is needed, perform consistent verified pre-migration online backup first
             std::wstring backupPathForManifest;
-            if (hasProjectsTable && schemaVersion < 6)
+            if (hasProjectsTable && schemaVersion < 7)
             {
                 auto backupPath = file.wstring() + L".pre_migration.bak";
                 if (std::filesystem::exists(backupPath)) backupPath += L".v2." + Utf8ToWide(NewUuid());
@@ -4316,8 +4316,54 @@ namespace mayasaba
                  "assigned_cli TEXT NOT NULL DEFAULT '',"
                  "record_version INTEGER NOT NULL DEFAULT 1,"
                  "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
-                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "work_request_id TEXT NOT NULL DEFAULT '',"
+                 "snapshot_digest TEXT NOT NULL DEFAULT '',"
+                 "dependencies_json TEXT NOT NULL DEFAULT '[]',"
+                 "read_scope_json TEXT NOT NULL DEFAULT '[]',"
+                 "write_scope_json TEXT NOT NULL DEFAULT '[]',"
+                 "forbidden_paths_json TEXT NOT NULL DEFAULT '[]',"
+                 "allowed_capabilities_json TEXT NOT NULL DEFAULT '[]',"
+                 "blocking_criteria_json TEXT NOT NULL DEFAULT '[]',"
+                 "write_capable INTEGER NOT NULL DEFAULT 1,"
+                 "max_active_duration_ms INTEGER NOT NULL DEFAULT 3600000,"
+                 "attempt_sequence INTEGER NOT NULL DEFAULT 0,"
+                 "active_attempt_id TEXT NOT NULL DEFAULT '',"
+                 "active_lease_id TEXT NOT NULL DEFAULT '',"
+                 "minimum_valid_fencing_version INTEGER NOT NULL DEFAULT 1,"
+                 "last_error_en TEXT NOT NULL DEFAULT '');");
             Exec("CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project_id, state);");
+
+            if (!hasColumn("tasks", "work_request_id"))
+                Exec("ALTER TABLE tasks ADD COLUMN work_request_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("tasks", "snapshot_digest"))
+                Exec("ALTER TABLE tasks ADD COLUMN snapshot_digest TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("tasks", "dependencies_json"))
+                Exec("ALTER TABLE tasks ADD COLUMN dependencies_json TEXT NOT NULL DEFAULT '[]';");
+            if (!hasColumn("tasks", "read_scope_json"))
+                Exec("ALTER TABLE tasks ADD COLUMN read_scope_json TEXT NOT NULL DEFAULT '[]';");
+            if (!hasColumn("tasks", "write_scope_json"))
+                Exec("ALTER TABLE tasks ADD COLUMN write_scope_json TEXT NOT NULL DEFAULT '[]';");
+            if (!hasColumn("tasks", "forbidden_paths_json"))
+                Exec("ALTER TABLE tasks ADD COLUMN forbidden_paths_json TEXT NOT NULL DEFAULT '[]';");
+            if (!hasColumn("tasks", "allowed_capabilities_json"))
+                Exec("ALTER TABLE tasks ADD COLUMN allowed_capabilities_json TEXT NOT NULL DEFAULT '[]';");
+            if (!hasColumn("tasks", "blocking_criteria_json"))
+                Exec("ALTER TABLE tasks ADD COLUMN blocking_criteria_json TEXT NOT NULL DEFAULT '[]';");
+            if (!hasColumn("tasks", "write_capable"))
+                Exec("ALTER TABLE tasks ADD COLUMN write_capable INTEGER NOT NULL DEFAULT 1;");
+            if (!hasColumn("tasks", "max_active_duration_ms"))
+                Exec("ALTER TABLE tasks ADD COLUMN max_active_duration_ms INTEGER NOT NULL DEFAULT 3600000;");
+            if (!hasColumn("tasks", "attempt_sequence"))
+                Exec("ALTER TABLE tasks ADD COLUMN attempt_sequence INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("tasks", "active_attempt_id"))
+                Exec("ALTER TABLE tasks ADD COLUMN active_attempt_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("tasks", "active_lease_id"))
+                Exec("ALTER TABLE tasks ADD COLUMN active_lease_id TEXT NOT NULL DEFAULT '';");
+            if (!hasColumn("tasks", "minimum_valid_fencing_version"))
+                Exec("ALTER TABLE tasks ADD COLUMN minimum_valid_fencing_version INTEGER NOT NULL DEFAULT 1;");
+            if (!hasColumn("tasks", "last_error_en"))
+                Exec("ALTER TABLE tasks ADD COLUMN last_error_en TEXT NOT NULL DEFAULT '';");
 
             Exec("CREATE TABLE IF NOT EXISTS leases("
                  "lease_id TEXT PRIMARY KEY,"
@@ -4331,10 +4377,407 @@ namespace mayasaba
                  "state TEXT NOT NULL DEFAULT 'REQUESTED',"
                  "consumed_active_ms INTEGER NOT NULL DEFAULT 0,"
                  "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
-                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "record_version INTEGER NOT NULL DEFAULT 1,"
+                 "renew_count INTEGER NOT NULL DEFAULT 0,"
+                 "fenced INTEGER NOT NULL DEFAULT 0,"
+                 "issued_at_active_ms INTEGER NOT NULL DEFAULT 0,"
+                 "expires_at_active_ms INTEGER NOT NULL DEFAULT 0,"
+                 "max_expires_at_active_ms INTEGER NOT NULL DEFAULT 0,"
+                 "last_error_en TEXT NOT NULL DEFAULT '');");
             Exec("CREATE INDEX IF NOT EXISTS leases_project ON leases(project_id, state);");
 
-            Exec("PRAGMA user_version=6;");
+            if (!hasColumn("leases", "record_version"))
+                Exec("ALTER TABLE leases ADD COLUMN record_version INTEGER NOT NULL DEFAULT 1;");
+            if (!hasColumn("leases", "renew_count"))
+                Exec("ALTER TABLE leases ADD COLUMN renew_count INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("leases", "fenced"))
+                Exec("ALTER TABLE leases ADD COLUMN fenced INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("leases", "issued_at_active_ms"))
+                Exec("ALTER TABLE leases ADD COLUMN issued_at_active_ms INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("leases", "expires_at_active_ms"))
+                Exec("ALTER TABLE leases ADD COLUMN expires_at_active_ms INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("leases", "max_expires_at_active_ms"))
+                Exec("ALTER TABLE leases ADD COLUMN max_expires_at_active_ms INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("leases", "last_error_en"))
+                Exec("ALTER TABLE leases ADD COLUMN last_error_en TEXT NOT NULL DEFAULT '';");
+
+            // ------------------------------------------------------------------
+            // Schema v7: Unified Durable State Ownership
+            // ------------------------------------------------------------------
+            Exec("CREATE TABLE IF NOT EXISTS council_point_counters("
+                 "project_id TEXT PRIMARY KEY,"
+                 "next_ordinal INTEGER NOT NULL DEFAULT 0);");
+
+            Exec("CREATE TABLE IF NOT EXISTS council_decision_points("
+                 "decision_point_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "project_point_ordinal INTEGER NOT NULL,"
+                 "trigger_key TEXT NOT NULL,"
+                 "trigger_class INTEGER NOT NULL,"
+                 "normalized_subject TEXT NOT NULL,"
+                 "question_en TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "affected_authority_ids_json TEXT NOT NULL,"
+                 "baseline_contract_digest TEXT NOT NULL,"
+                 "predecessor_decision_id TEXT NOT NULL,"
+                 "terminal INTEGER NOT NULL,"
+                 "terminal_outcome INTEGER NOT NULL,"
+                 "current_round_number INTEGER NOT NULL,"
+                 "round_ids_json TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL,"
+                 "UNIQUE(project_id, project_point_ordinal));");
+            Exec("CREATE INDEX IF NOT EXISTS council_decision_points_trigger ON council_decision_points(trigger_key, terminal);");
+
+            Exec("CREATE TABLE IF NOT EXISTS council_trigger_dedups("
+                 "trigger_key TEXT PRIMARY KEY,"
+                 "decision_point_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "terminal INTEGER NOT NULL DEFAULT 0,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+
+            Exec("CREATE TABLE IF NOT EXISTS council_rounds("
+                 "round_id TEXT PRIMARY KEY,"
+                 "decision_point_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "round_number INTEGER NOT NULL,"
+                 "phase INTEGER NOT NULL,"
+                 "external_outcome INTEGER NOT NULL,"
+                 "payload_json TEXT NOT NULL,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS council_rounds_point ON council_rounds(decision_point_id, round_number);");
+
+            Exec("CREATE TABLE IF NOT EXISTS requirements("
+                 "requirement_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "version INTEGER NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "source_contribution_id TEXT NOT NULL,"
+                 "source_work_request_id TEXT NOT NULL,"
+                 "title TEXT NOT NULL,"
+                 "statement TEXT NOT NULL,"
+                 "acceptance_criteria_json TEXT NOT NULL,"
+                 "linked_decision_ids_json TEXT NOT NULL,"
+                 "status TEXT NOT NULL,"
+                 "predecessor_requirement_id TEXT NOT NULL,"
+                 "approval_id TEXT NOT NULL,"
+                 "record_digest TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL,"
+                 "updated_at_utc TEXT NOT NULL);");
+            Exec("CREATE INDEX IF NOT EXISTS requirements_project ON requirements(project_id, requirement_id);");
+
+            Exec("CREATE TABLE IF NOT EXISTS decisions("
+                 "decision_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "decision_point_id TEXT NOT NULL,"
+                 "source_round_id TEXT NOT NULL,"
+                 "source_outcome TEXT NOT NULL,"
+                 "version INTEGER NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "question TEXT NOT NULL,"
+                 "resolution TEXT NOT NULL,"
+                 "rationale TEXT NOT NULL,"
+                 "alternatives_json TEXT NOT NULL,"
+                 "rejected_alternatives_json TEXT NOT NULL,"
+                 "residual_risks_json TEXT NOT NULL,"
+                 "claim_ids_json TEXT NOT NULL,"
+                 "position_ids_json TEXT NOT NULL,"
+                 "evidence_ids_json TEXT NOT NULL,"
+                 "synthesis_id TEXT NOT NULL,"
+                 "synthesis_digest TEXT NOT NULL,"
+                 "evaluation_matrix_digest TEXT NOT NULL,"
+                 "authority_command_id TEXT NOT NULL,"
+                 "user_approval_id TEXT NOT NULL,"
+                 "disposition TEXT NOT NULL,"
+                 "affected_requirement_ids_json TEXT NOT NULL,"
+                 "affected_contract_ids_json TEXT NOT NULL,"
+                 "affected_task_ids_json TEXT NOT NULL,"
+                 "predecessor_decision_id TEXT NOT NULL,"
+                 "quarantined INTEGER NOT NULL,"
+                 "quarantine_reason_en TEXT NOT NULL,"
+                 "schema_version TEXT NOT NULL,"
+                 "record_digest TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL);");
+            Exec("CREATE INDEX IF NOT EXISTS decisions_project ON decisions(project_id, created_at_utc, decision_id);");
+
+            Exec("CREATE TABLE IF NOT EXISTS decision_validity_assessments("
+                 "assessment_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "decision_id TEXT NOT NULL,"
+                 "evaluated_epoch INTEGER NOT NULL,"
+                 "valid INTEGER NOT NULL,"
+                 "stale_evidence INTEGER NOT NULL,"
+                 "requirement_conflict INTEGER NOT NULL,"
+                 "quarantined INTEGER NOT NULL,"
+                 "invalidated_evidence_ids_json TEXT NOT NULL,"
+                 "affected_task_ids_json TEXT NOT NULL,"
+                 "summary_en TEXT NOT NULL,"
+                 "assessed_at_utc TEXT NOT NULL);");
+            Exec("CREATE INDEX IF NOT EXISTS decision_validity_lookup ON decision_validity_assessments(decision_id, assessed_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS work_requests("
+                 "work_request_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "contribution_id TEXT NOT NULL,"
+                 "operation_id TEXT NOT NULL,"
+                 "idempotency_key TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "normalized_scope TEXT NOT NULL,"
+                 "requirement_ids_json TEXT NOT NULL,"
+                 "decision_ids_json TEXT NOT NULL,"
+                 "status TEXT NOT NULL,"
+                 "authorization_command_id TEXT NOT NULL,"
+                 "policy_rule_id TEXT NOT NULL,"
+                 "block_reason_en TEXT NOT NULL,"
+                 "record_digest TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL,"
+                 "updated_at_utc TEXT NOT NULL);");
+            Exec("CREATE INDEX IF NOT EXISTS work_requests_project ON work_requests(project_id, created_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS rd_idempotency("
+                 "idem_key TEXT PRIMARY KEY,"
+                 "payload_digest TEXT NOT NULL,"
+                 "result_record_id TEXT NOT NULL);");
+
+            Exec("CREATE TABLE IF NOT EXISTS engineering_requests("
+                 "request_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "idempotency_key TEXT NOT NULL,"
+                 "current_step INTEGER NOT NULL,"
+                 "payload_json TEXT NOT NULL,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS engineering_requests_idem ON engineering_requests(idempotency_key);");
+
+            Exec("CREATE TABLE IF NOT EXISTS request_context_snapshots("
+                 "snapshot_id TEXT PRIMARY KEY,"
+                 "request_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "request_text TEXT NOT NULL,"
+                 "attachment_digests_json TEXT NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL);");
+
+            Exec("CREATE TABLE IF NOT EXISTS cli_intakes("
+                 "intake_id TEXT PRIMARY KEY,"
+                 "request_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "cli_key TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL,"
+                 "snapshot_id TEXT NOT NULL,"
+                 "context_digest TEXT NOT NULL,"
+                 "intake_digest TEXT NOT NULL,"
+                 "payload_json TEXT NOT NULL,"
+                 "submitted_at_utc TEXT NOT NULL,"
+                 "UNIQUE(request_id, cli_key));");
+
+            Exec("CREATE TABLE IF NOT EXISTS material_questions("
+                 "question_id TEXT PRIMARY KEY,"
+                 "request_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "question_text_en TEXT NOT NULL,"
+                 "raised_by_clis_json TEXT NOT NULL,"
+                 "resolved INTEGER NOT NULL DEFAULT 0,"
+                 "timed_out INTEGER NOT NULL DEFAULT 0,"
+                 "answer_contribution_id TEXT NOT NULL DEFAULT '',"
+                 "answer_text TEXT NOT NULL DEFAULT '',"
+                 "resolved_at_utc TEXT NOT NULL DEFAULT '');");
+
+            Exec("CREATE TABLE IF NOT EXISTS plan_graph_revisions("
+                 "graph_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "request_id TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "graph_revision INTEGER NOT NULL,"
+                 "planning_snapshot_digest TEXT NOT NULL,"
+                 "graph_digest TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL);");
+
+            Exec("CREATE TABLE IF NOT EXISTS task_contract_drafts("
+                 "task_id TEXT PRIMARY KEY,"
+                 "graph_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "request_id TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL,"
+                 "graph_revision INTEGER NOT NULL,"
+                 "planning_snapshot_digest TEXT NOT NULL,"
+                 "title_en TEXT NOT NULL,"
+                 "scope_en TEXT NOT NULL,"
+                 "assigned_cli TEXT NOT NULL,"
+                 "contract_digest TEXT NOT NULL,"
+                 "payload_json TEXT NOT NULL DEFAULT '');");
+
+            Exec("CREATE TABLE IF NOT EXISTS synchronization_barriers("
+                 "barrier_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "request_id TEXT NOT NULL,"
+                 "state INTEGER NOT NULL,"
+                 "payload_json TEXT NOT NULL,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+
+            Exec("CREATE TABLE IF NOT EXISTS cli_plan_applications("
+                 "barrier_id TEXT NOT NULL,"
+                 "cli_key TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "request_id TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL DEFAULT '',"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "receipt_id TEXT NOT NULL DEFAULT '',"
+                 "verified INTEGER NOT NULL DEFAULT 0,"
+                 "failure_reason_en TEXT NOT NULL DEFAULT '',"
+                 "applied_at_utc TEXT NOT NULL DEFAULT '',"
+                 "PRIMARY KEY(barrier_id, cli_key));");
+
+            Exec("CREATE TABLE IF NOT EXISTS fencing_watermarks("
+                 "scope_key TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL DEFAULT '',"
+                 "min_valid_fencing_version INTEGER NOT NULL DEFAULT 1,"
+                 "next_fencing_version INTEGER NOT NULL DEFAULT 1,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS fencing_watermarks_project ON fencing_watermarks(project_id, task_id);");
+
+            Exec("CREATE TABLE IF NOT EXISTS scheduling_holds("
+                 "hold_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "hold_kind TEXT NOT NULL,"
+                 "owner_id TEXT NOT NULL,"
+                 "active INTEGER NOT NULL DEFAULT 1,"
+                 "reason_en TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "released_at_utc TEXT NOT NULL DEFAULT '');");
+            Exec("CREATE INDEX IF NOT EXISTS scheduling_holds_project ON scheduling_holds(project_id, active);");
+
+            Exec("CREATE TABLE IF NOT EXISTS handoffs("
+                 "handoff_id TEXT PRIMARY KEY,"
+                 "idempotency_key TEXT NOT NULL,"
+                 "request_digest TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "cli_key TEXT NOT NULL,"
+                 "source_session_id TEXT NOT NULL,"
+                 "successor_session_id TEXT NOT NULL DEFAULT '',"
+                 "rejected_successors_json TEXT NOT NULL DEFAULT '[]',"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "snapshot_digest TEXT NOT NULL DEFAULT '',"
+                 "affected_operations_json TEXT NOT NULL DEFAULT '[]',"
+                 "state TEXT NOT NULL,"
+                 "resume_target_phase TEXT NOT NULL,"
+                 "hold_active INTEGER NOT NULL DEFAULT 0,"
+                 "record_version INTEGER NOT NULL DEFAULT 0,"
+                 "started_at_active_ms INTEGER NOT NULL DEFAULT 0,"
+                 "deadline_active_ms INTEGER NOT NULL DEFAULT 0,"
+                 "source_leases_fenced INTEGER NOT NULL DEFAULT 0,"
+                 "source_fence_floor INTEGER NOT NULL DEFAULT 0,"
+                 "source_retired_by_gateway INTEGER NOT NULL DEFAULT 0,"
+                 "source_effects_ceased INTEGER NOT NULL DEFAULT 0,"
+                 "successor_probed INTEGER NOT NULL DEFAULT 0,"
+                 "context_and_barrier_applied INTEGER NOT NULL DEFAULT 0,"
+                 "blocked_error_code TEXT NOT NULL DEFAULT '',"
+                 "blocked_message_en TEXT NOT NULL DEFAULT '',"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS handoffs_project ON handoffs(project_id, cli_key, state);");
+            Exec("CREATE INDEX IF NOT EXISTS handoffs_idem ON handoffs(idempotency_key);");
+
+            Exec("CREATE TABLE IF NOT EXISTS workflow_runs("
+                 "workflow_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "contribution_id TEXT NOT NULL,"
+                 "submission_id TEXT NOT NULL,"
+                 "request_id TEXT NOT NULL DEFAULT '',"
+                 "work_kind TEXT NOT NULL,"
+                 "phase TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "active INTEGER NOT NULL DEFAULT 1,"
+                 "blocked_reason_en TEXT NOT NULL DEFAULT '',"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS workflow_runs_project ON workflow_runs(project_id, active);");
+
+            Exec("CREATE TABLE IF NOT EXISTS task_workspaces("
+                 "workspace_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL,"
+                 "attempt_id TEXT NOT NULL,"
+                 "canonical_project_root TEXT NOT NULL,"
+                 "staging_root TEXT NOT NULL,"
+                 "allowed_write_scope_json TEXT NOT NULL DEFAULT '[]',"
+                 "forbidden_paths_json TEXT NOT NULL DEFAULT '[]',"
+                 "baseline_json TEXT NOT NULL DEFAULT '{}',"
+                 "active INTEGER NOT NULL DEFAULT 1,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS task_workspaces_project ON task_workspaces(project_id, task_id, active);");
+
+            Exec("CREATE TABLE IF NOT EXISTS evidence_manifests("
+                 "manifest_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL,"
+                 "attempt_id TEXT NOT NULL DEFAULT '',"
+                 "fencing_version INTEGER NOT NULL DEFAULT 0,"
+                 "manifest_digest TEXT NOT NULL DEFAULT '',"
+                 "payload_json TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS evidence_manifests_lookup ON evidence_manifests(project_id, task_id, created_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS validation_verdicts("
+                 "matrix_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL,"
+                 "attempt_id TEXT NOT NULL DEFAULT '',"
+                 "work_kind TEXT NOT NULL DEFAULT 'SOFTWARE_CODE',"
+                 "state TEXT NOT NULL DEFAULT 'PENDING',"
+                 "all_blocking_passed INTEGER NOT NULL DEFAULT 0,"
+                 "manifest_digest TEXT NOT NULL DEFAULT '',"
+                 "payload_json TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS validation_verdicts_lookup ON validation_verdicts(project_id, task_id, state, created_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS repair_attempts("
+                 "repair_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL,"
+                 "attempt_id TEXT NOT NULL DEFAULT '',"
+                 "attempt_number INTEGER NOT NULL DEFAULT 0,"
+                 "state TEXT NOT NULL DEFAULT 'DIAGNOSED',"
+                 "failure_signature TEXT NOT NULL DEFAULT '',"
+                 "payload_json TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS repair_attempts_lookup ON repair_attempts(project_id, task_id, attempt_number);");
+
+            Exec("CREATE TABLE IF NOT EXISTS publication_journals("
+                 "publication_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL,"
+                 "attempt_id TEXT NOT NULL DEFAULT '',"
+                 "fencing_version INTEGER NOT NULL DEFAULT 0,"
+                 "state TEXT NOT NULL DEFAULT 'INTENDED',"
+                 "journal_directory TEXT NOT NULL DEFAULT '',"
+                 "payload_json TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS publication_journals_lookup ON publication_journals(project_id, task_id, state, created_at_utc);");
+
+            Exec("CREATE TABLE IF NOT EXISTS delivery_summaries("
+                 "summary_id TEXT PRIMARY KEY,"
+                 "publication_id TEXT NOT NULL DEFAULT '',"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL,"
+                 "attempt_id TEXT NOT NULL DEFAULT '',"
+                 "disposition TEXT NOT NULL DEFAULT 'FAILED',"
+                 "card_title_en TEXT NOT NULL DEFAULT '',"
+                 "summary_en TEXT NOT NULL DEFAULT '',"
+                 "payload_json TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS delivery_summaries_lookup ON delivery_summaries(project_id, task_id, publication_id, disposition, created_at_utc);");
+
+            Exec("PRAGMA user_version=7;");
             Exec("COMMIT;");
             if (!backupPathForManifest.empty())
             {
@@ -5293,11 +5736,252 @@ namespace mayasaba
     }
     void Storage::ReconcileCrashOperations()
     {
-        // Storage does not originate project binding authority. Keep observations
-        // for an explicit Project-service recovery; restart must not adopt roots.
-        for (auto const& op : UnreconciledDirectoryOperations())
-            RecordDirectoryUncertain(op.operationId, op.state == "INTENDED" ?
-                "PHYSICAL_OUTCOME_UNKNOWN" : "CREATED_DIRECTORY_REQUIRES_EXPLICIT_SELECTION");
+        std::lock_guard lock(mutex_);
+        BeginRecoveryTransaction_locked();
+        try
+        {
+            // 1. Directory operations: Storage does not originate project binding authority.
+            // Keep observations for an explicit Project-service recovery; restart must not adopt roots.
+            Exec("UPDATE directory_operations SET error_message='PHYSICAL_OUTCOME_UNKNOWN', "
+                 "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='INTENDED';");
+            Exec("UPDATE directory_operations SET error_message='CREATED_DIRECTORY_REQUIRES_EXPLICIT_SELECTION', "
+                 "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='CREATED';");
+
+            // 2. Tasks in RUNNING or VERIFYING cannot continue across process restart:
+            // transition safely to BLOCKED and bump minimum_valid_fencing_version + fencing_watermarks by +1.
+            struct CrashedTaskInfo
+            {
+                std::string taskId;
+                std::string projectId;
+                std::uint64_t minValidFence{1};
+            };
+            std::vector<CrashedTaskInfo> crashedTasks;
+            {
+                Statement q(db_, "SELECT task_id, project_id, minimum_valid_fencing_version "
+                                 "FROM tasks WHERE state IN ('RUNNING', 'VERIFYING');");
+                int rc{};
+                while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+                {
+                    CrashedTaskInfo info;
+                    info.taskId = Text(q.value, 0);
+                    info.projectId = Text(q.value, 1);
+                    info.minValidFence = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 2));
+                    crashedTasks.push_back(std::move(info));
+                }
+                Check(rc, db_);
+            }
+
+            // 3. Leases in ACTIVE, REQUESTED, EXPIRING, or REVOKING from a prior process
+            // transition to EXPIRED (or REVOKED if REVOKING) with fenced = 1.
+            struct CrashedLeaseInfo
+            {
+                std::string leaseId;
+                std::string projectId;
+                std::string taskId;
+                std::string cliKey;
+                std::string state;
+                std::uint64_t fencingVersion{1};
+            };
+            std::vector<CrashedLeaseInfo> crashedLeases;
+            {
+                Statement q(db_, "SELECT lease_id, project_id, task_id, cli_key, state, fencing_version "
+                                 "FROM leases WHERE state IN ('ACTIVE', 'REQUESTED', 'EXPIRING', 'REVOKING');");
+                int rc{};
+                while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+                {
+                    CrashedLeaseInfo info;
+                    info.leaseId = Text(q.value, 0);
+                    info.projectId = Text(q.value, 1);
+                    info.taskId = Text(q.value, 2);
+                    info.cliKey = Text(q.value, 3);
+                    info.state = Text(q.value, 4);
+                    info.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 5));
+                    crashedLeases.push_back(std::move(info));
+                }
+                Check(rc, db_);
+            }
+
+            std::unordered_map<std::string, std::uint64_t> maxCrashedLeaseFenceByTask;
+            for (auto const& l : crashedLeases)
+            {
+                auto& cur = maxCrashedLeaseFenceByTask[l.taskId];
+                cur = std::max(cur, l.fencingVersion);
+            }
+
+            auto bumpTaskWatermark_locked = [&](std::string const& projectId,
+                                                std::string const& taskId,
+                                                std::uint64_t newMinFence)
+            {
+                Statement updWm(db_,
+                    "UPDATE fencing_watermarks SET "
+                    "min_valid_fencing_version=MAX(min_valid_fencing_version+1, ?2), "
+                    "next_fencing_version=MAX(next_fencing_version, MAX(min_valid_fencing_version+1, ?2)), "
+                    "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE task_id=?1;");
+                Bind(updWm.value, 1, taskId);
+                sqlite3_bind_int64(updWm.value, 2, static_cast<sqlite3_int64>(newMinFence));
+                Check(sqlite3_step(updWm.value), db_);
+                if (sqlite3_changes(db_) == 0)
+                {
+                    std::string const scopeKey = TaskFencingScopeKey(projectId, taskId);
+                    Statement insWm(db_,
+                        "INSERT INTO fencing_watermarks(scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version) "
+                        "VALUES(?1,?2,?3,?4,?4) "
+                        "ON CONFLICT(scope_key) DO UPDATE SET "
+                        "min_valid_fencing_version=MAX(fencing_watermarks.min_valid_fencing_version+1, excluded.min_valid_fencing_version), "
+                        "next_fencing_version=MAX(fencing_watermarks.next_fencing_version, MAX(fencing_watermarks.min_valid_fencing_version+1, excluded.min_valid_fencing_version)), "
+                        "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+                    Bind(insWm.value, 1, scopeKey);
+                    Bind(insWm.value, 2, projectId);
+                    Bind(insWm.value, 3, taskId);
+                    sqlite3_bind_int64(insWm.value, 4, static_cast<sqlite3_int64>(newMinFence));
+                    Check(sqlite3_step(insWm.value), db_);
+                }
+            };
+
+            std::unordered_set<std::string> bumpedTasks;
+            for (auto const& t : crashedTasks)
+            {
+                std::uint64_t const maxLeaseFence = maxCrashedLeaseFenceByTask.count(t.taskId)
+                    ? maxCrashedLeaseFenceByTask[t.taskId] : 0;
+                std::uint64_t const newMinFence = std::max(t.minValidFence, maxLeaseFence) + 1;
+
+                Statement upd(db_,
+                    "UPDATE tasks SET state='BLOCKED', "
+                    "last_error_en='Interrupted by application restart; explicit recovery required before resuming.', "
+                    "minimum_valid_fencing_version=?2, "
+                    "record_version=record_version+1, "
+                    "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE task_id=?1;");
+                Bind(upd.value, 1, t.taskId);
+                sqlite3_bind_int64(upd.value, 2, static_cast<sqlite3_int64>(newMinFence));
+                Check(sqlite3_step(upd.value), db_);
+
+                bumpTaskWatermark_locked(t.projectId, t.taskId, newMinFence);
+                bumpedTasks.insert(t.taskId);
+            }
+
+            for (auto const& l : crashedLeases)
+            {
+                std::string const nextState = (l.state == "REVOKING") ? "REVOKED" : "EXPIRED";
+                Statement updL(db_,
+                    "UPDATE leases SET state=?2, fenced=1, record_version=record_version+1, "
+                    "last_error_en='Lease invalidated by application restart; explicit recovery required before resuming.', "
+                    "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE lease_id=?1;");
+                Bind(updL.value, 1, l.leaseId);
+                Bind(updL.value, 2, nextState);
+                Check(sqlite3_step(updL.value), db_);
+
+                if (bumpedTasks.find(l.taskId) == bumpedTasks.end())
+                {
+                    std::uint64_t curTaskFence = 1;
+                    {
+                        Statement qt(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+                        Bind(qt.value, 1, l.taskId);
+                        if (sqlite3_step(qt.value) == SQLITE_ROW)
+                            curTaskFence = static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 0));
+                    }
+                    std::uint64_t const newMinFence = std::max(curTaskFence, l.fencingVersion) + 1;
+                    Statement updT(db_,
+                        "UPDATE tasks SET minimum_valid_fencing_version=?2, record_version=record_version+1, "
+                        "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=?1;");
+                    Bind(updT.value, 1, l.taskId);
+                    sqlite3_bind_int64(updT.value, 2, static_cast<sqlite3_int64>(newMinFence));
+                    Check(sqlite3_step(updT.value), db_);
+
+                    bumpTaskWatermark_locked(l.projectId, l.taskId, newMinFence);
+                    bumpedTasks.insert(l.taskId);
+                }
+            }
+
+            // 4. Non-terminal handoffs (#9): preserve hold_active = 1, ensure active scheduling_holds
+            // row exists, and keep/bump source fences intact.
+            struct ActiveHandoffInfo
+            {
+                std::string handoffId;
+                std::string projectId;
+                std::string cliKey;
+                std::string sourceSessionId;
+                std::uint64_t sourceFenceFloor{0};
+            };
+            std::vector<ActiveHandoffInfo> activeHandoffs;
+            {
+                Statement qh(db_,
+                    "SELECT handoff_id, project_id, cli_key, source_session_id, source_fence_floor "
+                    "FROM handoffs WHERE state IN ('FENCING_SOURCE', 'AWAITING_SUCCESSOR', 'SYNCHRONIZING', 'READY_TO_RELEASE', 'BLOCKED');");
+                int rc{};
+                while ((rc = sqlite3_step(qh.value)) == SQLITE_ROW)
+                {
+                    ActiveHandoffInfo h;
+                    h.handoffId = Text(qh.value, 0);
+                    h.projectId = Text(qh.value, 1);
+                    h.cliKey = Text(qh.value, 2);
+                    h.sourceSessionId = Text(qh.value, 3);
+                    h.sourceFenceFloor = static_cast<std::uint64_t>(sqlite3_column_int64(qh.value, 4));
+                    activeHandoffs.push_back(std::move(h));
+                }
+                Check(rc, db_);
+            }
+            for (auto const& h : activeHandoffs)
+            {
+                Statement fl(db_,
+                    "UPDATE leases SET fenced=1, "
+                    "state=CASE WHEN state IN ('ACTIVE','REQUESTED','EXPIRING','REVOKING') THEN 'REVOKED' ELSE state END, "
+                    "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE project_id=?1 AND cli_key=?2 AND (?3='' OR session_id=?3);");
+                Bind(fl.value, 1, h.projectId);
+                Bind(fl.value, 2, h.cliKey);
+                Bind(fl.value, 3, h.sourceSessionId);
+                Check(sqlite3_step(fl.value), db_);
+
+                std::uint64_t maxFence = std::max<std::uint64_t>(h.sourceFenceFloor, 1);
+                {
+                    Statement qf(db_, "SELECT COALESCE(MAX(fencing_version), 0) FROM leases WHERE project_id=?1 AND cli_key=?2;");
+                    Bind(qf.value, 1, h.projectId);
+                    Bind(qf.value, 2, h.cliKey);
+                    if (sqlite3_step(qf.value) == SQLITE_ROW)
+                    {
+                        maxFence = std::max(maxFence, static_cast<std::uint64_t>(sqlite3_column_int64(qf.value, 0)));
+                    }
+                }
+
+                Statement uh(db_,
+                    "UPDATE handoffs SET hold_active=1, source_leases_fenced=1, source_fence_floor=?2, "
+                    "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE handoff_id=?1;");
+                Bind(uh.value, 1, h.handoffId);
+                sqlite3_bind_int64(uh.value, 2, static_cast<sqlite3_int64>(maxFence));
+                Check(sqlite3_step(uh.value), db_);
+
+                std::string const holdId = "handoff:" + h.handoffId;
+                Statement sh(db_,
+                    "INSERT INTO scheduling_holds(hold_id, project_id, hold_kind, owner_id, active, reason_en) "
+                    "VALUES(?1, ?2, 'HANDOFF', ?3, 1, 'Orchestrator Handoff #9 hold preserved across restart.') "
+                    "ON CONFLICT(hold_id) DO UPDATE SET active=1, released_at_utc='', "
+                    "reason_en='Orchestrator Handoff #9 hold preserved across restart.';");
+                Bind(sh.value, 1, holdId);
+                Bind(sh.value, 2, h.projectId);
+                Bind(sh.value, 3, h.cliKey);
+                Check(sqlite3_step(sh.value), db_);
+            }
+
+            // 5. publication_journals in COMMITTING / INTERRUPTED_UNKNOWN are preserved visibly
+            // for RecoverInterruptedPublication reconciliation (no silent deletion or mutation).
+
+            // 6. Active workflow_runs remain active=1 and flagged for explicit Start + recovery resume.
+            Exec("UPDATE workflow_runs SET "
+                 "blocked_reason_en=CASE WHEN blocked_reason_en='' THEN "
+                 "'Interrupted by application restart; explicit Start and recovery resume required.' "
+                 "ELSE blocked_reason_en END, "
+                 "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                 "WHERE active=1;");
+
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
     }
     std::optional<std::string> Storage::LastBoundProject()
     {
@@ -8620,5 +9304,2395 @@ namespace mayasaba
         }
         Check(rc, db_);
         return out;
+    }
+
+    // ----------------------------------------------------------------------
+    // Schema v7: Tasks, Leases, Fencing, Holds, Handoff #9, WorkflowRuns,
+    // Workspaces, Evidence, Validation/Repair, PublicationJournal, Delivery
+    // ----------------------------------------------------------------------
+
+    void Storage::SetProjectApprovedEpoch(std::string const& projectId, std::uint64_t approvedEpoch)
+    {
+        if (projectId.empty()) throw std::runtime_error("SetProjectApprovedEpoch requires non-empty projectId");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "UPDATE projects SET approved_epoch=?2, version=version+1 WHERE id=?1;");
+            Bind(q.value, 1, projectId);
+            sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(approvedEpoch));
+            Check(sqlite3_step(q.value), db_);
+            if (sqlite3_changes(db_) == 0)
+                throw std::runtime_error("Project not found for SetProjectApprovedEpoch");
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::string Storage::TaskFencingScopeKey(std::string const& projectId, std::string const& taskId)
+    {
+        return "task:" + projectId + ":" + taskId;
+    }
+
+    void Storage::UpsertTask(TaskRecord const& task)
+    {
+        if (task.taskId.empty() || task.projectId.empty())
+            throw std::runtime_error("Invalid TaskRecord: taskId and projectId are required");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::uint64_t existingMinFence = 1;
+            {
+                Statement qf(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+                Bind(qf.value, 1, task.taskId);
+                if (sqlite3_step(qf.value) == SQLITE_ROW)
+                    existingMinFence = static_cast<std::uint64_t>(sqlite3_column_int64(qf.value, 0));
+            }
+            std::uint64_t const effectiveMinFence = std::max<std::uint64_t>({1ULL, existingMinFence, task.minimumValidFencingVersion});
+
+            Statement q(db_,
+                "INSERT INTO tasks(task_id, project_id, approved_epoch, graph_revision, task_contract_digest, "
+                "state, assigned_cli, record_version, created_at_utc, updated_at_utc, work_request_id, "
+                "snapshot_digest, dependencies_json, read_scope_json, write_scope_json, forbidden_paths_json, "
+                "allowed_capabilities_json, blocking_criteria_json, write_capable, max_active_duration_ms, "
+                "attempt_sequence, active_attempt_id, active_lease_id, minimum_valid_fencing_version, last_error_en) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,"
+                "CASE WHEN ?9='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?9 END,"
+                "strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+                "?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24) "
+                "ON CONFLICT(task_id) DO UPDATE SET "
+                "approved_epoch=excluded.approved_epoch, graph_revision=excluded.graph_revision, "
+                "task_contract_digest=excluded.task_contract_digest, state=excluded.state, "
+                "assigned_cli=excluded.assigned_cli, record_version=excluded.record_version, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
+                "work_request_id=excluded.work_request_id, snapshot_digest=excluded.snapshot_digest, "
+                "dependencies_json=excluded.dependencies_json, read_scope_json=excluded.read_scope_json, "
+                "write_scope_json=excluded.write_scope_json, forbidden_paths_json=excluded.forbidden_paths_json, "
+                "allowed_capabilities_json=excluded.allowed_capabilities_json, "
+                "blocking_criteria_json=excluded.blocking_criteria_json, write_capable=excluded.write_capable, "
+                "max_active_duration_ms=excluded.max_active_duration_ms, attempt_sequence=excluded.attempt_sequence, "
+                "active_attempt_id=excluded.active_attempt_id, active_lease_id=excluded.active_lease_id, "
+                "minimum_valid_fencing_version=MAX(tasks.minimum_valid_fencing_version, excluded.minimum_valid_fencing_version), "
+                "last_error_en=excluded.last_error_en;");
+            Bind(q.value, 1, task.taskId);
+            Bind(q.value, 2, task.projectId);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(task.approvedEpoch));
+            sqlite3_bind_int64(q.value, 4, static_cast<sqlite3_int64>(task.graphRevision));
+            Bind(q.value, 5, task.taskContractDigest);
+            Bind(q.value, 6, task.state);
+            Bind(q.value, 7, task.assignedCli);
+            sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(task.recordVersion));
+            Bind(q.value, 9, task.createdAtUtc);
+            Bind(q.value, 10, task.workRequestId);
+            Bind(q.value, 11, task.snapshotDigest);
+            Bind(q.value, 12, task.dependenciesJson);
+            Bind(q.value, 13, task.readScopeJson);
+            Bind(q.value, 14, task.writeScopeJson);
+            Bind(q.value, 15, task.forbiddenPathsJson);
+            Bind(q.value, 16, task.allowedCapabilitiesJson);
+            Bind(q.value, 17, task.blockingCriteriaJson);
+            sqlite3_bind_int(q.value, 18, task.writeCapable ? 1 : 0);
+            sqlite3_bind_int64(q.value, 19, static_cast<sqlite3_int64>(task.maxActiveDurationMs));
+            sqlite3_bind_int64(q.value, 20, static_cast<sqlite3_int64>(task.attemptSequence));
+            Bind(q.value, 21, task.activeAttemptId);
+            Bind(q.value, 22, task.activeLeaseId);
+            sqlite3_bind_int64(q.value, 23, static_cast<sqlite3_int64>(effectiveMinFence));
+            Bind(q.value, 24, task.lastErrorEn);
+            Check(sqlite3_step(q.value), db_);
+
+            std::string const scopeKey = TaskFencingScopeKey(task.projectId, task.taskId);
+            Statement wm(db_,
+                "INSERT INTO fencing_watermarks(scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version) "
+                "VALUES(?1,?2,?3,?4,?4) "
+                "ON CONFLICT(scope_key) DO UPDATE SET "
+                "min_valid_fencing_version=MAX(fencing_watermarks.min_valid_fencing_version, excluded.min_valid_fencing_version), "
+                "next_fencing_version=MAX(fencing_watermarks.next_fencing_version, excluded.min_valid_fencing_version), "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(wm.value, 1, scopeKey);
+            Bind(wm.value, 2, task.projectId);
+            Bind(wm.value, 3, task.taskId);
+            sqlite3_bind_int64(wm.value, 4, static_cast<sqlite3_int64>(effectiveMinFence));
+            Check(sqlite3_step(wm.value), db_);
+
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    namespace
+    {
+        TaskRecord ReadTaskRow(sqlite3_stmt* s)
+        {
+            TaskRecord t;
+            t.taskId = reinterpret_cast<char const*>(sqlite3_column_text(s, 0)) ? std::string(reinterpret_cast<char const*>(sqlite3_column_text(s, 0)), static_cast<std::size_t>(sqlite3_column_bytes(s, 0))) : "";
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            t.projectId = col(1);
+            t.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 2));
+            t.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(s, 3));
+            t.taskContractDigest = col(4);
+            t.state = col(5);
+            t.assignedCli = col(6);
+            t.recordVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 7));
+            t.createdAtUtc = col(8);
+            t.updatedAtUtc = col(9);
+            t.workRequestId = col(10);
+            t.snapshotDigest = col(11);
+            t.dependenciesJson = col(12);
+            t.readScopeJson = col(13);
+            t.writeScopeJson = col(14);
+            t.forbiddenPathsJson = col(15);
+            t.allowedCapabilitiesJson = col(16);
+            t.blockingCriteriaJson = col(17);
+            t.writeCapable = sqlite3_column_int(s, 18) != 0;
+            t.maxActiveDurationMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 19));
+            t.attemptSequence = static_cast<std::uint64_t>(sqlite3_column_int64(s, 20));
+            t.activeAttemptId = col(21);
+            t.activeLeaseId = col(22);
+            t.minimumValidFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 23));
+            t.lastErrorEn = col(24);
+            return t;
+        }
+
+        LeaseRecord ReadLeaseRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            LeaseRecord l;
+            l.leaseId = col(0);
+            l.projectId = col(1);
+            l.taskId = col(2);
+            l.attemptId = col(3);
+            l.cliKey = col(4);
+            l.sessionId = col(5);
+            l.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 6));
+            l.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 7));
+            l.state = col(8);
+            l.consumedActiveMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 9));
+            l.createdAtUtc = col(10);
+            l.updatedAtUtc = col(11);
+            l.recordVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 12));
+            l.renewCount = static_cast<std::uint64_t>(sqlite3_column_int64(s, 13));
+            l.fenced = sqlite3_column_int(s, 14) != 0;
+            l.issuedAtActiveMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 15));
+            l.expiresAtActiveMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 16));
+            l.maxExpiresAtActiveMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 17));
+            l.lastErrorEn = col(18);
+            return l;
+        }
+    }
+
+    std::optional<TaskRecord> Storage::GetTask(std::string const& taskId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT task_id, project_id, approved_epoch, graph_revision, task_contract_digest, state, "
+            "assigned_cli, record_version, created_at_utc, updated_at_utc, work_request_id, snapshot_digest, "
+            "dependencies_json, read_scope_json, write_scope_json, forbidden_paths_json, allowed_capabilities_json, "
+            "blocking_criteria_json, write_capable, max_active_duration_ms, attempt_sequence, active_attempt_id, "
+            "active_lease_id, minimum_valid_fencing_version, last_error_en "
+            "FROM tasks WHERE task_id=?1;");
+        Bind(q.value, 1, taskId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadTaskRow(q.value);
+    }
+
+    std::vector<TaskRecord> Storage::LoadTasks(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<TaskRecord> out;
+        Statement q(db_,
+            "SELECT task_id, project_id, approved_epoch, graph_revision, task_contract_digest, state, "
+            "assigned_cli, record_version, created_at_utc, updated_at_utc, work_request_id, snapshot_digest, "
+            "dependencies_json, read_scope_json, write_scope_json, forbidden_paths_json, allowed_capabilities_json, "
+            "blocking_criteria_json, write_capable, max_active_duration_ms, attempt_sequence, active_attempt_id, "
+            "active_lease_id, minimum_valid_fencing_version, last_error_en "
+            "FROM tasks WHERE project_id=?1 ORDER BY created_at_utc ASC, task_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadTaskRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpsertLease(LeaseRecord const& lease)
+    {
+        if (lease.leaseId.empty() || lease.projectId.empty() || lease.taskId.empty())
+            throw std::runtime_error("Invalid LeaseRecord: leaseId, projectId, and taskId are required");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            if (lease.state == "ACTIVE" || lease.state == "REQUESTED")
+            {
+                std::uint64_t minValid = 1;
+                {
+                    Statement qt(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+                    Bind(qt.value, 1, lease.taskId);
+                    if (sqlite3_step(qt.value) == SQLITE_ROW)
+                        minValid = std::max(minValid, static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 0)));
+                }
+                {
+                    Statement qw(db_, "SELECT COALESCE(MAX(min_valid_fencing_version), 1) FROM fencing_watermarks WHERE task_id=?1;");
+                    Bind(qw.value, 1, lease.taskId);
+                    if (sqlite3_step(qw.value) == SQLITE_ROW)
+                        minValid = std::max(minValid, static_cast<std::uint64_t>(sqlite3_column_int64(qw.value, 0)));
+                }
+                if (lease.fencingVersion < minValid)
+                {
+                    throw std::runtime_error("Stale fencingVersion rejected on UpsertLease (" +
+                        std::to_string(lease.fencingVersion) + " < " + std::to_string(minValid) + ").");
+                }
+            }
+
+            Statement q(db_,
+                "INSERT INTO leases(lease_id, project_id, task_id, attempt_id, cli_key, session_id, "
+                "approved_epoch, fencing_version, state, consumed_active_ms, created_at_utc, updated_at_utc, "
+                "record_version, renew_count, fenced, issued_at_active_ms, expires_at_active_ms, "
+                "max_expires_at_active_ms, last_error_en) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,"
+                "CASE WHEN ?11='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?11 END,"
+                "strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+                "?12,?13,?14,?15,?16,?17,?18) "
+                "ON CONFLICT(lease_id) DO UPDATE SET "
+                "session_id=excluded.session_id, approved_epoch=excluded.approved_epoch, "
+                "fencing_version=excluded.fencing_version, state=excluded.state, "
+                "consumed_active_ms=excluded.consumed_active_ms, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
+                "record_version=excluded.record_version, renew_count=excluded.renew_count, "
+                "fenced=excluded.fenced, issued_at_active_ms=excluded.issued_at_active_ms, "
+                "expires_at_active_ms=excluded.expires_at_active_ms, "
+                "max_expires_at_active_ms=excluded.max_expires_at_active_ms, "
+                "last_error_en=excluded.last_error_en;");
+            Bind(q.value, 1, lease.leaseId);
+            Bind(q.value, 2, lease.projectId);
+            Bind(q.value, 3, lease.taskId);
+            Bind(q.value, 4, lease.attemptId);
+            Bind(q.value, 5, lease.cliKey);
+            Bind(q.value, 6, lease.sessionId);
+            sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(lease.approvedEpoch));
+            sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(lease.fencingVersion));
+            Bind(q.value, 9, lease.state);
+            sqlite3_bind_int64(q.value, 10, static_cast<sqlite3_int64>(lease.consumedActiveMs));
+            Bind(q.value, 11, lease.createdAtUtc);
+            sqlite3_bind_int64(q.value, 12, static_cast<sqlite3_int64>(lease.recordVersion));
+            sqlite3_bind_int64(q.value, 13, static_cast<sqlite3_int64>(lease.renewCount));
+            sqlite3_bind_int(q.value, 14, lease.fenced ? 1 : 0);
+            sqlite3_bind_int64(q.value, 15, static_cast<sqlite3_int64>(lease.issuedAtActiveMs));
+            sqlite3_bind_int64(q.value, 16, static_cast<sqlite3_int64>(lease.expiresAtActiveMs));
+            sqlite3_bind_int64(q.value, 17, static_cast<sqlite3_int64>(lease.maxExpiresAtActiveMs));
+            Bind(q.value, 18, lease.lastErrorEn);
+            Check(sqlite3_step(q.value), db_);
+
+            std::string const scopeKey = TaskFencingScopeKey(lease.projectId, lease.taskId);
+            Statement wm(db_,
+                "INSERT INTO fencing_watermarks(scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version) "
+                "VALUES(?1,?2,?3,1,?4) "
+                "ON CONFLICT(scope_key) DO UPDATE SET "
+                "next_fencing_version=MAX(fencing_watermarks.next_fencing_version, excluded.next_fencing_version), "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(wm.value, 1, scopeKey);
+            Bind(wm.value, 2, lease.projectId);
+            Bind(wm.value, 3, lease.taskId);
+            sqlite3_bind_int64(wm.value, 4, static_cast<sqlite3_int64>(lease.fencingVersion + 1));
+            Check(sqlite3_step(wm.value), db_);
+
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<LeaseRecord> Storage::GetLease(std::string const& leaseId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT lease_id, project_id, task_id, attempt_id, cli_key, session_id, approved_epoch, "
+            "fencing_version, state, consumed_active_ms, created_at_utc, updated_at_utc, record_version, "
+            "renew_count, fenced, issued_at_active_ms, expires_at_active_ms, max_expires_at_active_ms, last_error_en "
+            "FROM leases WHERE lease_id=?1;");
+        Bind(q.value, 1, leaseId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadLeaseRow(q.value);
+    }
+
+    std::vector<LeaseRecord> Storage::LoadLeases(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<LeaseRecord> out;
+        Statement q(db_,
+            "SELECT lease_id, project_id, task_id, attempt_id, cli_key, session_id, approved_epoch, "
+            "fencing_version, state, consumed_active_ms, created_at_utc, updated_at_utc, record_version, "
+            "renew_count, fenced, issued_at_active_ms, expires_at_active_ms, max_expires_at_active_ms, last_error_en "
+            "FROM leases WHERE project_id=?1 ORDER BY created_at_utc ASC, lease_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadLeaseRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    FencingWatermarkRecord Storage::UpsertFencingWatermark(FencingWatermarkRecord const& watermark)
+    {
+        if (watermark.scopeKey.empty() || watermark.projectId.empty())
+            throw std::runtime_error("FencingWatermarkRecord requires non-empty scopeKey and projectId");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::uint64_t const minValid = std::max<std::uint64_t>(1, watermark.minValidFencingVersion);
+            std::uint64_t const nextVer = std::max<std::uint64_t>(minValid, watermark.nextFencingVersion);
+            Statement ins(db_,
+                "INSERT INTO fencing_watermarks(scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version) "
+                "VALUES(?1,?2,?3,?4,?5) "
+                "ON CONFLICT(scope_key) DO UPDATE SET "
+                "project_id=excluded.project_id, "
+                "task_id=CASE WHEN excluded.task_id<>'' THEN excluded.task_id ELSE fencing_watermarks.task_id END, "
+                "min_valid_fencing_version=MAX(fencing_watermarks.min_valid_fencing_version, excluded.min_valid_fencing_version), "
+                "next_fencing_version=MAX(fencing_watermarks.next_fencing_version, excluded.next_fencing_version, "
+                "  MAX(fencing_watermarks.min_valid_fencing_version, excluded.min_valid_fencing_version)), "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(ins.value, 1, watermark.scopeKey);
+            Bind(ins.value, 2, watermark.projectId);
+            Bind(ins.value, 3, watermark.taskId);
+            sqlite3_bind_int64(ins.value, 4, static_cast<sqlite3_int64>(minValid));
+            sqlite3_bind_int64(ins.value, 5, static_cast<sqlite3_int64>(nextVer));
+            Check(sqlite3_step(ins.value), db_);
+
+            Statement fetch(db_,
+                "SELECT scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version, updated_at_utc "
+                "FROM fencing_watermarks WHERE scope_key=?1;");
+            Bind(fetch.value, 1, watermark.scopeKey);
+            Check(sqlite3_step(fetch.value), db_);
+            FencingWatermarkRecord out;
+            out.scopeKey = Text(fetch.value, 0);
+            out.projectId = Text(fetch.value, 1);
+            out.taskId = Text(fetch.value, 2);
+            out.minValidFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(fetch.value, 3));
+            out.nextFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(fetch.value, 4));
+            out.updatedAtUtc = Text(fetch.value, 5);
+            Exec("COMMIT;");
+            return out;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<FencingWatermarkRecord> Storage::GetFencingWatermark(std::string const& scopeKey)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version, updated_at_utc "
+            "FROM fencing_watermarks WHERE scope_key=?1;");
+        Bind(q.value, 1, scopeKey);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        FencingWatermarkRecord r;
+        r.scopeKey = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.taskId = Text(q.value, 2);
+        r.minValidFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3));
+        r.nextFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+        r.updatedAtUtc = Text(q.value, 5);
+        return r;
+    }
+
+    std::vector<FencingWatermarkRecord> Storage::LoadFencingWatermarks(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<FencingWatermarkRecord> out;
+        Statement q(db_,
+            "SELECT scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version, updated_at_utc "
+            "FROM fencing_watermarks WHERE project_id=?1 ORDER BY scope_key;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            FencingWatermarkRecord r;
+            r.scopeKey = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.minValidFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3));
+            r.nextFencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.updatedAtUtc = Text(q.value, 5);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    std::uint64_t Storage::AllocateFencingVersion(
+        std::string const& scopeKey,
+        std::string const& projectId,
+        std::string const& taskId)
+    {
+        if (scopeKey.empty() || projectId.empty())
+            throw std::runtime_error("AllocateFencingVersion requires non-empty scopeKey and projectId");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::uint64_t allocated = 1;
+            {
+                Statement q(db_,
+                    "SELECT min_valid_fencing_version, next_fencing_version "
+                    "FROM fencing_watermarks WHERE scope_key=?1;");
+                Bind(q.value, 1, scopeKey);
+                if (sqlite3_step(q.value) == SQLITE_ROW)
+                {
+                    auto const minValid = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+                    auto const nextVer = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 1));
+                    allocated = std::max(minValid, nextVer);
+                }
+            }
+            if (!taskId.empty())
+            {
+                Statement qt(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+                Bind(qt.value, 1, taskId);
+                if (sqlite3_step(qt.value) == SQLITE_ROW)
+                {
+                    allocated = std::max(allocated, static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 0)));
+                }
+            }
+
+            Statement up(db_,
+                "INSERT INTO fencing_watermarks(scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version) "
+                "VALUES(?1,?2,?3,1,?4) "
+                "ON CONFLICT(scope_key) DO UPDATE SET "
+                "next_fencing_version=MAX(fencing_watermarks.next_fencing_version, excluded.next_fencing_version), "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(up.value, 1, scopeKey);
+            Bind(up.value, 2, projectId);
+            Bind(up.value, 3, taskId);
+            sqlite3_bind_int64(up.value, 4, static_cast<sqlite3_int64>(allocated + 1));
+            Check(sqlite3_step(up.value), db_);
+
+            Exec("COMMIT;");
+            return allocated;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    bool Storage::ValidateFencingVersion(
+        std::string const& scopeKey,
+        std::uint64_t fencingVersion,
+        std::string* reasonEn)
+    {
+        std::lock_guard lock(mutex_);
+        if (fencingVersion == 0)
+        {
+            if (reasonEn) *reasonEn = "Fencing version 0 is invalid and rejected fail-closed.";
+            return false;
+        }
+        Statement q(db_,
+            "SELECT min_valid_fencing_version, task_id FROM fencing_watermarks WHERE scope_key=?1;");
+        Bind(q.value, 1, scopeKey);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_ROW)
+        {
+            auto const minValid = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+            std::string const taskId = Text(q.value, 1);
+            std::uint64_t effectiveMin = minValid;
+            if (!taskId.empty())
+            {
+                Statement qt(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+                Bind(qt.value, 1, taskId);
+                if (sqlite3_step(qt.value) == SQLITE_ROW)
+                    effectiveMin = std::max(effectiveMin, static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 0)));
+            }
+            if (fencingVersion < effectiveMin)
+            {
+                if (reasonEn)
+                {
+                    *reasonEn = "Stale fencing version (" + std::to_string(fencingVersion) +
+                        ") is below minimum valid watermark (" + std::to_string(effectiveMin) + ").";
+                }
+                return false;
+            }
+            return true;
+        }
+        Check(rc, db_);
+        return true;
+    }
+
+    bool Storage::ValidateTaskFencingVersion(
+        std::string const& projectId,
+        std::string const& taskId,
+        std::uint64_t fencingVersion,
+        std::string* reasonEn)
+    {
+        std::lock_guard lock(mutex_);
+        if (fencingVersion == 0)
+        {
+            if (reasonEn) *reasonEn = "Fencing version 0 is invalid and rejected fail-closed.";
+            return false;
+        }
+        std::uint64_t minValid = 1;
+        {
+            Statement qt(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+            Bind(qt.value, 1, taskId);
+            int const rc = sqlite3_step(qt.value);
+            if (rc == SQLITE_ROW)
+                minValid = std::max(minValid, static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 0)));
+            else
+                Check(rc, db_);
+        }
+        {
+            Statement qw(db_, "SELECT COALESCE(MAX(min_valid_fencing_version), 1) FROM fencing_watermarks WHERE task_id=?1 OR scope_key=?2;");
+            Bind(qw.value, 1, taskId);
+            Bind(qw.value, 2, TaskFencingScopeKey(projectId, taskId));
+            int const rc = sqlite3_step(qw.value);
+            if (rc == SQLITE_ROW)
+                minValid = std::max(minValid, static_cast<std::uint64_t>(sqlite3_column_int64(qw.value, 0)));
+            else
+                Check(rc, db_);
+        }
+        if (fencingVersion < minValid)
+        {
+            if (reasonEn)
+            {
+                *reasonEn = "Stale task fencing version (" + std::to_string(fencingVersion) +
+                    ") is below minimum valid watermark (" + std::to_string(minValid) + ").";
+            }
+            return false;
+        }
+        return true;
+    }
+
+    void Storage::UpsertSchedulingHold(SchedulingHoldRecord const& hold)
+    {
+        if (hold.holdId.empty() || hold.projectId.empty() || hold.holdKind.empty() || hold.ownerId.empty())
+            throw std::runtime_error("Invalid SchedulingHoldRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO scheduling_holds(hold_id, project_id, hold_kind, owner_id, active, reason_en, created_at_utc, released_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,"
+                "CASE WHEN ?7='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?7 END, ?8) "
+                "ON CONFLICT(hold_id) DO UPDATE SET "
+                "hold_kind=excluded.hold_kind, owner_id=excluded.owner_id, active=excluded.active, "
+                "reason_en=excluded.reason_en, released_at_utc=excluded.released_at_utc;");
+            Bind(q.value, 1, hold.holdId);
+            Bind(q.value, 2, hold.projectId);
+            Bind(q.value, 3, hold.holdKind);
+            Bind(q.value, 4, hold.ownerId);
+            sqlite3_bind_int(q.value, 5, hold.active ? 1 : 0);
+            Bind(q.value, 6, hold.reasonEn);
+            Bind(q.value, 7, hold.createdAtUtc);
+            Bind(q.value, 8, hold.releasedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<SchedulingHoldRecord> Storage::GetSchedulingHold(std::string const& holdId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT hold_id, project_id, hold_kind, owner_id, active, reason_en, created_at_utc, released_at_utc "
+            "FROM scheduling_holds WHERE hold_id=?1;");
+        Bind(q.value, 1, holdId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        SchedulingHoldRecord r;
+        r.holdId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.holdKind = Text(q.value, 2);
+        r.ownerId = Text(q.value, 3);
+        r.active = sqlite3_column_int(q.value, 4) != 0;
+        r.reasonEn = Text(q.value, 5);
+        r.createdAtUtc = Text(q.value, 6);
+        r.releasedAtUtc = Text(q.value, 7);
+        return r;
+    }
+
+    std::vector<SchedulingHoldRecord> Storage::LoadSchedulingHolds(std::string const& projectId, bool activeOnly)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<SchedulingHoldRecord> out;
+        Statement q(db_, activeOnly
+            ? "SELECT hold_id, project_id, hold_kind, owner_id, active, reason_en, created_at_utc, released_at_utc "
+              "FROM scheduling_holds WHERE project_id=?1 AND active=1 ORDER BY created_at_utc ASC;"
+            : "SELECT hold_id, project_id, hold_kind, owner_id, active, reason_en, created_at_utc, released_at_utc "
+              "FROM scheduling_holds WHERE project_id=?1 ORDER BY created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            SchedulingHoldRecord r;
+            r.holdId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.holdKind = Text(q.value, 2);
+            r.ownerId = Text(q.value, 3);
+            r.active = sqlite3_column_int(q.value, 4) != 0;
+            r.reasonEn = Text(q.value, 5);
+            r.createdAtUtc = Text(q.value, 6);
+            r.releasedAtUtc = Text(q.value, 7);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    bool Storage::ReleaseSchedulingHold(std::string const& holdId, std::string const& reasonEn)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "UPDATE scheduling_holds SET active=0, "
+                "reason_en=CASE WHEN ?2<>'' THEN ?2 ELSE reason_en END, "
+                "released_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE hold_id=?1;");
+            Bind(q.value, 1, holdId);
+            Bind(q.value, 2, reasonEn);
+            Check(sqlite3_step(q.value), db_);
+            bool const changed = sqlite3_changes(db_) > 0;
+            Exec("COMMIT;");
+            return changed;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    namespace
+    {
+        HandoffStorageRecord ReadHandoffRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            HandoffStorageRecord h;
+            h.handoffId = col(0);
+            h.idempotencyKey = col(1);
+            h.requestDigest = col(2);
+            h.projectId = col(3);
+            h.cliKey = col(4);
+            h.sourceSessionId = col(5);
+            h.successorSessionId = col(6);
+            h.rejectedSuccessorsJson = col(7);
+            h.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 8));
+            h.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(s, 9));
+            h.snapshotDigest = col(10);
+            h.affectedOperationsJson = col(11);
+            h.state = col(12);
+            h.resumeTargetPhase = col(13);
+            h.holdActive = sqlite3_column_int(s, 14) != 0;
+            h.recordVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 15));
+            h.startedAtActiveMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 16));
+            h.deadlineActiveMs = static_cast<std::uint64_t>(sqlite3_column_int64(s, 17));
+            h.sourceLeasesFenced = sqlite3_column_int(s, 18) != 0;
+            h.sourceFenceFloor = static_cast<std::uint64_t>(sqlite3_column_int64(s, 19));
+            h.sourceRetiredByGateway = sqlite3_column_int(s, 20) != 0;
+            h.sourceEffectsCeased = sqlite3_column_int(s, 21) != 0;
+            h.successorProbed = sqlite3_column_int(s, 22) != 0;
+            h.contextAndBarrierApplied = sqlite3_column_int(s, 23) != 0;
+            h.blockedErrorCode = col(24);
+            h.blockedMessageEn = col(25);
+            h.updatedAtUtc = col(26);
+            return h;
+        }
+    }
+
+    void Storage::UpsertHandoff(HandoffStorageRecord const& h)
+    {
+        if (h.handoffId.empty() || h.projectId.empty() || h.cliKey.empty() || h.sourceSessionId.empty())
+            throw std::runtime_error("Invalid HandoffStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO handoffs(handoff_id, idempotency_key, request_digest, project_id, cli_key, "
+                "source_session_id, successor_session_id, rejected_successors_json, approved_epoch, "
+                "graph_revision, snapshot_digest, affected_operations_json, state, resume_target_phase, "
+                "hold_active, record_version, started_at_active_ms, deadline_active_ms, "
+                "source_leases_fenced, source_fence_floor, source_retired_by_gateway, source_effects_ceased, "
+                "successor_probed, context_and_barrier_applied, blocked_error_code, blocked_message_en, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,"
+                "strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(handoff_id) DO UPDATE SET "
+                "successor_session_id=excluded.successor_session_id, "
+                "rejected_successors_json=excluded.rejected_successors_json, "
+                "approved_epoch=excluded.approved_epoch, graph_revision=excluded.graph_revision, "
+                "snapshot_digest=excluded.snapshot_digest, affected_operations_json=excluded.affected_operations_json, "
+                "state=excluded.state, resume_target_phase=excluded.resume_target_phase, "
+                "hold_active=excluded.hold_active, record_version=excluded.record_version, "
+                "started_at_active_ms=excluded.started_at_active_ms, deadline_active_ms=excluded.deadline_active_ms, "
+                "source_leases_fenced=excluded.source_leases_fenced, source_fence_floor=excluded.source_fence_floor, "
+                "source_retired_by_gateway=excluded.source_retired_by_gateway, source_effects_ceased=excluded.source_effects_ceased, "
+                "successor_probed=excluded.successor_probed, context_and_barrier_applied=excluded.context_and_barrier_applied, "
+                "blocked_error_code=excluded.blocked_error_code, blocked_message_en=excluded.blocked_message_en, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, h.handoffId);
+            Bind(q.value, 2, h.idempotencyKey);
+            Bind(q.value, 3, h.requestDigest);
+            Bind(q.value, 4, h.projectId);
+            Bind(q.value, 5, h.cliKey);
+            Bind(q.value, 6, h.sourceSessionId);
+            Bind(q.value, 7, h.successorSessionId);
+            Bind(q.value, 8, h.rejectedSuccessorsJson);
+            sqlite3_bind_int64(q.value, 9, static_cast<sqlite3_int64>(h.approvedEpoch));
+            sqlite3_bind_int64(q.value, 10, static_cast<sqlite3_int64>(h.graphRevision));
+            Bind(q.value, 11, h.snapshotDigest);
+            Bind(q.value, 12, h.affectedOperationsJson);
+            Bind(q.value, 13, h.state);
+            Bind(q.value, 14, h.resumeTargetPhase);
+            sqlite3_bind_int(q.value, 15, h.holdActive ? 1 : 0);
+            sqlite3_bind_int64(q.value, 16, static_cast<sqlite3_int64>(h.recordVersion));
+            sqlite3_bind_int64(q.value, 17, static_cast<sqlite3_int64>(h.startedAtActiveMs));
+            sqlite3_bind_int64(q.value, 18, static_cast<sqlite3_int64>(h.deadlineActiveMs));
+            sqlite3_bind_int(q.value, 19, h.sourceLeasesFenced ? 1 : 0);
+            sqlite3_bind_int64(q.value, 20, static_cast<sqlite3_int64>(h.sourceFenceFloor));
+            sqlite3_bind_int(q.value, 21, h.sourceRetiredByGateway ? 1 : 0);
+            sqlite3_bind_int(q.value, 22, h.sourceEffectsCeased ? 1 : 0);
+            sqlite3_bind_int(q.value, 23, h.successorProbed ? 1 : 0);
+            sqlite3_bind_int(q.value, 24, h.contextAndBarrierApplied ? 1 : 0);
+            Bind(q.value, 25, h.blockedErrorCode);
+            Bind(q.value, 26, h.blockedMessageEn);
+            Check(sqlite3_step(q.value), db_);
+
+            std::string const holdId = "handoff:" + h.handoffId;
+            if (h.holdActive)
+            {
+                Statement sh(db_,
+                    "INSERT INTO scheduling_holds(hold_id, project_id, hold_kind, owner_id, active, reason_en) "
+                    "VALUES(?1,?2,'HANDOFF',?3,1,'Orchestrator Handoff #9 scheduling hold active.') "
+                    "ON CONFLICT(hold_id) DO UPDATE SET active=1, released_at_utc='';");
+                Bind(sh.value, 1, holdId);
+                Bind(sh.value, 2, h.projectId);
+                Bind(sh.value, 3, h.cliKey);
+                Check(sqlite3_step(sh.value), db_);
+            }
+            else
+            {
+                Statement rh(db_,
+                    "UPDATE scheduling_holds SET active=0, released_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE hold_id=?1;");
+                Bind(rh.value, 1, holdId);
+                Check(sqlite3_step(rh.value), db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<HandoffStorageRecord> Storage::GetHandoff(std::string const& handoffId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT handoff_id, idempotency_key, request_digest, project_id, cli_key, source_session_id, "
+            "successor_session_id, rejected_successors_json, approved_epoch, graph_revision, snapshot_digest, "
+            "affected_operations_json, state, resume_target_phase, hold_active, record_version, "
+            "started_at_active_ms, deadline_active_ms, source_leases_fenced, source_fence_floor, "
+            "source_retired_by_gateway, source_effects_ceased, successor_probed, context_and_barrier_applied, "
+            "blocked_error_code, blocked_message_en, updated_at_utc "
+            "FROM handoffs WHERE handoff_id=?1;");
+        Bind(q.value, 1, handoffId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadHandoffRow(q.value);
+    }
+
+    std::optional<HandoffStorageRecord> Storage::FindHandoffByIdempotency(std::string const& idempotencyKey)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT handoff_id, idempotency_key, request_digest, project_id, cli_key, source_session_id, "
+            "successor_session_id, rejected_successors_json, approved_epoch, graph_revision, snapshot_digest, "
+            "affected_operations_json, state, resume_target_phase, hold_active, record_version, "
+            "started_at_active_ms, deadline_active_ms, source_leases_fenced, source_fence_floor, "
+            "source_retired_by_gateway, source_effects_ceased, successor_probed, context_and_barrier_applied, "
+            "blocked_error_code, blocked_message_en, updated_at_utc "
+            "FROM handoffs WHERE idempotency_key=?1 LIMIT 1;");
+        Bind(q.value, 1, idempotencyKey);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadHandoffRow(q.value);
+    }
+
+    std::vector<HandoffStorageRecord> Storage::LoadHandoffs(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<HandoffStorageRecord> out;
+        Statement q(db_,
+            "SELECT handoff_id, idempotency_key, request_digest, project_id, cli_key, source_session_id, "
+            "successor_session_id, rejected_successors_json, approved_epoch, graph_revision, snapshot_digest, "
+            "affected_operations_json, state, resume_target_phase, hold_active, record_version, "
+            "started_at_active_ms, deadline_active_ms, source_leases_fenced, source_fence_floor, "
+            "source_retired_by_gateway, source_effects_ceased, successor_probed, context_and_barrier_applied, "
+            "blocked_error_code, blocked_message_en, updated_at_utc "
+            "FROM handoffs WHERE project_id=?1 ORDER BY updated_at_utc ASC, handoff_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadHandoffRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpsertWorkflowRun(WorkflowRunRecord const& run)
+    {
+        if (run.workflowId.empty() || run.projectId.empty())
+            throw std::runtime_error("Invalid WorkflowRunRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO workflow_runs(workflow_id, project_id, contribution_id, submission_id, request_id, "
+                "work_kind, phase, approved_epoch, graph_revision, context_digest, active, blocked_reason_en, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(workflow_id) DO UPDATE SET "
+                "request_id=excluded.request_id, work_kind=excluded.work_kind, phase=excluded.phase, "
+                "approved_epoch=excluded.approved_epoch, graph_revision=excluded.graph_revision, "
+                "context_digest=excluded.context_digest, active=excluded.active, "
+                "blocked_reason_en=excluded.blocked_reason_en, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, run.workflowId);
+            Bind(q.value, 2, run.projectId);
+            Bind(q.value, 3, run.contributionId);
+            Bind(q.value, 4, run.submissionId);
+            Bind(q.value, 5, run.requestId);
+            Bind(q.value, 6, run.workKind);
+            Bind(q.value, 7, run.phase);
+            sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(run.approvedEpoch));
+            sqlite3_bind_int64(q.value, 9, static_cast<sqlite3_int64>(run.graphRevision));
+            Bind(q.value, 10, run.contextDigest);
+            sqlite3_bind_int(q.value, 11, run.active ? 1 : 0);
+            Bind(q.value, 12, run.blockedReasonEn);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<WorkflowRunRecord> Storage::GetWorkflowRun(std::string const& workflowId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT workflow_id, project_id, contribution_id, submission_id, request_id, work_kind, phase, "
+            "approved_epoch, graph_revision, context_digest, active, blocked_reason_en, updated_at_utc "
+            "FROM workflow_runs WHERE workflow_id=?1;");
+        Bind(q.value, 1, workflowId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        WorkflowRunRecord r;
+        r.workflowId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.contributionId = Text(q.value, 2);
+        r.submissionId = Text(q.value, 3);
+        r.requestId = Text(q.value, 4);
+        r.workKind = Text(q.value, 5);
+        r.phase = Text(q.value, 6);
+        r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+        r.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 8));
+        r.contextDigest = Text(q.value, 9);
+        r.active = sqlite3_column_int(q.value, 10) != 0;
+        r.blockedReasonEn = Text(q.value, 11);
+        r.updatedAtUtc = Text(q.value, 12);
+        return r;
+    }
+
+    std::vector<WorkflowRunRecord> Storage::LoadWorkflowRuns(std::string const& projectId, bool activeOnly)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<WorkflowRunRecord> out;
+        Statement q(db_, activeOnly
+            ? "SELECT workflow_id, project_id, contribution_id, submission_id, request_id, work_kind, phase, "
+              "approved_epoch, graph_revision, context_digest, active, blocked_reason_en, updated_at_utc "
+              "FROM workflow_runs WHERE project_id=?1 AND active=1 ORDER BY updated_at_utc ASC;"
+            : "SELECT workflow_id, project_id, contribution_id, submission_id, request_id, work_kind, phase, "
+              "approved_epoch, graph_revision, context_digest, active, blocked_reason_en, updated_at_utc "
+              "FROM workflow_runs WHERE project_id=?1 ORDER BY updated_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            WorkflowRunRecord r;
+            r.workflowId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.contributionId = Text(q.value, 2);
+            r.submissionId = Text(q.value, 3);
+            r.requestId = Text(q.value, 4);
+            r.workKind = Text(q.value, 5);
+            r.phase = Text(q.value, 6);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+            r.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 8));
+            r.contextDigest = Text(q.value, 9);
+            r.active = sqlite3_column_int(q.value, 10) != 0;
+            r.blockedReasonEn = Text(q.value, 11);
+            r.updatedAtUtc = Text(q.value, 12);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpsertTaskWorkspace(TaskWorkspaceStorageRecord const& ws)
+    {
+        if (ws.workspaceId.empty() || ws.projectId.empty() || ws.taskId.empty())
+            throw std::runtime_error("Invalid TaskWorkspaceStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO task_workspaces(workspace_id, project_id, task_id, attempt_id, canonical_project_root, "
+                "staging_root, allowed_write_scope_json, forbidden_paths_json, baseline_json, active, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(workspace_id) DO UPDATE SET "
+                "attempt_id=excluded.attempt_id, canonical_project_root=excluded.canonical_project_root, "
+                "staging_root=excluded.staging_root, allowed_write_scope_json=excluded.allowed_write_scope_json, "
+                "forbidden_paths_json=excluded.forbidden_paths_json, baseline_json=excluded.baseline_json, "
+                "active=excluded.active, updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, ws.workspaceId);
+            Bind(q.value, 2, ws.projectId);
+            Bind(q.value, 3, ws.taskId);
+            Bind(q.value, 4, ws.attemptId);
+            Bind(q.value, 5, ws.canonicalProjectRoot);
+            Bind(q.value, 6, ws.stagingRoot);
+            Bind(q.value, 7, ws.allowedWriteScopeJson);
+            Bind(q.value, 8, ws.forbiddenPathsJson);
+            Bind(q.value, 9, ws.baselineJson);
+            sqlite3_bind_int(q.value, 10, ws.active ? 1 : 0);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<TaskWorkspaceStorageRecord> Storage::GetTaskWorkspace(std::string const& workspaceId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT workspace_id, project_id, task_id, attempt_id, canonical_project_root, staging_root, "
+            "allowed_write_scope_json, forbidden_paths_json, baseline_json, active, updated_at_utc "
+            "FROM task_workspaces WHERE workspace_id=?1;");
+        Bind(q.value, 1, workspaceId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        TaskWorkspaceStorageRecord r;
+        r.workspaceId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.taskId = Text(q.value, 2);
+        r.attemptId = Text(q.value, 3);
+        r.canonicalProjectRoot = Text(q.value, 4);
+        r.stagingRoot = Text(q.value, 5);
+        r.allowedWriteScopeJson = Text(q.value, 6);
+        r.forbiddenPathsJson = Text(q.value, 7);
+        r.baselineJson = Text(q.value, 8);
+        r.active = sqlite3_column_int(q.value, 9) != 0;
+        r.updatedAtUtc = Text(q.value, 10);
+        return r;
+    }
+
+    std::vector<TaskWorkspaceStorageRecord> Storage::LoadTaskWorkspaces(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<TaskWorkspaceStorageRecord> out;
+        Statement q(db_,
+            "SELECT workspace_id, project_id, task_id, attempt_id, canonical_project_root, staging_root, "
+            "allowed_write_scope_json, forbidden_paths_json, baseline_json, active, updated_at_utc "
+            "FROM task_workspaces WHERE project_id=?1 ORDER BY updated_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            TaskWorkspaceStorageRecord r;
+            r.workspaceId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.canonicalProjectRoot = Text(q.value, 4);
+            r.stagingRoot = Text(q.value, 5);
+            r.allowedWriteScopeJson = Text(q.value, 6);
+            r.forbiddenPathsJson = Text(q.value, 7);
+            r.baselineJson = Text(q.value, 8);
+            r.active = sqlite3_column_int(q.value, 9) != 0;
+            r.updatedAtUtc = Text(q.value, 10);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveEvidenceManifest(EvidenceManifestStorageRecord const& m)
+    {
+        if (m.manifestId.empty() || m.projectId.empty() || m.taskId.empty())
+            throw std::runtime_error("Invalid EvidenceManifestStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO evidence_manifests(manifest_id, project_id, task_id, attempt_id, fencing_version, "
+                "manifest_digest, payload_json, created_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?8 END) "
+                "ON CONFLICT(manifest_id) DO UPDATE SET "
+                "manifest_digest=excluded.manifest_digest, payload_json=excluded.payload_json;");
+            Bind(q.value, 1, m.manifestId);
+            Bind(q.value, 2, m.projectId);
+            Bind(q.value, 3, m.taskId);
+            Bind(q.value, 4, m.attemptId);
+            sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(m.fencingVersion));
+            Bind(q.value, 6, m.manifestDigest);
+            Bind(q.value, 7, m.payloadJson);
+            Bind(q.value, 8, m.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<EvidenceManifestStorageRecord> Storage::GetEvidenceManifest(std::string const& manifestId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT manifest_id, project_id, task_id, attempt_id, fencing_version, manifest_digest, payload_json, created_at_utc "
+            "FROM evidence_manifests WHERE manifest_id=?1;");
+        Bind(q.value, 1, manifestId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        EvidenceManifestStorageRecord r;
+        r.manifestId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.taskId = Text(q.value, 2);
+        r.attemptId = Text(q.value, 3);
+        r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+        r.manifestDigest = Text(q.value, 5);
+        r.payloadJson = Text(q.value, 6);
+        r.createdAtUtc = Text(q.value, 7);
+        return r;
+    }
+
+    std::vector<EvidenceManifestStorageRecord> Storage::LoadEvidenceManifests(std::string const& projectId, std::string const& taskId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<EvidenceManifestStorageRecord> out;
+        Statement q(db_, taskId.empty()
+            ? "SELECT manifest_id, project_id, task_id, attempt_id, fencing_version, manifest_digest, payload_json, created_at_utc "
+              "FROM evidence_manifests WHERE project_id=?1 ORDER BY created_at_utc ASC;"
+            : "SELECT manifest_id, project_id, task_id, attempt_id, fencing_version, manifest_digest, payload_json, created_at_utc "
+              "FROM evidence_manifests WHERE project_id=?1 AND task_id=?2 ORDER BY created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        if (!taskId.empty()) Bind(q.value, 2, taskId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            EvidenceManifestStorageRecord r;
+            r.manifestId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.manifestDigest = Text(q.value, 5);
+            r.payloadJson = Text(q.value, 6);
+            r.createdAtUtc = Text(q.value, 7);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveValidationVerdict(ValidationVerdictStorageRecord const& v)
+    {
+        if (v.matrixId.empty() || v.projectId.empty() || v.taskId.empty())
+            throw std::runtime_error("Invalid ValidationVerdictStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO validation_verdicts(matrix_id, project_id, task_id, attempt_id, work_kind, state, "
+                "all_blocking_passed, manifest_digest, payload_json, created_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,CASE WHEN ?10='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?10 END) "
+                "ON CONFLICT(matrix_id) DO UPDATE SET "
+                "state=excluded.state, all_blocking_passed=excluded.all_blocking_passed, "
+                "manifest_digest=excluded.manifest_digest, payload_json=excluded.payload_json;");
+            Bind(q.value, 1, v.matrixId);
+            Bind(q.value, 2, v.projectId);
+            Bind(q.value, 3, v.taskId);
+            Bind(q.value, 4, v.attemptId);
+            Bind(q.value, 5, v.workKind);
+            Bind(q.value, 6, v.state);
+            sqlite3_bind_int(q.value, 7, v.allBlockingPassed ? 1 : 0);
+            Bind(q.value, 8, v.manifestDigest);
+            Bind(q.value, 9, v.payloadJson);
+            Bind(q.value, 10, v.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<ValidationVerdictStorageRecord> Storage::GetValidationVerdict(std::string const& matrixId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT matrix_id, project_id, task_id, attempt_id, work_kind, state, all_blocking_passed, "
+            "manifest_digest, payload_json, created_at_utc FROM validation_verdicts WHERE matrix_id=?1;");
+        Bind(q.value, 1, matrixId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        ValidationVerdictStorageRecord r;
+        r.matrixId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.taskId = Text(q.value, 2);
+        r.attemptId = Text(q.value, 3);
+        r.workKind = Text(q.value, 4);
+        r.state = Text(q.value, 5);
+        r.allBlockingPassed = sqlite3_column_int(q.value, 6) != 0;
+        r.manifestDigest = Text(q.value, 7);
+        r.payloadJson = Text(q.value, 8);
+        r.createdAtUtc = Text(q.value, 9);
+        return r;
+    }
+
+    std::vector<ValidationVerdictStorageRecord> Storage::LoadValidationVerdicts(std::string const& projectId, std::string const& taskId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ValidationVerdictStorageRecord> out;
+        Statement q(db_, taskId.empty()
+            ? "SELECT matrix_id, project_id, task_id, attempt_id, work_kind, state, all_blocking_passed, "
+              "manifest_digest, payload_json, created_at_utc FROM validation_verdicts WHERE project_id=?1 ORDER BY created_at_utc ASC;"
+            : "SELECT matrix_id, project_id, task_id, attempt_id, work_kind, state, all_blocking_passed, "
+              "manifest_digest, payload_json, created_at_utc FROM validation_verdicts WHERE project_id=?1 AND task_id=?2 ORDER BY created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        if (!taskId.empty()) Bind(q.value, 2, taskId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ValidationVerdictStorageRecord r;
+            r.matrixId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.workKind = Text(q.value, 4);
+            r.state = Text(q.value, 5);
+            r.allBlockingPassed = sqlite3_column_int(q.value, 6) != 0;
+            r.manifestDigest = Text(q.value, 7);
+            r.payloadJson = Text(q.value, 8);
+            r.createdAtUtc = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveRepairAttempt(RepairAttemptStorageRecord const& a)
+    {
+        if (a.repairId.empty() || a.projectId.empty() || a.taskId.empty())
+            throw std::runtime_error("Invalid RepairAttemptStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO repair_attempts(repair_id, project_id, task_id, attempt_id, attempt_number, "
+                "state, failure_signature, payload_json, created_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,CASE WHEN ?9='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?9 END) "
+                "ON CONFLICT(repair_id) DO UPDATE SET "
+                "state=excluded.state, failure_signature=excluded.failure_signature, payload_json=excluded.payload_json;");
+            Bind(q.value, 1, a.repairId);
+            Bind(q.value, 2, a.projectId);
+            Bind(q.value, 3, a.taskId);
+            Bind(q.value, 4, a.attemptId);
+            sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(a.attemptNumber));
+            Bind(q.value, 6, a.state);
+            Bind(q.value, 7, a.failureSignature);
+            Bind(q.value, 8, a.payloadJson);
+            Bind(q.value, 9, a.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<RepairAttemptStorageRecord> Storage::LoadRepairAttempts(std::string const& projectId, std::string const& taskId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<RepairAttemptStorageRecord> out;
+        Statement q(db_, taskId.empty()
+            ? "SELECT repair_id, project_id, task_id, attempt_id, attempt_number, state, failure_signature, payload_json, created_at_utc "
+              "FROM repair_attempts WHERE project_id=?1 ORDER BY attempt_number ASC, created_at_utc ASC;"
+            : "SELECT repair_id, project_id, task_id, attempt_id, attempt_number, state, failure_signature, payload_json, created_at_utc "
+              "FROM repair_attempts WHERE project_id=?1 AND task_id=?2 ORDER BY attempt_number ASC, created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        if (!taskId.empty()) Bind(q.value, 2, taskId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            RepairAttemptStorageRecord r;
+            r.repairId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.attemptNumber = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.state = Text(q.value, 5);
+            r.failureSignature = Text(q.value, 6);
+            r.payloadJson = Text(q.value, 7);
+            r.createdAtUtc = Text(q.value, 8);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpsertPublicationJournal(PublicationJournalStorageRecord const& j)
+    {
+        if (j.publicationId.empty() || j.projectId.empty() || j.taskId.empty())
+            throw std::runtime_error("Invalid PublicationJournalStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO publication_journals(publication_id, project_id, task_id, attempt_id, fencing_version, "
+                "state, journal_directory, payload_json, created_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,"
+                "CASE WHEN ?9='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?9 END,"
+                "strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(publication_id) DO UPDATE SET "
+                "state=excluded.state, journal_directory=excluded.journal_directory, "
+                "payload_json=excluded.payload_json, updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, j.publicationId);
+            Bind(q.value, 2, j.projectId);
+            Bind(q.value, 3, j.taskId);
+            Bind(q.value, 4, j.attemptId);
+            sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(j.fencingVersion));
+            Bind(q.value, 6, j.state);
+            Bind(q.value, 7, j.journalDirectory);
+            Bind(q.value, 8, j.payloadJson);
+            Bind(q.value, 9, j.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<PublicationJournalStorageRecord> Storage::GetPublicationJournal(std::string const& publicationId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT publication_id, project_id, task_id, attempt_id, fencing_version, state, "
+            "journal_directory, payload_json, created_at_utc, updated_at_utc "
+            "FROM publication_journals WHERE publication_id=?1;");
+        Bind(q.value, 1, publicationId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        PublicationJournalStorageRecord r;
+        r.publicationId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.taskId = Text(q.value, 2);
+        r.attemptId = Text(q.value, 3);
+        r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+        r.state = Text(q.value, 5);
+        r.journalDirectory = Text(q.value, 6);
+        r.payloadJson = Text(q.value, 7);
+        r.createdAtUtc = Text(q.value, 8);
+        r.updatedAtUtc = Text(q.value, 9);
+        return r;
+    }
+
+    std::vector<PublicationJournalStorageRecord> Storage::LoadPublicationJournals(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<PublicationJournalStorageRecord> out;
+        Statement q(db_,
+            "SELECT publication_id, project_id, task_id, attempt_id, fencing_version, state, "
+            "journal_directory, payload_json, created_at_utc, updated_at_utc "
+            "FROM publication_journals WHERE project_id=?1 ORDER BY created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            PublicationJournalStorageRecord r;
+            r.publicationId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.state = Text(q.value, 5);
+            r.journalDirectory = Text(q.value, 6);
+            r.payloadJson = Text(q.value, 7);
+            r.createdAtUtc = Text(q.value, 8);
+            r.updatedAtUtc = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    std::vector<PublicationJournalStorageRecord> Storage::LoadUnreconciledPublicationJournals(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<PublicationJournalStorageRecord> out;
+        Statement q(db_, projectId.empty()
+            ? "SELECT publication_id, project_id, task_id, attempt_id, fencing_version, state, "
+              "journal_directory, payload_json, created_at_utc, updated_at_utc "
+              "FROM publication_journals WHERE state IN ('COMMITTING', 'INTERRUPTED_UNKNOWN') ORDER BY created_at_utc ASC;"
+            : "SELECT publication_id, project_id, task_id, attempt_id, fencing_version, state, "
+              "journal_directory, payload_json, created_at_utc, updated_at_utc "
+              "FROM publication_journals WHERE project_id=?1 AND state IN ('COMMITTING', 'INTERRUPTED_UNKNOWN') ORDER BY created_at_utc ASC;");
+        if (!projectId.empty()) Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            PublicationJournalStorageRecord r;
+            r.publicationId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.state = Text(q.value, 5);
+            r.journalDirectory = Text(q.value, 6);
+            r.payloadJson = Text(q.value, 7);
+            r.createdAtUtc = Text(q.value, 8);
+            r.updatedAtUtc = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveDeliverySummary(DeliverySummaryStorageRecord const& d)
+    {
+        if (d.summaryId.empty() || d.projectId.empty() || d.taskId.empty())
+            throw std::runtime_error("Invalid DeliverySummaryStorageRecord");
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO delivery_summaries(summary_id, publication_id, project_id, task_id, attempt_id, "
+                "disposition, card_title_en, summary_en, payload_json, created_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,CASE WHEN ?10='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?10 END) "
+                "ON CONFLICT(summary_id) DO UPDATE SET "
+                "disposition=excluded.disposition, card_title_en=excluded.card_title_en, "
+                "summary_en=excluded.summary_en, payload_json=excluded.payload_json;");
+            Bind(q.value, 1, d.summaryId);
+            Bind(q.value, 2, d.publicationId);
+            Bind(q.value, 3, d.projectId);
+            Bind(q.value, 4, d.taskId);
+            Bind(q.value, 5, d.attemptId);
+            Bind(q.value, 6, d.disposition);
+            Bind(q.value, 7, d.cardTitleEn);
+            Bind(q.value, 8, d.summaryEn);
+            Bind(q.value, 9, d.payloadJson);
+            Bind(q.value, 10, d.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<DeliverySummaryStorageRecord> Storage::GetDeliverySummary(std::string const& summaryId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT summary_id, publication_id, project_id, task_id, attempt_id, disposition, "
+            "card_title_en, summary_en, payload_json, created_at_utc FROM delivery_summaries WHERE summary_id=?1;");
+        Bind(q.value, 1, summaryId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        DeliverySummaryStorageRecord r;
+        r.summaryId = Text(q.value, 0);
+        r.publicationId = Text(q.value, 1);
+        r.projectId = Text(q.value, 2);
+        r.taskId = Text(q.value, 3);
+        r.attemptId = Text(q.value, 4);
+        r.disposition = Text(q.value, 5);
+        r.cardTitleEn = Text(q.value, 6);
+        r.summaryEn = Text(q.value, 7);
+        r.payloadJson = Text(q.value, 8);
+        r.createdAtUtc = Text(q.value, 9);
+        return r;
+    }
+
+    std::vector<DeliverySummaryStorageRecord> Storage::LoadDeliverySummaries(std::string const& projectId, std::string const& taskId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<DeliverySummaryStorageRecord> out;
+        Statement q(db_, taskId.empty()
+            ? "SELECT summary_id, publication_id, project_id, task_id, attempt_id, disposition, "
+              "card_title_en, summary_en, payload_json, created_at_utc FROM delivery_summaries WHERE project_id=?1 ORDER BY created_at_utc ASC;"
+            : "SELECT summary_id, publication_id, project_id, task_id, attempt_id, disposition, "
+              "card_title_en, summary_en, payload_json, created_at_utc FROM delivery_summaries WHERE project_id=?1 AND task_id=?2 ORDER BY created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        if (!taskId.empty()) Bind(q.value, 2, taskId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            DeliverySummaryStorageRecord r;
+            r.summaryId = Text(q.value, 0);
+            r.publicationId = Text(q.value, 1);
+            r.projectId = Text(q.value, 2);
+            r.taskId = Text(q.value, 3);
+            r.attemptId = Text(q.value, 4);
+            r.disposition = Text(q.value, 5);
+            r.cardTitleEn = Text(q.value, 6);
+            r.summaryEn = Text(q.value, 7);
+            r.payloadJson = Text(q.value, 8);
+            r.createdAtUtc = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    // ----------------------------------------------------------------------
+    // Schema v7: Council, Requirements/Decisions/WorkRequests & PlanSync
+    // ----------------------------------------------------------------------
+
+    std::uint64_t Storage::AllocateCouncilPointOrdinal(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::uint64_t current = 0;
+            {
+                Statement q(db_, "SELECT next_ordinal FROM council_point_counters WHERE project_id=?1;");
+                Bind(q.value, 1, projectId);
+                if (sqlite3_step(q.value) == SQLITE_ROW)
+                    current = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+            }
+            {
+                Statement up(db_,
+                    "INSERT INTO council_point_counters(project_id, next_ordinal) VALUES(?1,?2) "
+                    "ON CONFLICT(project_id) DO UPDATE SET next_ordinal=excluded.next_ordinal;");
+                Bind(up.value, 1, projectId);
+                sqlite3_bind_int64(up.value, 2, static_cast<sqlite3_int64>(current + 1));
+                Check(sqlite3_step(up.value), db_);
+            }
+            Exec("COMMIT;");
+            return current;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::SaveCouncilDecisionPoint(CouncilDecisionPointStorageRecord const& p)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO council_decision_points("
+                "decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class, "
+                "normalized_subject, question_en, approved_epoch, context_digest, "
+                "affected_authority_ids_json, baseline_contract_digest, predecessor_decision_id, "
+                "terminal, terminal_outcome, current_round_number, round_ids_json, created_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17) "
+                "ON CONFLICT(decision_point_id) DO UPDATE SET "
+                "terminal=excluded.terminal, terminal_outcome=excluded.terminal_outcome, "
+                "current_round_number=excluded.current_round_number, round_ids_json=excluded.round_ids_json;");
+            Bind(q.value, 1, p.decisionPointId);
+            Bind(q.value, 2, p.projectId);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(p.projectPointOrdinal));
+            Bind(q.value, 4, p.triggerKey);
+            sqlite3_bind_int(q.value, 5, p.triggerClass);
+            Bind(q.value, 6, p.normalizedSubject);
+            Bind(q.value, 7, p.questionEn);
+            sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(p.approvedEpoch));
+            Bind(q.value, 9, p.contextDigest);
+            Bind(q.value, 10, p.affectedAuthorityIdsJson);
+            Bind(q.value, 11, p.baselineContractDigest);
+            Bind(q.value, 12, p.predecessorDecisionId);
+            sqlite3_bind_int(q.value, 13, p.terminal ? 1 : 0);
+            sqlite3_bind_int(q.value, 14, p.terminalOutcome);
+            sqlite3_bind_int(q.value, 15, static_cast<int>(p.currentRoundNumber));
+            Bind(q.value, 16, p.roundIdsJson);
+            Bind(q.value, 17, p.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+
+            if (!p.triggerKey.empty())
+            {
+                Statement td(db_,
+                    "INSERT INTO council_trigger_dedups(trigger_key, decision_point_id, project_id, terminal, updated_at_utc) "
+                    "VALUES(?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                    "ON CONFLICT(trigger_key) DO UPDATE SET "
+                    "decision_point_id=excluded.decision_point_id, project_id=excluded.project_id, "
+                    "terminal=excluded.terminal, updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+                Bind(td.value, 1, p.triggerKey);
+                Bind(td.value, 2, p.decisionPointId);
+                Bind(td.value, 3, p.projectId);
+                sqlite3_bind_int(td.value, 4, p.terminal ? 1 : 0);
+                Check(sqlite3_step(td.value), db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    namespace
+    {
+        CouncilDecisionPointStorageRecord ReadCouncilPointRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            CouncilDecisionPointStorageRecord p;
+            p.decisionPointId = col(0);
+            p.projectId = col(1);
+            p.projectPointOrdinal = static_cast<std::uint64_t>(sqlite3_column_int64(s, 2));
+            p.triggerKey = col(3);
+            p.triggerClass = sqlite3_column_int(s, 4);
+            p.normalizedSubject = col(5);
+            p.questionEn = col(6);
+            p.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 7));
+            p.contextDigest = col(8);
+            p.affectedAuthorityIdsJson = col(9);
+            p.baselineContractDigest = col(10);
+            p.predecessorDecisionId = col(11);
+            p.terminal = sqlite3_column_int(s, 12) != 0;
+            p.terminalOutcome = sqlite3_column_int(s, 13);
+            p.currentRoundNumber = static_cast<std::uint32_t>(sqlite3_column_int(s, 14));
+            p.roundIdsJson = col(15);
+            p.createdAtUtc = col(16);
+            return p;
+        }
+    }
+
+    std::optional<CouncilDecisionPointStorageRecord> Storage::GetCouncilDecisionPoint(std::string const& decisionPointId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class, "
+            "normalized_subject, question_en, approved_epoch, context_digest, affected_authority_ids_json, "
+            "baseline_contract_digest, predecessor_decision_id, terminal, terminal_outcome, current_round_number, "
+            "round_ids_json, created_at_utc FROM council_decision_points WHERE decision_point_id=?1;");
+        Bind(q.value, 1, decisionPointId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadCouncilPointRow(q.value);
+    }
+
+    std::optional<CouncilDecisionPointStorageRecord> Storage::FindNonterminalCouncilDecisionPointByTriggerKey(std::string const& triggerKey)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class, "
+            "normalized_subject, question_en, approved_epoch, context_digest, affected_authority_ids_json, "
+            "baseline_contract_digest, predecessor_decision_id, terminal, terminal_outcome, current_round_number, "
+            "round_ids_json, created_at_utc FROM council_decision_points WHERE trigger_key=?1 AND terminal=0 LIMIT 1;");
+        Bind(q.value, 1, triggerKey);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadCouncilPointRow(q.value);
+    }
+
+    std::vector<CouncilDecisionPointStorageRecord> Storage::ListCouncilDecisionPoints(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<CouncilDecisionPointStorageRecord> out;
+        Statement q(db_,
+            "SELECT decision_point_id, project_id, project_point_ordinal, trigger_key, trigger_class, "
+            "normalized_subject, question_en, approved_epoch, context_digest, affected_authority_ids_json, "
+            "baseline_contract_digest, predecessor_decision_id, terminal, terminal_outcome, current_round_number, "
+            "round_ids_json, created_at_utc FROM council_decision_points WHERE project_id=?1 ORDER BY project_point_ordinal ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadCouncilPointRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveCouncilRound(CouncilRoundStorageRecord const& r)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO council_rounds(round_id, decision_point_id, project_id, round_number, phase, "
+                "external_outcome, payload_json, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(round_id) DO UPDATE SET "
+                "phase=excluded.phase, external_outcome=excluded.external_outcome, "
+                "payload_json=excluded.payload_json, updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, r.roundId);
+            Bind(q.value, 2, r.decisionPointId);
+            Bind(q.value, 3, r.projectId);
+            sqlite3_bind_int(q.value, 4, static_cast<int>(r.roundNumber));
+            sqlite3_bind_int(q.value, 5, r.phase);
+            sqlite3_bind_int(q.value, 6, r.externalOutcome);
+            Bind(q.value, 7, r.payloadJson);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<CouncilRoundStorageRecord> Storage::GetCouncilRound(std::string const& roundId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT round_id, decision_point_id, project_id, round_number, phase, external_outcome, payload_json, updated_at_utc "
+            "FROM council_rounds WHERE round_id=?1;");
+        Bind(q.value, 1, roundId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        CouncilRoundStorageRecord r;
+        r.roundId = Text(q.value, 0);
+        r.decisionPointId = Text(q.value, 1);
+        r.projectId = Text(q.value, 2);
+        r.roundNumber = static_cast<std::uint32_t>(sqlite3_column_int(q.value, 3));
+        r.phase = sqlite3_column_int(q.value, 4);
+        r.externalOutcome = sqlite3_column_int(q.value, 5);
+        r.payloadJson = Text(q.value, 6);
+        r.updatedAtUtc = Text(q.value, 7);
+        return r;
+    }
+
+    std::vector<CouncilRoundStorageRecord> Storage::ListCouncilRoundsForPoint(std::string const& decisionPointId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<CouncilRoundStorageRecord> out;
+        Statement q(db_,
+            "SELECT round_id, decision_point_id, project_id, round_number, phase, external_outcome, payload_json, updated_at_utc "
+            "FROM council_rounds WHERE decision_point_id=?1 ORDER BY round_number ASC;");
+        Bind(q.value, 1, decisionPointId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            CouncilRoundStorageRecord r;
+            r.roundId = Text(q.value, 0);
+            r.decisionPointId = Text(q.value, 1);
+            r.projectId = Text(q.value, 2);
+            r.roundNumber = static_cast<std::uint32_t>(sqlite3_column_int(q.value, 3));
+            r.phase = sqlite3_column_int(q.value, 4);
+            r.externalOutcome = sqlite3_column_int(q.value, 5);
+            r.payloadJson = Text(q.value, 6);
+            r.updatedAtUtc = Text(q.value, 7);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveRequirement(RequirementStorageRecord const& r)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO requirements("
+                "requirement_id, project_id, version, approved_epoch, context_digest, "
+                "source_contribution_id, source_work_request_id, title, statement, "
+                "acceptance_criteria_json, linked_decision_ids_json, status, "
+                "predecessor_requirement_id, approval_id, record_digest, created_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17) "
+                "ON CONFLICT(requirement_id) DO UPDATE SET "
+                "version=excluded.version, status=excluded.status, approval_id=excluded.approval_id, "
+                "linked_decision_ids_json=excluded.linked_decision_ids_json, "
+                "record_digest=excluded.record_digest, updated_at_utc=excluded.updated_at_utc;");
+            Bind(q.value, 1, r.requirementId);
+            Bind(q.value, 2, r.projectId);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(r.version));
+            sqlite3_bind_int64(q.value, 4, static_cast<sqlite3_int64>(r.approvedEpoch));
+            Bind(q.value, 5, r.contextDigest);
+            Bind(q.value, 6, r.sourceContributionId);
+            Bind(q.value, 7, r.sourceWorkRequestId);
+            Bind(q.value, 8, r.title);
+            Bind(q.value, 9, r.statement);
+            Bind(q.value, 10, r.acceptanceCriteriaJson);
+            Bind(q.value, 11, r.linkedDecisionIdsJson);
+            Bind(q.value, 12, r.status);
+            Bind(q.value, 13, r.predecessorRequirementId);
+            Bind(q.value, 14, r.approvalId);
+            Bind(q.value, 15, r.recordDigest);
+            Bind(q.value, 16, r.createdAtUtc);
+            Bind(q.value, 17, r.updatedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    namespace
+    {
+        RequirementStorageRecord ReadRequirementRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            RequirementStorageRecord r;
+            r.requirementId = col(0);
+            r.projectId = col(1);
+            r.version = static_cast<std::uint64_t>(sqlite3_column_int64(s, 2));
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 3));
+            r.contextDigest = col(4);
+            r.sourceContributionId = col(5);
+            r.sourceWorkRequestId = col(6);
+            r.title = col(7);
+            r.statement = col(8);
+            r.acceptanceCriteriaJson = col(9);
+            r.linkedDecisionIdsJson = col(10);
+            r.status = col(11);
+            r.predecessorRequirementId = col(12);
+            r.approvalId = col(13);
+            r.recordDigest = col(14);
+            r.createdAtUtc = col(15);
+            r.updatedAtUtc = col(16);
+            return r;
+        }
+
+        DecisionStorageRecord ReadDecisionStorageRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            DecisionStorageRecord d;
+            d.decisionId = col(0);
+            d.projectId = col(1);
+            d.decisionPointId = col(2);
+            d.sourceRoundId = col(3);
+            d.sourceOutcome = col(4);
+            d.version = static_cast<std::uint64_t>(sqlite3_column_int64(s, 5));
+            d.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 6));
+            d.contextDigest = col(7);
+            d.question = col(8);
+            d.resolution = col(9);
+            d.rationale = col(10);
+            d.alternativesJson = col(11);
+            d.rejectedAlternativesJson = col(12);
+            d.residualRisksJson = col(13);
+            d.claimIdsJson = col(14);
+            d.positionIdsJson = col(15);
+            d.evidenceIdsJson = col(16);
+            d.synthesisId = col(17);
+            d.synthesisDigest = col(18);
+            d.evaluationMatrixDigest = col(19);
+            d.authorityCommandId = col(20);
+            d.userApprovalId = col(21);
+            d.disposition = col(22);
+            d.affectedRequirementIdsJson = col(23);
+            d.affectedContractIdsJson = col(24);
+            d.affectedTaskIdsJson = col(25);
+            d.predecessorDecisionId = col(26);
+            d.quarantined = sqlite3_column_int(s, 27) != 0;
+            d.quarantineReasonEn = col(28);
+            d.schemaVersion = col(29);
+            d.recordDigest = col(30);
+            d.createdAtUtc = col(31);
+            return d;
+        }
+
+        WorkRequestStorageRecord ReadWorkRequestStorageRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            WorkRequestStorageRecord w;
+            w.workRequestId = col(0);
+            w.projectId = col(1);
+            w.contributionId = col(2);
+            w.operationId = col(3);
+            w.idempotencyKey = col(4);
+            w.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 5));
+            w.contextDigest = col(6);
+            w.normalizedScope = col(7);
+            w.requirementIdsJson = col(8);
+            w.decisionIdsJson = col(9);
+            w.status = col(10);
+            w.authorizationCommandId = col(11);
+            w.policyRuleId = col(12);
+            w.blockReasonEn = col(13);
+            w.recordDigest = col(14);
+            w.createdAtUtc = col(15);
+            w.updatedAtUtc = col(16);
+            return w;
+        }
+    }
+
+    std::optional<RequirementStorageRecord> Storage::GetRequirement(std::string const& requirementId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT requirement_id, project_id, version, approved_epoch, context_digest, "
+            "source_contribution_id, source_work_request_id, title, statement, "
+            "acceptance_criteria_json, linked_decision_ids_json, status, "
+            "predecessor_requirement_id, approval_id, record_digest, created_at_utc, updated_at_utc "
+            "FROM requirements WHERE requirement_id=?1;");
+        Bind(q.value, 1, requirementId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadRequirementRow(q.value);
+    }
+
+    std::vector<RequirementStorageRecord> Storage::ListRequirements(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<RequirementStorageRecord> out;
+        Statement q(db_,
+            "SELECT requirement_id, project_id, version, approved_epoch, context_digest, "
+            "source_contribution_id, source_work_request_id, title, statement, "
+            "acceptance_criteria_json, linked_decision_ids_json, status, "
+            "predecessor_requirement_id, approval_id, record_digest, created_at_utc, updated_at_utc "
+            "FROM requirements WHERE project_id=?1 ORDER BY requirement_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadRequirementRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveDecision(DecisionStorageRecord const& d)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO decisions("
+                "decision_id, project_id, decision_point_id, source_round_id, source_outcome, "
+                "version, approved_epoch, context_digest, question, resolution, rationale, "
+                "alternatives_json, rejected_alternatives_json, residual_risks_json, "
+                "claim_ids_json, position_ids_json, evidence_ids_json, "
+                "synthesis_id, synthesis_digest, evaluation_matrix_digest, "
+                "authority_command_id, user_approval_id, disposition, "
+                "affected_requirement_ids_json, affected_contract_ids_json, affected_task_ids_json, "
+                "predecessor_decision_id, quarantined, quarantine_reason_en, schema_version, "
+                "record_digest, created_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32);");
+            Bind(q.value, 1, d.decisionId);
+            Bind(q.value, 2, d.projectId);
+            Bind(q.value, 3, d.decisionPointId);
+            Bind(q.value, 4, d.sourceRoundId);
+            Bind(q.value, 5, d.sourceOutcome);
+            sqlite3_bind_int64(q.value, 6, static_cast<sqlite3_int64>(d.version));
+            sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(d.approvedEpoch));
+            Bind(q.value, 8, d.contextDigest);
+            Bind(q.value, 9, d.question);
+            Bind(q.value, 10, d.resolution);
+            Bind(q.value, 11, d.rationale);
+            Bind(q.value, 12, d.alternativesJson);
+            Bind(q.value, 13, d.rejectedAlternativesJson);
+            Bind(q.value, 14, d.residualRisksJson);
+            Bind(q.value, 15, d.claimIdsJson);
+            Bind(q.value, 16, d.positionIdsJson);
+            Bind(q.value, 17, d.evidenceIdsJson);
+            Bind(q.value, 18, d.synthesisId);
+            Bind(q.value, 19, d.synthesisDigest);
+            Bind(q.value, 20, d.evaluationMatrixDigest);
+            Bind(q.value, 21, d.authorityCommandId);
+            Bind(q.value, 22, d.userApprovalId);
+            Bind(q.value, 23, d.disposition);
+            Bind(q.value, 24, d.affectedRequirementIdsJson);
+            Bind(q.value, 25, d.affectedContractIdsJson);
+            Bind(q.value, 26, d.affectedTaskIdsJson);
+            Bind(q.value, 27, d.predecessorDecisionId);
+            sqlite3_bind_int(q.value, 28, d.quarantined ? 1 : 0);
+            Bind(q.value, 29, d.quarantineReasonEn);
+            Bind(q.value, 30, d.schemaVersion);
+            Bind(q.value, 31, d.recordDigest);
+            Bind(q.value, 32, d.createdAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<DecisionStorageRecord> Storage::GetDecision(std::string const& decisionId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT decision_id, project_id, decision_point_id, source_round_id, source_outcome, "
+            "version, approved_epoch, context_digest, question, resolution, rationale, "
+            "alternatives_json, rejected_alternatives_json, residual_risks_json, "
+            "claim_ids_json, position_ids_json, evidence_ids_json, "
+            "synthesis_id, synthesis_digest, evaluation_matrix_digest, "
+            "authority_command_id, user_approval_id, disposition, "
+            "affected_requirement_ids_json, affected_contract_ids_json, affected_task_ids_json, "
+            "predecessor_decision_id, quarantined, quarantine_reason_en, schema_version, "
+            "record_digest, created_at_utc FROM decisions WHERE decision_id=?1;");
+        Bind(q.value, 1, decisionId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadDecisionStorageRow(q.value);
+    }
+
+    std::vector<DecisionStorageRecord> Storage::ListDecisions(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<DecisionStorageRecord> out;
+        Statement q(db_,
+            "SELECT decision_id, project_id, decision_point_id, source_round_id, source_outcome, "
+            "version, approved_epoch, context_digest, question, resolution, rationale, "
+            "alternatives_json, rejected_alternatives_json, residual_risks_json, "
+            "claim_ids_json, position_ids_json, evidence_ids_json, "
+            "synthesis_id, synthesis_digest, evaluation_matrix_digest, "
+            "authority_command_id, user_approval_id, disposition, "
+            "affected_requirement_ids_json, affected_contract_ids_json, affected_task_ids_json, "
+            "predecessor_decision_id, quarantined, quarantine_reason_en, schema_version, "
+            "record_digest, created_at_utc FROM decisions WHERE project_id=?1 ORDER BY created_at_utc ASC, decision_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadDecisionStorageRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    bool Storage::SetDecisionQuarantine(std::string const& decisionId, bool quarantined, std::string const& reasonEn)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "UPDATE decisions SET quarantined=?1, quarantine_reason_en=?2 WHERE decision_id=?3;");
+            sqlite3_bind_int(q.value, 1, quarantined ? 1 : 0);
+            Bind(q.value, 2, reasonEn);
+            Bind(q.value, 3, decisionId);
+            Check(sqlite3_step(q.value), db_);
+            bool const found = sqlite3_changes(db_) > 0;
+            Exec("COMMIT;");
+            return found;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::SaveDecisionValidityAssessment(DecisionValidityStorageRecord const& a)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO decision_validity_assessments("
+                "assessment_id, project_id, decision_id, evaluated_epoch, valid, "
+                "stale_evidence, requirement_conflict, quarantined, "
+                "invalidated_evidence_ids_json, affected_task_ids_json, summary_en, assessed_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);");
+            Bind(q.value, 1, a.assessmentId);
+            Bind(q.value, 2, a.projectId);
+            Bind(q.value, 3, a.decisionId);
+            sqlite3_bind_int64(q.value, 4, static_cast<sqlite3_int64>(a.evaluatedEpoch));
+            sqlite3_bind_int(q.value, 5, a.valid ? 1 : 0);
+            sqlite3_bind_int(q.value, 6, a.staleEvidence ? 1 : 0);
+            sqlite3_bind_int(q.value, 7, a.requirementConflict ? 1 : 0);
+            sqlite3_bind_int(q.value, 8, a.quarantined ? 1 : 0);
+            Bind(q.value, 9, a.invalidatedEvidenceIdsJson);
+            Bind(q.value, 10, a.affectedTaskIdsJson);
+            Bind(q.value, 11, a.summaryEn);
+            Bind(q.value, 12, a.assessedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::vector<DecisionValidityStorageRecord> Storage::ListDecisionValidityAssessments(std::string const& decisionId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<DecisionValidityStorageRecord> out;
+        Statement q(db_,
+            "SELECT assessment_id, project_id, decision_id, evaluated_epoch, valid, "
+            "stale_evidence, requirement_conflict, quarantined, invalidated_evidence_ids_json, "
+            "affected_task_ids_json, summary_en, assessed_at_utc "
+            "FROM decision_validity_assessments WHERE decision_id=?1 ORDER BY assessed_at_utc ASC;");
+        Bind(q.value, 1, decisionId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            DecisionValidityStorageRecord a;
+            a.assessmentId = Text(q.value, 0);
+            a.projectId = Text(q.value, 1);
+            a.decisionId = Text(q.value, 2);
+            a.evaluatedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3));
+            a.valid = sqlite3_column_int(q.value, 4) != 0;
+            a.staleEvidence = sqlite3_column_int(q.value, 5) != 0;
+            a.requirementConflict = sqlite3_column_int(q.value, 6) != 0;
+            a.quarantined = sqlite3_column_int(q.value, 7) != 0;
+            a.invalidatedEvidenceIdsJson = Text(q.value, 8);
+            a.affectedTaskIdsJson = Text(q.value, 9);
+            a.summaryEn = Text(q.value, 10);
+            a.assessedAtUtc = Text(q.value, 11);
+            out.push_back(std::move(a));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveWorkRequest(WorkRequestStorageRecord const& w)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO work_requests("
+                "work_request_id, project_id, contribution_id, operation_id, idempotency_key, "
+                "approved_epoch, context_digest, normalized_scope, requirement_ids_json, "
+                "decision_ids_json, status, authorization_command_id, policy_rule_id, "
+                "block_reason_en, record_digest, created_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17) "
+                "ON CONFLICT(work_request_id) DO UPDATE SET "
+                "status=excluded.status, authorization_command_id=excluded.authorization_command_id, "
+                "policy_rule_id=excluded.policy_rule_id, block_reason_en=excluded.block_reason_en, "
+                "record_digest=excluded.record_digest, updated_at_utc=excluded.updated_at_utc;");
+            Bind(q.value, 1, w.workRequestId);
+            Bind(q.value, 2, w.projectId);
+            Bind(q.value, 3, w.contributionId);
+            Bind(q.value, 4, w.operationId);
+            Bind(q.value, 5, w.idempotencyKey);
+            sqlite3_bind_int64(q.value, 6, static_cast<sqlite3_int64>(w.approvedEpoch));
+            Bind(q.value, 7, w.contextDigest);
+            Bind(q.value, 8, w.normalizedScope);
+            Bind(q.value, 9, w.requirementIdsJson);
+            Bind(q.value, 10, w.decisionIdsJson);
+            Bind(q.value, 11, w.status);
+            Bind(q.value, 12, w.authorizationCommandId);
+            Bind(q.value, 13, w.policyRuleId);
+            Bind(q.value, 14, w.blockReasonEn);
+            Bind(q.value, 15, w.recordDigest);
+            Bind(q.value, 16, w.createdAtUtc);
+            Bind(q.value, 17, w.updatedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<WorkRequestStorageRecord> Storage::GetWorkRequest(std::string const& workRequestId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT work_request_id, project_id, contribution_id, operation_id, idempotency_key, "
+            "approved_epoch, context_digest, normalized_scope, requirement_ids_json, "
+            "decision_ids_json, status, authorization_command_id, policy_rule_id, "
+            "block_reason_en, record_digest, created_at_utc, updated_at_utc "
+            "FROM work_requests WHERE work_request_id=?1;");
+        Bind(q.value, 1, workRequestId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadWorkRequestStorageRow(q.value);
+    }
+
+    std::vector<WorkRequestStorageRecord> Storage::ListWorkRequests(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<WorkRequestStorageRecord> out;
+        Statement q(db_,
+            "SELECT work_request_id, project_id, contribution_id, operation_id, idempotency_key, "
+            "approved_epoch, context_digest, normalized_scope, requirement_ids_json, "
+            "decision_ids_json, status, authorization_command_id, policy_rule_id, "
+            "block_reason_en, record_digest, created_at_utc, updated_at_utc "
+            "FROM work_requests WHERE project_id=?1 ORDER BY created_at_utc ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadWorkRequestStorageRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    std::optional<std::pair<std::string, std::string>> Storage::FindRequirementDecisionIdempotency(std::string const& key)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT payload_digest, result_record_id FROM rd_idempotency WHERE idem_key=?1;");
+        Bind(q.value, 1, key);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return std::make_pair(Text(q.value, 0), Text(q.value, 1));
+    }
+
+    void Storage::SaveRequirementDecisionIdempotency(
+        std::string const& key, std::string const& payloadDigest, std::string const& resultRecordId)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "INSERT OR IGNORE INTO rd_idempotency(idem_key, payload_digest, result_record_id) VALUES(?1,?2,?3);");
+            Bind(q.value, 1, key);
+            Bind(q.value, 2, payloadDigest);
+            Bind(q.value, 3, resultRecordId);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::SaveEngineeringRequest(EngineeringRequestStorageRecord const& req)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO engineering_requests(request_id, project_id, idempotency_key, current_step, payload_json, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(request_id) DO UPDATE SET "
+                "current_step=excluded.current_step, payload_json=excluded.payload_json, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, req.requestId);
+            Bind(q.value, 2, req.projectId);
+            Bind(q.value, 3, req.idempotencyKey);
+            sqlite3_bind_int(q.value, 4, req.currentStep);
+            Bind(q.value, 5, req.payloadJson);
+            Check(sqlite3_step(q.value), db_);
+
+            if (req.requestContext.has_value() && !req.requestContext->snapshotId.empty())
+            {
+                auto const& rc = *req.requestContext;
+                Statement s(db_,
+                    "INSERT INTO request_context_snapshots(snapshot_id, request_id, project_id, approved_epoch, "
+                    "request_text, attachment_digests_json, context_digest, created_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8) "
+                    "ON CONFLICT(snapshot_id) DO NOTHING;");
+                Bind(s.value, 1, rc.snapshotId);
+                Bind(s.value, 2, rc.requestId);
+                Bind(s.value, 3, rc.projectId);
+                sqlite3_bind_int64(s.value, 4, static_cast<sqlite3_int64>(rc.approvedEpoch));
+                Bind(s.value, 5, rc.requestText);
+                Bind(s.value, 6, rc.attachmentDigestsJson);
+                Bind(s.value, 7, rc.contextDigest);
+                Bind(s.value, 8, rc.createdAtUtc);
+                Check(sqlite3_step(s.value), db_);
+            }
+
+            for (auto const& itk : req.intakes)
+            {
+                Statement s(db_,
+                    "INSERT INTO cli_intakes(intake_id, request_id, project_id, cli_key, session_id, "
+                    "snapshot_id, context_digest, intake_digest, payload_json, submitted_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) "
+                    "ON CONFLICT(request_id, cli_key) DO UPDATE SET "
+                    "intake_id=excluded.intake_id, session_id=excluded.session_id, snapshot_id=excluded.snapshot_id, "
+                    "context_digest=excluded.context_digest, intake_digest=excluded.intake_digest, "
+                    "payload_json=excluded.payload_json, submitted_at_utc=excluded.submitted_at_utc;");
+                Bind(s.value, 1, itk.intakeId);
+                Bind(s.value, 2, itk.requestId);
+                Bind(s.value, 3, itk.projectId);
+                Bind(s.value, 4, itk.cliKey);
+                Bind(s.value, 5, itk.sessionId);
+                Bind(s.value, 6, itk.snapshotId);
+                Bind(s.value, 7, itk.contextDigest);
+                Bind(s.value, 8, itk.intakeDigest);
+                Bind(s.value, 9, itk.payloadJson);
+                Bind(s.value, 10, itk.submittedAtUtc);
+                Check(sqlite3_step(s.value), db_);
+            }
+
+            for (auto const& mq : req.questions)
+            {
+                Statement s(db_,
+                    "INSERT INTO material_questions(question_id, request_id, project_id, question_text_en, "
+                    "raised_by_clis_json, resolved, timed_out, answer_contribution_id, answer_text, resolved_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) "
+                    "ON CONFLICT(question_id) DO UPDATE SET "
+                    "raised_by_clis_json=excluded.raised_by_clis_json, resolved=excluded.resolved, "
+                    "timed_out=excluded.timed_out, answer_contribution_id=excluded.answer_contribution_id, "
+                    "answer_text=excluded.answer_text, resolved_at_utc=excluded.resolved_at_utc;");
+                Bind(s.value, 1, mq.questionId);
+                Bind(s.value, 2, mq.requestId);
+                Bind(s.value, 3, mq.projectId);
+                Bind(s.value, 4, mq.questionTextEn);
+                Bind(s.value, 5, mq.raisedByClisJson);
+                sqlite3_bind_int(s.value, 6, mq.resolved ? 1 : 0);
+                sqlite3_bind_int(s.value, 7, mq.timedOut ? 1 : 0);
+                Bind(s.value, 8, mq.answerContributionId);
+                Bind(s.value, 9, mq.answerText);
+                Bind(s.value, 10, mq.resolvedAtUtc);
+                Check(sqlite3_step(s.value), db_);
+            }
+
+            if (req.graphRevision.has_value() && !req.graphRevision->graphId.empty())
+            {
+                auto const& gr = *req.graphRevision;
+                Statement sg(db_,
+                    "INSERT INTO plan_graph_revisions(graph_id, project_id, request_id, approved_epoch, "
+                    "graph_revision, planning_snapshot_digest, graph_digest, created_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8) "
+                    "ON CONFLICT(graph_id) DO UPDATE SET "
+                    "graph_revision=excluded.graph_revision, graph_digest=excluded.graph_digest;");
+                Bind(sg.value, 1, gr.graphId);
+                Bind(sg.value, 2, gr.projectId);
+                Bind(sg.value, 3, gr.requestId);
+                sqlite3_bind_int64(sg.value, 4, static_cast<sqlite3_int64>(gr.approvedEpoch));
+                sqlite3_bind_int64(sg.value, 5, static_cast<sqlite3_int64>(gr.graphRevision));
+                Bind(sg.value, 6, gr.planningSnapshotDigest);
+                Bind(sg.value, 7, gr.graphDigest);
+                Bind(sg.value, 8, gr.createdAtUtc);
+                Check(sqlite3_step(sg.value), db_);
+
+                for (auto const& tc : gr.taskContracts)
+                {
+                    Statement st(db_,
+                        "INSERT INTO task_contract_drafts(task_id, graph_id, project_id, request_id, approved_epoch, "
+                        "graph_revision, planning_snapshot_digest, title_en, scope_en, assigned_cli, contract_digest, payload_json) "
+                        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) "
+                        "ON CONFLICT(task_id) DO UPDATE SET "
+                        "graph_id=excluded.graph_id, graph_revision=excluded.graph_revision, "
+                        "contract_digest=excluded.contract_digest, payload_json=excluded.payload_json;");
+                    Bind(st.value, 1, tc.taskId);
+                    Bind(st.value, 2, tc.graphId);
+                    Bind(st.value, 3, tc.projectId);
+                    Bind(st.value, 4, tc.requestId);
+                    sqlite3_bind_int64(st.value, 5, static_cast<sqlite3_int64>(tc.approvedEpoch));
+                    sqlite3_bind_int64(st.value, 6, static_cast<sqlite3_int64>(tc.graphRevision));
+                    Bind(st.value, 7, tc.planningSnapshotDigest);
+                    Bind(st.value, 8, tc.titleEn);
+                    Bind(st.value, 9, tc.scopeEn);
+                    Bind(st.value, 10, tc.assignedCli);
+                    Bind(st.value, 11, tc.contractDigest);
+                    Bind(st.value, 12, tc.payloadJson);
+                    Check(sqlite3_step(st.value), db_);
+                }
+            }
+
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<EngineeringRequestStorageRecord> Storage::GetEngineeringRequest(std::string const& requestId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT request_id, project_id, idempotency_key, current_step, payload_json "
+                         "FROM engineering_requests WHERE request_id=?1;");
+        Bind(q.value, 1, requestId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        EngineeringRequestStorageRecord r;
+        r.requestId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.idempotencyKey = Text(q.value, 2);
+        r.currentStep = sqlite3_column_int(q.value, 3);
+        r.payloadJson = Text(q.value, 4);
+        return r;
+    }
+
+    std::optional<EngineeringRequestStorageRecord> Storage::FindEngineeringRequestByIdempotency(std::string const& key)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT request_id, project_id, idempotency_key, current_step, payload_json "
+                         "FROM engineering_requests WHERE idempotency_key=?1 LIMIT 1;");
+        Bind(q.value, 1, key);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        EngineeringRequestStorageRecord r;
+        r.requestId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.idempotencyKey = Text(q.value, 2);
+        r.currentStep = sqlite3_column_int(q.value, 3);
+        r.payloadJson = Text(q.value, 4);
+        return r;
+    }
+
+    void Storage::SaveSynchronizationBarrier(SynchronizationBarrierStorageRecord const& b)
+    {
+        std::lock_guard lock(mutex_);
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO synchronization_barriers(barrier_id, project_id, request_id, state, payload_json, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                "ON CONFLICT(barrier_id) DO UPDATE SET "
+                "state=excluded.state, payload_json=excluded.payload_json, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, b.barrierId);
+            Bind(q.value, 2, b.projectId);
+            Bind(q.value, 3, b.requestId);
+            sqlite3_bind_int(q.value, 4, b.state);
+            Bind(q.value, 5, b.payloadJson);
+            Check(sqlite3_step(q.value), db_);
+
+            for (auto const& app : b.applications)
+            {
+                Statement sa(db_,
+                    "INSERT INTO cli_plan_applications(barrier_id, cli_key, project_id, request_id, session_id, "
+                    "approved_epoch, graph_revision, context_digest, receipt_id, verified, failure_reason_en, applied_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) "
+                    "ON CONFLICT(barrier_id, cli_key) DO UPDATE SET "
+                    "session_id=excluded.session_id, approved_epoch=excluded.approved_epoch, "
+                    "graph_revision=excluded.graph_revision, context_digest=excluded.context_digest, "
+                    "receipt_id=excluded.receipt_id, verified=excluded.verified, "
+                    "failure_reason_en=excluded.failure_reason_en, applied_at_utc=excluded.applied_at_utc;");
+                Bind(sa.value, 1, app.barrierId);
+                Bind(sa.value, 2, app.cliKey);
+                Bind(sa.value, 3, app.projectId);
+                Bind(sa.value, 4, app.requestId);
+                Bind(sa.value, 5, app.sessionId);
+                sqlite3_bind_int64(sa.value, 6, static_cast<sqlite3_int64>(app.approvedEpoch));
+                sqlite3_bind_int64(sa.value, 7, static_cast<sqlite3_int64>(app.graphRevision));
+                Bind(sa.value, 8, app.contextDigest);
+                Bind(sa.value, 9, app.receiptId);
+                sqlite3_bind_int(sa.value, 10, app.verified ? 1 : 0);
+                Bind(sa.value, 11, app.failureReasonEn);
+                Bind(sa.value, 12, app.appliedAtUtc);
+                Check(sqlite3_step(sa.value), db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<SynchronizationBarrierStorageRecord> Storage::GetSynchronizationBarrier(std::string const& barrierId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT barrier_id, project_id, request_id, state, payload_json "
+            "FROM synchronization_barriers WHERE barrier_id=?1;");
+        Bind(q.value, 1, barrierId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        SynchronizationBarrierStorageRecord r;
+        r.barrierId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.requestId = Text(q.value, 2);
+        r.state = sqlite3_column_int(q.value, 3);
+        r.payloadJson = Text(q.value, 4);
+        return r;
     }
 }

@@ -1,4 +1,5 @@
 #include "CliAdapters.h"
+#include "PolicyEngine.h"
 #include "Sha256Hex.h"
 
 #include <windows.h>
@@ -329,13 +330,25 @@ namespace mayasaba::adapters
         std::string const& expectedSha256,
         std::wstring const& projectRoot,
         std::wstring const& executionDirectory,
-        OperationProfile profile)
+        OperationProfile profile,
+        kernel::ConfinementMode confinementMode,
+        bool allowNetwork)
     {
         SessionAdmissionCheck result;
         if (!IsSupportedProfile(profile))
         {
             result.reasonEn = "Operation profile '" + std::string(OperationProfileText(profile)) +
                 "' is unsupported and refused (fail-closed).";
+            return result;
+        }
+        if (confinementMode == kernel::ConfinementMode::None)
+        {
+            result.reasonEn = "Unconfined execution (ConfinementMode::None) is forbidden for agent operation profiles (ConfinementUnproven).";
+            return result;
+        }
+        if (!allowNetwork && confinementMode != kernel::ConfinementMode::AppContainer)
+        {
+            result.reasonEn = "Network denial (allowNetwork=false) requires AppContainer confinement; non-AppContainer token does not prove OS network isolation (ConfinementUnproven).";
             return result;
         }
         if (executablePath.empty())
@@ -365,10 +378,65 @@ namespace mayasaba::adapters
             return result;
         }
 
-        auto const dirSafety = kernel::ValidateExecutionDirectory(executionDirectory, projectRoot);
-        if (!dirSafety.safe)
+        auto const rootSafety = kernel::ValidateExecutionDirectory(projectRoot);
+        if (!rootSafety.safe)
         {
-            result.reasonEn = WideToUtf8(dirSafety.diagnostic);
+            result.reasonEn = WideToUtf8(rootSafety.diagnostic);
+            return result;
+        }
+
+        kernel::DirectorySafetyCheck dirSafety;
+        if (profile == OperationProfile::WorkspaceWrite)
+        {
+            dirSafety = kernel::ValidateExecutionDirectory(executionDirectory);
+            if (!dirSafety.safe)
+            {
+                result.reasonEn = WideToUtf8(dirSafety.diagnostic);
+                return result;
+            }
+            if (policy::PolicyEngine::IsPathWithinPrefix(dirSafety.canonicalPath, rootSafety.canonicalPath) ||
+                policy::PolicyEngine::IsPathWithinPrefix(rootSafety.canonicalPath, dirSafety.canonicalPath))
+            {
+                result.reasonEn = "WorkspaceWrite refused (ConfinementUnproven): executionDirectory must be an isolated staging directory disjoint from canonical projectRoot.";
+                return result;
+            }
+        }
+        else
+        {
+            dirSafety = kernel::ValidateExecutionDirectory(executionDirectory, projectRoot);
+            if (!dirSafety.safe)
+            {
+                result.reasonEn = WideToUtf8(dirSafety.diagnostic);
+                return result;
+            }
+        }
+
+        policy::OperationProfile polProfile;
+        polProfile.profileId = std::string("adapter.") + OperationProfileText(profile);
+        polProfile.confinementMode = (confinementMode == kernel::ConfinementMode::AppContainer)
+            ? policy::ConfinementMode::AppContainer
+            : policy::ConfinementMode::RestrictedLowIntegrity;
+        polProfile.confinementProven = true;
+        polProfile.requireOsNetworkIsolation = !allowNetwork;
+        polProfile.networkPolicy = allowNetwork ? policy::NetworkPolicy::ApprovedWebToolsOnly : policy::NetworkPolicy::Denied;
+        polProfile.allowedActions = {
+            policy::MaterialAction::ReadWorkspace,
+            policy::MaterialAction::ExecuteCommand
+        };
+        if (profile == OperationProfile::WorkspaceWrite)
+        {
+            polProfile.allowedActions.push_back(policy::MaterialAction::WriteWorkspace);
+            polProfile.allowedWriteRoots.push_back(dirSafety.canonicalPath);
+        }
+        auto const confCheck = policy::PolicyEngine::ValidateConfinementPolicy(
+            polProfile,
+            policy::ActorKind::Agent,
+            profile == OperationProfile::WorkspaceWrite
+                ? policy::MaterialAction::WriteWorkspace
+                : policy::MaterialAction::ExecuteCommand);
+        if (!confCheck.allowed)
+        {
+            result.reasonEn = confCheck.messageEn;
             return result;
         }
 
@@ -386,18 +454,21 @@ namespace mayasaba::adapters
         {
         case gateway::Cli::Hermes:
             result.observedCapabilities = std::string(OperationProfileText(profile)) +
+                " [" + kernel::ConfinementModeText(confinementMode) + "]" +
                 ": chat --in <root> --ignore-rules --oneshot -Q --format stream-json --query-file - (stdin prompt, no --yolo)";
             break;
         case gateway::Cli::KiloCode:
             result.observedCapabilities = std::string(OperationProfileText(profile)) +
+                " [" + kernel::ConfinementModeText(confinementMode) + "]" +
                 ": run --dir <root> --format json --pure (stdin prompt, no --auto)";
             break;
         case gateway::Cli::ClaudeCode:
             result.observedCapabilities = std::string(OperationProfileText(profile)) +
+                " [" + kernel::ConfinementModeText(confinementMode) + "]" +
                 ": -p --output-format json --setting-sources user,local (stdin prompt, no bypass)";
             break;
         }
-        result.reasonEn = "Project-scoped session admission, operation profile, and directory confinement verified.";
+        result.reasonEn = "Project-scoped session admission, operation profile, OS confinement, and directory boundary verified.";
         return result;
     }
 
@@ -735,7 +806,8 @@ namespace mayasaba::adapters
 
         auto const admission = VerifySessionAdmissionAndConfinement(
             request.cli, request.executablePath, request.expectedSha256,
-            request.projectRoot, request.executionDirectory, request.operationProfile);
+            request.projectRoot, request.executionDirectory, request.operationProfile,
+            request.confinementMode, request.allowNetwork);
         if (!admission.admitted)
         {
             outcome.ok = false;
@@ -743,10 +815,21 @@ namespace mayasaba::adapters
             return outcome;
         }
 
+        auto const rootCheck = kernel::ValidateExecutionDirectory(request.projectRoot);
+        auto const execCheck = (request.operationProfile == OperationProfile::WorkspaceWrite)
+            ? kernel::ValidateExecutionDirectory(request.executionDirectory)
+            : kernel::ValidateExecutionDirectory(request.executionDirectory, request.projectRoot);
+        if (!rootCheck.safe || !execCheck.safe)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "Canonical root or execution directory validation failed.";
+            return outcome;
+        }
+
         std::wstring args;
         std::string stdinPayload;
         std::string argErr;
-        if (!BuildSafeArguments(request.cli, request.executionDirectory, request.sessionRef, request.prompt,
+        if (!BuildSafeArguments(request.cli, execCheck.canonicalPath, request.sessionRef, request.prompt,
                                 args, stdinPayload, argErr, request.operationProfile))
         {
             outcome.ok = false;
@@ -776,9 +859,24 @@ namespace mayasaba::adapters
             launch.applicationPath = request.executablePath;
             launch.arguments = args;
         }
-        launch.workingDirectory = request.executionDirectory;
+        launch.workingDirectory = execCheck.canonicalPath;
         launch.requireSafeWorkingDirectory = true;
-        launch.confinedRootDirectory = request.projectRoot;
+        launch.protectedCanonicalRoot = rootCheck.canonicalPath;
+        launch.confinementMode = request.confinementMode;
+        launch.requireConfinement = true;
+        launch.allowNetwork = request.allowNetwork;
+        launch.allowedReadRoots = request.allowedReadRoots;
+        launch.forbiddenPaths = request.forbiddenPaths;
+        if (request.operationProfile == OperationProfile::WorkspaceWrite)
+        {
+            launch.confinedRootDirectory = execCheck.canonicalPath;
+            launch.allowedWriteRoots.push_back(execCheck.canonicalPath);
+        }
+        else
+        {
+            launch.confinedRootDirectory = rootCheck.canonicalPath;
+            launch.allowedWriteRoots.clear();
+        }
         launch.standardInput = std::move(stdinPayload);
 
         kernel::Limits limits;
@@ -795,6 +893,10 @@ namespace mayasaba::adapters
         outcome.elapsed = kOutcome.elapsed;
         outcome.cancelled = kOutcome.cancelled;
         outcome.timedOut = kOutcome.timedOut;
+        outcome.confinementApplied = kOutcome.confinementApplied;
+        outcome.effectiveIntegrityRid = kOutcome.effectiveIntegrityRid;
+        outcome.isRestrictedToken = kOutcome.isRestrictedToken;
+        outcome.isAppContainer = kOutcome.isAppContainer;
 
         if (kOutcome.cancelled)
         {
@@ -823,6 +925,10 @@ namespace mayasaba::adapters
         parsed.elapsed = kOutcome.elapsed;
         parsed.cancelled = kOutcome.cancelled;
         parsed.timedOut = kOutcome.timedOut;
+        parsed.confinementApplied = kOutcome.confinementApplied;
+        parsed.effectiveIntegrityRid = kOutcome.effectiveIntegrityRid;
+        parsed.isRestrictedToken = kOutcome.isRestrictedToken;
+        parsed.isAppContainer = kOutcome.isAppContainer;
         return parsed;
     }
 }

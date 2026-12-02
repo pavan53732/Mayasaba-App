@@ -680,7 +680,7 @@ namespace mayasaba::council
     class SqliteCouncilRepository final : public ICouncilRepository
     {
     public:
-        explicit SqliteCouncilRepository(std::string const& dbPath);
+        explicit SqliteCouncilRepository(mayasaba::Storage& storage);
         ~SqliteCouncilRepository() override;
 
         SqliteCouncilRepository(SqliteCouncilRepository const&) = delete;

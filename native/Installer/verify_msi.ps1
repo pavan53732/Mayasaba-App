@@ -83,13 +83,19 @@ $props = @{}
 foreach ($r in (Read-MsiTable $db "SELECT Property, Value FROM Property")) {
     $props[$r[0]] = $r[1]
 }
-foreach ($reqProp in @("ProductName","ProductVersion","UpgradeCode","ProductLanguage","MAYASABA_UPDATE_POLICY","MAYASABA_AUTO_UPDATE","MAYASABA_SIGNED_ACTIVATION_REQUIRED")) {
+foreach ($reqProp in @("ProductName","ProductVersion","UpgradeCode","ProductLanguage","MAYASABA_UPDATE_POLICY","MAYASABA_AUTO_UPDATE","MAYASABA_SIGNED_ACTIVATION_REQUIRED","MAYASABA_EXPLICIT_UPDATE_APPROVED","SecureCustomProperties")) {
     if (-not $props.ContainsKey($reqProp)) { throw "Missing required Property: $reqProp" }
     Write-Host ("  Property {0,-35} = {1}" -f $reqProp, $props[$reqProp])
 }
 if ($props["ProductLanguage"] -ne "1033") { throw "Expected English-only ProductLanguage 1033, got $($props['ProductLanguage'])" }
+if ($props["MAYASABA_UPDATE_POLICY"] -ne "ExplicitSignedActivationOnly") { throw "MAYASABA_UPDATE_POLICY must default to ExplicitSignedActivationOnly" }
 if ($props["MAYASABA_AUTO_UPDATE"] -ne "0") { throw "MAYASABA_AUTO_UPDATE must default to 0" }
 if ($props["MAYASABA_SIGNED_ACTIVATION_REQUIRED"] -ne "1") { throw "MAYASABA_SIGNED_ACTIVATION_REQUIRED must default to 1" }
+if ($props["MAYASABA_EXPLICIT_UPDATE_APPROVED"] -ne "0") { throw "MAYASABA_EXPLICIT_UPDATE_APPROVED must default to 0" }
+$secureProps = $props["SecureCustomProperties"] -split ";"
+foreach ($sp in @("MAYASABA_AUTO_UPDATE","MAYASABA_EXPLICIT_UPDATE_APPROVED","MAYASABA_SIGNED_ACTIVATION_REQUIRED","MAYASABA_UPDATE_POLICY","WIX_DOWNGRADE_DETECTED","WIX_UPGRADE_DETECTED")) {
+    if ($secureProps -notcontains $sp) { throw "SecureCustomProperties missing $sp" }
+}
 
 $launchConds = Read-MsiTable $db "SELECT Condition, Description FROM LaunchCondition"
 Write-Host "  LaunchConditions count: $($launchConds.Count)"
@@ -119,13 +125,13 @@ $execSeqRows = @{}
 foreach ($r in (Read-MsiTable $db "SELECT Action, Sequence FROM InstallExecuteSequence")) {
     $execSeqRows[$r[0]] = [int]$r[1]
 }
-if (-not $execSeqRows.ContainsKey("LaunchConditions") -or -not $execSeqRows.ContainsKey("InstallInitialize") -or -not $execSeqRows.ContainsKey("AppSearch")) {
-    throw "Missing AppSearch, LaunchConditions, or InstallInitialize in InstallExecuteSequence"
+if (-not $execSeqRows.ContainsKey("FindRelatedProducts") -or -not $execSeqRows.ContainsKey("LaunchConditions") -or -not $execSeqRows.ContainsKey("InstallInitialize") -or -not $execSeqRows.ContainsKey("AppSearch")) {
+    throw "Missing FindRelatedProducts, AppSearch, LaunchConditions, or InstallInitialize in InstallExecuteSequence"
 }
-if ($execSeqRows["AppSearch"] -ge $execSeqRows["LaunchConditions"] -or $execSeqRows["LaunchConditions"] -ge $execSeqRows["InstallInitialize"]) {
-    throw "InstallExecuteSequence ordering violation: AppSearch ($($execSeqRows['AppSearch'])) must precede LaunchConditions ($($execSeqRows['LaunchConditions'])) which must precede InstallInitialize ($($execSeqRows['InstallInitialize']))"
+if ($execSeqRows["FindRelatedProducts"] -ge $execSeqRows["LaunchConditions"] -or $execSeqRows["AppSearch"] -ge $execSeqRows["LaunchConditions"] -or $execSeqRows["LaunchConditions"] -ge $execSeqRows["InstallInitialize"]) {
+    throw "InstallExecuteSequence ordering violation: FindRelatedProducts ($($execSeqRows['FindRelatedProducts'])) and AppSearch ($($execSeqRows['AppSearch'])) must precede LaunchConditions ($($execSeqRows['LaunchConditions'])) which must precede InstallInitialize ($($execSeqRows['InstallInitialize']))"
 }
-Write-Host "  InstallExecuteSequence order: AppSearch=$($execSeqRows['AppSearch']) < LaunchConditions=$($execSeqRows['LaunchConditions']) < InstallInitialize=$($execSeqRows['InstallInitialize'])"
+Write-Host "  InstallExecuteSequence order: FindRelatedProducts=$($execSeqRows['FindRelatedProducts']) < AppSearch=$($execSeqRows['AppSearch']) < LaunchConditions=$($execSeqRows['LaunchConditions']) < InstallInitialize=$($execSeqRows['InstallInitialize'])"
 
 $uiSeqRows = @{}
 foreach ($r in (Read-MsiTable $db "SELECT Action, Sequence FROM InstallUISequence")) {

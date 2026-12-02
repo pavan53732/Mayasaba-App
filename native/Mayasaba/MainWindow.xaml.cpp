@@ -162,6 +162,7 @@ namespace winrt::Mayasaba::implementation
         // builds each card lazily. It is created once and never rebuilt per status event.
         timeline_ = winrt::make_self<mayasaba::ui::TimelineRenderer>(motion_);
         timeline_->SetCopyHandler([this](winrt::hstring const& text) { CopyToClipboard(text); });
+        timeline_->SetActionHandler([this](std::string const& actionId) { HandleTimelineActionAsync(actionId); });
         HistoryRepeater().ItemTemplate(timeline_.as<Microsoft::UI::Xaml::IElementFactory>());
         HistoryRepeater().ItemsSource(timeline_->Items());
 
@@ -318,6 +319,7 @@ namespace winrt::Mayasaba::implementation
                 self->RevokeAccessibilitySubscription();
                 self->RevokeThemeSubscription();
                 if (self->timeline_) self->timeline_->SetCopyHandler(nullptr);
+                if (self->timeline_) self->timeline_->SetActionHandler(nullptr);
             }
         });
 
@@ -453,6 +455,8 @@ namespace winrt::Mayasaba::implementation
         }
         orchestrator_ = std::make_unique<mayasaba::orchestrator::TurnOrchestrator>(*storage_);
         orchestrator_->ReconcileOnLaunch();
+        workflow_ = std::make_unique<mayasaba::orchestrator::WorkflowCoordinator>(*storage_, *orchestrator_);
+        workflow_->ReconcileOnLaunch();
         storage_->SetMaintenanceCancellation([weak = get_weak()]() {
             if (auto self = weak.get())
             {
@@ -985,6 +989,11 @@ namespace winrt::Mayasaba::implementation
         mayasaba::ContributionsPage historyPage;
         std::vector<TurnTimelineBundle> loadedBundles;
         std::vector<mayasaba::AgentSessionRecord> loadedSessions;
+        std::vector<mayasaba::WorkflowRunRecord> loadedWorkflows;
+        std::vector<mayasaba::TaskRecord> loadedTasks;
+        std::vector<mayasaba::ValidationVerdictStorageRecord> loadedValidations;
+        std::vector<mayasaba::DeliverySummaryStorageRecord> loadedDeliveries;
+        std::map<std::string, std::string> loadedWfByTask;
         std::string revalidationNotice;
         std::string error;
         try
@@ -1005,6 +1014,28 @@ namespace winrt::Mayasaba::implementation
             query.limit = 50;
             historyPage = storage_->ContributionsPaged(query);
             loadedSessions = storage_->LoadAgentSessions(id);
+            loadedWorkflows = storage_->LoadWorkflowRuns(id, false);
+            loadedTasks = storage_->LoadTasks(id);
+            loadedValidations = storage_->LoadValidationVerdicts(id);
+            loadedDeliveries = storage_->LoadDeliverySummaries(id);
+            if (workflow_)
+            {
+                std::map<std::string, std::string> wfByWr;
+                for (auto const& wf : loadedWorkflows)
+                {
+                    if (auto const er = workflow_->GetEngineeringRequest(wf.requestId))
+                    {
+                        if (!er->workRequestId.empty()) wfByWr[er->workRequestId] = wf.workflowId;
+                    }
+                }
+                for (auto const& t : loadedTasks)
+                {
+                    if (auto it = wfByWr.find(t.workRequestId); it != wfByWr.end())
+                    {
+                        loadedWfByTask[t.taskId] = it->second;
+                    }
+                }
+            }
             auto const turns = storage_->LoadChatTurns(id);
             auto const replies = storage_->LoadConsolidatedReplies(id);
             std::map<std::string, mayasaba::ConsolidatedChatReplyRecord> replyByTurn;
@@ -1061,6 +1092,11 @@ namespace winrt::Mayasaba::implementation
         historyCache_ = std::move(history);
         turnBundles_ = std::move(loadedBundles);
         sessionCache_ = std::move(loadedSessions);
+        workflowCache_ = std::move(loadedWorkflows);
+        taskCache_ = std::move(loadedTasks);
+        validationCache_ = std::move(loadedValidations);
+        deliveryCache_ = std::move(loadedDeliveries);
+        workflowIdByTaskId_ = std::move(loadedWfByTask);
 
         historyOldestRowId_ = historyPage.oldestRowId;
         historyHasMore_ = historyPage.hasMore;
@@ -1809,12 +1845,19 @@ namespace winrt::Mayasaba::implementation
         std::ostringstream sig;
         sig << (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_) ? "S1|" : "S0|")
             << (turnRunInFlight_.load() ? "R1|" : "R0|")
-            << turnBundles_.size();
+            << (workflowRunInFlight_.load() ? "W1|" : "W0|")
+            << turnBundles_.size() << "|" << workflowCache_.size()
+            << "|" << taskCache_.size() << "|" << validationCache_.size()
+            << "|" << deliveryCache_.size();
         for (auto const& b : turnBundles_)
         {
             sig << "|" << b.turn.turnId << ":" << b.turn.state
                 << ":" << b.responses.size() << ":" << b.drafts.size() << ":" << b.reviews.size()
                 << ":" << (b.reply ? b.reply->replyId : std::string{"none"});
+        }
+        for (auto const& wf : workflowCache_)
+        {
+            sig << "|wf:" << wf.workflowId << ":" << wf.phase << ":" << (wf.active ? 1 : 0);
         }
         return sig.str();
     }
@@ -1827,64 +1870,192 @@ namespace winrt::Mayasaba::implementation
             bundleBySubmission[b.turn.submissionId] = &b;
         }
 
+        std::map<std::string, std::vector<mayasaba::WorkflowRunRecord const*>> workflowsBySubmission;
+        for (auto const& wf : workflowCache_)
+        {
+            workflowsBySubmission[wf.submissionId].push_back(&wf);
+        }
+
+        std::map<std::string, std::vector<mayasaba::ValidationVerdictStorageRecord const*>> validationsByWf;
+        for (auto const& v : validationCache_)
+        {
+            if (auto it = workflowIdByTaskId_.find(v.taskId); it != workflowIdByTaskId_.end())
+            {
+                validationsByWf[it->second].push_back(&v);
+            }
+        }
+
+        std::map<std::string, std::vector<mayasaba::DeliverySummaryStorageRecord const*>> deliveriesByWf;
+        for (auto const& d : deliveryCache_)
+        {
+            if (auto it = workflowIdByTaskId_.find(d.taskId); it != workflowIdByTaskId_.end())
+            {
+                deliveriesByWf[it->second].push_back(&d);
+            }
+        }
+
+        bool const projectStarted = orchestrator_ && orchestrator_->IsProjectStarted(activeProject_);
+
         std::vector<mayasaba::ui::TimelineEntry> entries;
-        entries.reserve(historyCache_.size() * 2);
+        entries.reserve(historyCache_.size() * 2 + workflowCache_.size() * 3);
         for (auto const& item : historyCache_)
         {
             entries.push_back(ContributionEntry(item));
             auto const it = bundleBySubmission.find(item.submissionId);
-            if (it == bundleBySubmission.end()) continue;
-
-            TurnTimelineBundle const& b = *it->second;
-            if (b.reply)
+            if (it != bundleBySubmission.end())
             {
-                mayasaba::ui::TimelineEntry rep{};
-                rep.kind = mayasaba::ui::EntryKind::AgentReply;
-                rep.silentInsert = true;
-                rep.identity = "reply:" + b.reply->replyId;
-                rep.state = mayasaba::ui::EntryState::Certified;
-                rep.title = "Mayasaba · Three-Perspective Reply";
-                rep.body = b.reply->body;
-                rep.timestamp = b.reply->createdAt.empty() ? std::string{} : LocalStamp(b.reply->createdAt);
-                std::string const digestShort = b.reply->finalDraftDigest.size() > 12
-                    ? b.reply->finalDraftDigest.substr(0, 12)
-                    : b.reply->finalDraftDigest;
-                rep.attribution = !b.reply->attribution.empty()
-                    ? b.reply->attribution
-                    : ("Writer: " + CliDisplayNameUtf8(b.reply->writerCli) +
-                       " (turn #" + std::to_string(b.turn.turnOrdinal) + ") · Both peer reviews APPROVED · Draft SHA-256 " + digestShort);
-                rep.detailsAvailable = true;
-                rep.details = BuildTurnDetailsMarkdown(b);
-                entries.push_back(std::move(rep));
+                TurnTimelineBundle const& b = *it->second;
+                if (b.reply)
+                {
+                    mayasaba::ui::TimelineEntry rep{};
+                    rep.kind = mayasaba::ui::EntryKind::AgentReply;
+                    rep.silentInsert = true;
+                    rep.identity = "reply:" + b.reply->replyId;
+                    rep.state = mayasaba::ui::EntryState::Certified;
+                    rep.title = "Mayasaba · Three-Perspective Reply";
+                    rep.body = b.reply->body;
+                    rep.timestamp = b.reply->createdAt.empty() ? std::string{} : LocalStamp(b.reply->createdAt);
+                    std::string const digestShort = b.reply->finalDraftDigest.size() > 12
+                        ? b.reply->finalDraftDigest.substr(0, 12)
+                        : b.reply->finalDraftDigest;
+                    rep.attribution = !b.reply->attribution.empty()
+                        ? b.reply->attribution
+                        : ("Writer: " + CliDisplayNameUtf8(b.reply->writerCli) +
+                           " (turn #" + std::to_string(b.turn.turnOrdinal) + ") · Both peer reviews APPROVED · Draft SHA-256 " + digestShort);
+                    rep.detailsAvailable = true;
+                    rep.details = BuildTurnDetailsMarkdown(b);
+                    if (projectStarted && workflowsBySubmission.find(item.submissionId) == workflowsBySubmission.end())
+                    {
+                        rep.actionLabel = "Create Work Plan";
+                        rep.actionId = "plan:" + b.turn.submissionId;
+                    }
+                    entries.push_back(std::move(rep));
+                }
+                else if (b.turn.state != "WAITING")
+                {
+                    mayasaba::ui::TimelineEntry card{};
+                    card.kind = (b.turn.state == "BLOCKED")
+                        ? mayasaba::ui::EntryKind::BlockedCard
+                        : mayasaba::ui::EntryKind::TurnProgress;
+                    card.silentInsert = true;
+                    card.identity = "turn:" + b.turn.turnId;
+                    if (b.turn.state == "BLOCKED") card.state = mayasaba::ui::EntryState::Blocked;
+                    else if (b.turn.state == "STOPPED") card.state = mayasaba::ui::EntryState::Stopped;
+                    else if (b.turn.state == "PAUSED") card.state = mayasaba::ui::EntryState::Waiting;
+                    else card.state = mayasaba::ui::EntryState::Running;
+                    card.title = "Turn #" + std::to_string(b.turn.turnOrdinal) + " · " + b.turn.state;
+                    card.consequence = !b.turn.failureReason.empty()
+                        ? b.turn.failureReason
+                        : "Executing bounded three-agent turn pipeline with isolated initial responses.";
+                    card.operation = "Rotating writer: " + CliDisplayNameUtf8(b.turn.writerCli) +
+                        " · State: " + b.turn.state;
+                    card.nextAction = (b.turn.state == "STOPPED")
+                        ? "Sessions stopped by user. Press Start when ready to admit fresh project-scoped sessions."
+                        : (b.turn.state == "PAUSED")
+                            ? "Sessions paused by user. Press Resume or Start (or send /resume) to continue."
+                            : (b.turn.state == "BLOCKED"
+                                ? "Inspect details for exact CLI / peer review blocker, fix external CLI auth or configuration, then press Start or retry."
+                                : "Waiting for all three CLI stages to finish.");
+                    card.detailsAvailable = true;
+                    card.details = BuildTurnDetailsMarkdown(b);
+                    entries.push_back(std::move(card));
+                }
             }
-            else if (b.turn.state != "WAITING")
+
+            if (auto wIt = workflowsBySubmission.find(item.submissionId); wIt != workflowsBySubmission.end())
             {
-                mayasaba::ui::TimelineEntry card{};
-                card.kind = (b.turn.state == "BLOCKED")
-                    ? mayasaba::ui::EntryKind::BlockedCard
-                    : mayasaba::ui::EntryKind::TurnProgress;
-                card.silentInsert = true;
-                card.identity = "turn:" + b.turn.turnId;
-                if (b.turn.state == "BLOCKED") card.state = mayasaba::ui::EntryState::Blocked;
-                else if (b.turn.state == "STOPPED") card.state = mayasaba::ui::EntryState::Stopped;
-                else if (b.turn.state == "PAUSED") card.state = mayasaba::ui::EntryState::Waiting;
-                else card.state = mayasaba::ui::EntryState::Running;
-                card.title = "Turn #" + std::to_string(b.turn.turnOrdinal) + " · " + b.turn.state;
-                card.consequence = !b.turn.failureReason.empty()
-                    ? b.turn.failureReason
-                    : "Executing bounded three-agent turn pipeline with isolated initial responses.";
-                card.operation = "Rotating writer: " + CliDisplayNameUtf8(b.turn.writerCli) +
-                    " · State: " + b.turn.state;
-                card.nextAction = (b.turn.state == "STOPPED")
-                    ? "Sessions stopped by user. Press Start when ready to admit fresh project-scoped sessions."
-                    : (b.turn.state == "PAUSED")
-                        ? "Sessions paused by user. Press Resume or Start (or send /resume) to continue."
-                        : (b.turn.state == "BLOCKED"
-                            ? "Inspect details for exact CLI / peer review blocker, fix external CLI auth or configuration, then press Start or retry."
-                            : "Waiting for all three CLI stages to finish.");
-                card.detailsAvailable = true;
-                card.details = BuildTurnDetailsMarkdown(b);
-                entries.push_back(std::move(card));
+                for (auto const* wfPtr : wIt->second)
+                {
+                    auto const& wf = *wfPtr;
+                    mayasaba::ui::TimelineEntry wcard{};
+                    wcard.kind = mayasaba::ui::EntryKind::WorkCard;
+                    wcard.silentInsert = true;
+                    wcard.identity = "wf:" + wf.workflowId;
+                    wcard.title = "Workflow · " + wf.phase;
+                    if (wf.phase == "DELIVERED") wcard.state = mayasaba::ui::EntryState::Certified;
+                    else if (wf.phase == "AWAITING_PLAN_APPROVAL" || wf.phase == "AWAITING_QUESTIONS") wcard.state = mayasaba::ui::EntryState::Waiting;
+                    else if (wf.phase == "INTERRUPTED" || wf.phase == "BLOCKED") wcard.state = mayasaba::ui::EntryState::Blocked;
+                    else wcard.state = mayasaba::ui::EntryState::Running;
+
+                    wcard.consequence = !wf.blockedReasonEn.empty()
+                        ? wf.blockedReasonEn
+                        : (wf.phase == "AWAITING_PLAN_APPROVAL"
+                            ? "Three-agent council completed. Review and approve the plan to authorize confined execution."
+                            : (wf.phase == "DELIVERED"
+                                ? "Workflow completed: validated in staging and published atomically to canonical project root."
+                                : "Executing controller-owned workflow stage."));
+                    wcard.operation = "WorkKind: " + wf.workKind +
+                        " · GraphRev: " + std::to_string(wf.graphRevision) +
+                        " · Epoch: " + std::to_string(wf.approvedEpoch);
+                    if (wf.phase == "AWAITING_PLAN_APPROVAL" && projectStarted)
+                    {
+                        wcard.actionLabel = "Approve Plan";
+                        wcard.actionId = "approve:" + wf.workflowId;
+                        wcard.nextAction = "Press Approve Plan to bind requirements/decisions, synchronize all 3 CLIs, and execute.";
+                    }
+                    else if ((wf.phase == "INTERRUPTED" || wf.phase == "BLOCKED") && projectStarted)
+                    {
+                        wcard.actionLabel = "Resume Work";
+                        wcard.actionId = "resume:" + wf.workflowId;
+                        wcard.nextAction = "Press Resume Work to re-admit a fenced attempt above the crash watermark.";
+                    }
+                    else if (wf.phase == "INTERRUPTED" || wf.phase == "BLOCKED")
+                    {
+                        wcard.nextAction = "Press Start first, then click Resume Work.";
+                    }
+
+                    std::ostringstream det;
+                    det << "### Workflow State\n"
+                        << "- **Workflow ID:** `" << wf.workflowId << "`\n"
+                        << "- **Request ID:** `" << wf.requestId << "`\n"
+                        << "- **Phase:** `" << wf.phase << "`\n"
+                        << "- **Context Digest:** `" << wf.contextDigest << "`\n";
+                    wcard.detailsAvailable = true;
+                    wcard.details = det.str();
+                    entries.push_back(std::move(wcard));
+
+                    if (auto vIt = validationsByWf.find(wf.workflowId); vIt != validationsByWf.end())
+                    {
+                        for (auto const* vPtr : vIt->second)
+                        {
+                            auto const& v = *vPtr;
+                            mayasaba::ui::TimelineEntry vcard{};
+                            vcard.kind = mayasaba::ui::EntryKind::ValidationCard;
+                            vcard.silentInsert = true;
+                            vcard.identity = "val:" + v.matrixId;
+                            vcard.state = v.allBlockingPassed ? mayasaba::ui::EntryState::Certified : mayasaba::ui::EntryState::Failed;
+                            vcard.title = "Validation · " + v.workKind + " · " + v.state;
+                            vcard.consequence = v.allBlockingPassed
+                                ? "All blocking acceptance oracles passed on staged deliverables."
+                                : "One or more blocking acceptance oracles failed.";
+                            vcard.operation = "Task: " + v.taskId + " · Attempt: " + v.attemptId;
+                            vcard.detailsAvailable = true;
+                            vcard.details = "### Validation Matrix\n- **Matrix ID:** `" + v.matrixId + "`\n- **Manifest Digest:** `" + v.manifestDigest + "`\n- **Verdict:** `" + v.state + "`\n\n" + v.payloadJson;
+                            entries.push_back(std::move(vcard));
+                        }
+                    }
+
+                    if (auto dIt = deliveriesByWf.find(wf.workflowId); dIt != deliveriesByWf.end())
+                    {
+                        for (auto const* dPtr : dIt->second)
+                        {
+                            auto const& d = *dPtr;
+                            mayasaba::ui::TimelineEntry dcard{};
+                            dcard.kind = mayasaba::ui::EntryKind::DeliveryCard;
+                            dcard.silentInsert = true;
+                            dcard.identity = "del:" + d.summaryId;
+                            dcard.state = (d.disposition == "PUBLISHED")
+                                ? mayasaba::ui::EntryState::Certified
+                                : mayasaba::ui::EntryState::Failed;
+                            dcard.title = d.cardTitleEn.empty() ? std::string{"Delivery Summary"} : d.cardTitleEn;
+                            dcard.consequence = d.summaryEn;
+                            dcard.operation = "Publication: " + d.publicationId + " · Disposition: " + d.disposition;
+                            dcard.detailsAvailable = true;
+                            dcard.details = "### Published Deliverable & Provenance\n- **Summary ID:** `" + d.summaryId + "`\n- **Publication ID:** `" + d.publicationId + "`\n- **Task ID:** `" + d.taskId + "`\n\n```json\n" + d.payloadJson + "\n```";
+                            entries.push_back(std::move(dcard));
+                        }
+                    }
+                }
             }
         }
         return entries;
@@ -5674,6 +5845,11 @@ namespace winrt::Mayasaba::implementation
 
         std::vector<TurnTimelineBundle> loadedBundles;
         std::vector<mayasaba::AgentSessionRecord> loadedSessions;
+        std::vector<mayasaba::WorkflowRunRecord> loadedWorkflows;
+        std::vector<mayasaba::TaskRecord> loadedTasks;
+        std::vector<mayasaba::ValidationVerdictStorageRecord> loadedValidations;
+        std::vector<mayasaba::DeliverySummaryStorageRecord> loadedDeliveries;
+        std::map<std::string, std::string> loadedWfByTask;
         bool closedNow = projectClosed_;
         std::string error;
         try
@@ -5681,6 +5857,28 @@ namespace winrt::Mayasaba::implementation
             co_await selectorQueue_.Background();
             if (auto const proj = storage_->Project(projectId)) closedNow = proj->closed;
             loadedSessions = storage_->LoadAgentSessions(projectId);
+            loadedWorkflows = storage_->LoadWorkflowRuns(projectId, false);
+            loadedTasks = storage_->LoadTasks(projectId);
+            loadedValidations = storage_->LoadValidationVerdicts(projectId);
+            loadedDeliveries = storage_->LoadDeliverySummaries(projectId);
+            if (workflow_)
+            {
+                std::map<std::string, std::string> wfByWr;
+                for (auto const& wf : loadedWorkflows)
+                {
+                    if (auto const er = workflow_->GetEngineeringRequest(wf.requestId))
+                    {
+                        if (!er->workRequestId.empty()) wfByWr[er->workRequestId] = wf.workflowId;
+                    }
+                }
+                for (auto const& t : loadedTasks)
+                {
+                    if (auto it = wfByWr.find(t.workRequestId); it != wfByWr.end())
+                    {
+                        loadedWfByTask[t.taskId] = it->second;
+                    }
+                }
+            }
             auto const turns = storage_->LoadChatTurns(projectId);
             auto const replies = storage_->LoadConsolidatedReplies(projectId);
             std::map<std::string, mayasaba::ConsolidatedChatReplyRecord> replyByTurn;
@@ -5707,6 +5905,11 @@ namespace winrt::Mayasaba::implementation
 
         turnBundles_ = std::move(loadedBundles);
         sessionCache_ = std::move(loadedSessions);
+        workflowCache_ = std::move(loadedWorkflows);
+        taskCache_ = std::move(loadedTasks);
+        validationCache_ = std::move(loadedValidations);
+        deliveryCache_ = std::move(loadedDeliveries);
+        workflowIdByTaskId_ = std::move(loadedWfByTask);
         bool const started = orchestrator_ && orchestrator_->IsProjectStarted(projectId);
         ProjectCondition().Text(closedNow
             ? L"CLOSED · Explicit Reopen Project required"
@@ -5716,6 +5919,81 @@ namespace winrt::Mayasaba::implementation
                     : L"Started · Three project-scoped CLIs idle")
                 : L"Bound · Explicit Start required for three-CLI sessions"));
         RenderHistory(false);
+    }
+
+    winrt::fire_and_forget MainWindow::HandleTimelineActionAsync(std::string actionId)
+    {
+        auto alive = get_strong();
+        auto ui = DispatcherQueue();
+        if (windowClosed_ || !storage_ || !orchestrator_ || !workflow_ || activeProject_.empty()) co_return;
+        if (workflowRunInFlight_.exchange(true)) co_return;
+
+        std::string const projectId = activeProject_;
+        uint64_t const gen = selectorGeneration_.load();
+        auto const detections = readiness_;
+        std::optional<mayasaba::Contribution> contribOpt;
+        if (actionId.rfind("plan:", 0) == 0)
+        {
+            std::string const subId = actionId.substr(5);
+            for (auto const& c : historyCache_)
+            {
+                if (c.submissionId == subId)
+                {
+                    contribOpt = c;
+                    break;
+                }
+            }
+        }
+
+        mayasaba::orchestrator::WorkflowOutcome outcome;
+        std::string error;
+        try
+        {
+            co_await orchestratorQueue_.Background();
+            if (actionId.rfind("plan:", 0) == 0)
+            {
+                if (!contribOpt)
+                {
+                    error = "Original contribution not found in loaded history.";
+                }
+                else
+                {
+                    outcome = workflow_->StartWorkflowFromContribution(projectId, *contribOpt, detections);
+                }
+            }
+            else if (actionId.rfind("approve:", 0) == 0)
+            {
+                std::string const wfId = actionId.substr(8);
+                outcome = workflow_->ApprovePlanAndExecute(projectId, wfId, detections);
+            }
+            else if (actionId.rfind("resume:", 0) == 0)
+            {
+                std::string const wfId = actionId.substr(7);
+                outcome = workflow_->ResumeWorkflow(projectId, wfId, detections);
+            }
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
+
+        workflowRunInFlight_.store(false);
+        if (!co_await resume_foreground(ui)) co_return;
+        if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
+
+        if (!error.empty())
+        {
+            ShowNotice(Utf16(error), true);
+        }
+        else if (!outcome.ok && !outcome.errorEn.empty())
+        {
+            ShowNotice(Utf16(outcome.errorEn), true);
+        }
+        else if (outcome.interrupted && !outcome.messageEn.empty())
+        {
+            ShowNotice(Utf16(outcome.messageEn), true);
+        }
+        RefreshTurnsOnlyAsync(projectId, gen);
     }
     // A one-line measured summary of the readiness projection, for the notices
     // that previously asserted the probes did not exist. The statement it

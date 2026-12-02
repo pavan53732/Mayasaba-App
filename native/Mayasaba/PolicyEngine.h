@@ -102,6 +102,7 @@ namespace mayasaba::policy
         Unproven = 0,
         ControllerMediatedStaging,
         RestrictedToken,
+        RestrictedLowIntegrity,
         AppContainer,
         JobObjectPlusStagingWithPathMediation
     };
@@ -118,6 +119,7 @@ namespace mayasaba::policy
         std::string profileId;
         ConfinementMode confinementMode{ ConfinementMode::Unproven };
         bool confinementProven{ false };
+        bool requireOsNetworkIsolation{ false };
         std::vector<MaterialAction> allowedActions;
         NetworkPolicy networkPolicy{ NetworkPolicy::Denied };
         std::vector<std::string> allowedCapabilities;
@@ -215,6 +217,13 @@ namespace mayasaba::policy
     {
     public:
         static PolicyDecision Evaluate(ActionRequest const& request, PolicyStateSnapshot const& state);
+
+        // Validates OperationProfile confinement mode, proven status, and OS network
+        // isolation compatibility (shared by Evaluate and Layer 4 adapters).
+        static PolicyDecision ValidateConfinementPolicy(
+            OperationProfile const& profile,
+            ActorKind actor,
+            MaterialAction action);
 
         // Lexical Windows path helpers exposed so WorkspaceManager and PolicyEngine
         // apply identical boundary-aware containment rules.

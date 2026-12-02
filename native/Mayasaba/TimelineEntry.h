@@ -76,6 +76,9 @@ namespace mayasaba::ui
         // A silent insert is a refreshed condition card, not new conversation. It
         // must not replay an insertion transition on every refresh.
         bool silentInsert{false};
+        // Optional inline action button (e.g. "Create Work Plan", "Approve Plan", "Resume Work").
+        std::string actionLabel;
+        std::string actionId;
         std::vector<AttachmentRecord> attachments{};
     };
 

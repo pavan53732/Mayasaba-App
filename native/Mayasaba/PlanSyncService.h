@@ -341,7 +341,7 @@ namespace mayasaba::plansync
     class SqlitePlanSyncRepository final : public IPlanSyncRepository
     {
     public:
-        explicit SqlitePlanSyncRepository(std::string const& dbPath);
+        explicit SqlitePlanSyncRepository(mayasaba::Storage& storage);
         ~SqlitePlanSyncRepository() override;
 
         SqlitePlanSyncRepository(SqlitePlanSyncRepository const&) = delete;

@@ -16,10 +16,18 @@ param(
     [string]$UiExtensionDll = "$env:USERPROFILE\.nuget\packages\wixtoolset.ui.wixext\6.0.2\wixext6\WixToolset.UI.wixext.dll",
     [string]$PayloadDir = "",
     [string]$OutputDir = "",
+    [string]$MsiFileName = "Mayasaba-x64.msi",
     [switch]$SkipValidate
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($ProductVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "ProductVersion must be a four-part numeric version (e.g. 1.0.0.0 or 1.0.1.0), got: $ProductVersion"
+}
+if ([string]::IsNullOrWhiteSpace($MsiFileName) -or -not $MsiFileName.EndsWith(".msi", [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "MsiFileName must end with .msi, got: $MsiFileName"
+}
 
 $installerDir = $PSScriptRoot
 $repoRoot = (Resolve-Path (Join-Path $installerDir "..\..")).Path
@@ -77,7 +85,7 @@ try {
     $wxsPath = Convert-ToWorkPath (Join-Path $installerDir "Package.wxs")
     $workPayload = Convert-ToWorkPath (Resolve-Path $PayloadDir).Path
     $workObj = Convert-ToWorkPath (Resolve-Path $objDir).Path
-    $outMsiAbs = Join-Path (Resolve-Path $OutputDir).Path "Mayasaba-x64.msi"
+    $outMsiAbs = Join-Path (Resolve-Path $OutputDir).Path $MsiFileName
     $workOutMsi = Convert-ToWorkPath $outMsiAbs
 
     if (Test-Path $outMsiAbs) { Remove-Item -Force $outMsiAbs }

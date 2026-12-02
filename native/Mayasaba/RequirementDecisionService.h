@@ -28,6 +28,11 @@
 #include <unordered_map>
 #include <vector>
 
+namespace mayasaba
+{
+    class Storage;
+}
+
 namespace mayasaba::decisions
 {
     // ------------------------------------------------------------------
@@ -329,11 +334,11 @@ namespace mayasaba::decisions
         std::unordered_map<std::string, std::pair<std::string, std::string>> idempotency_;
     };
 
-    // Standalone SQLite repository using winsqlite3 (isolated store or shared DB path).
+    // Controller-backed SQLite repository delegating all durable state to Storage.
     class SqliteRequirementDecisionRepository final : public IRequirementDecisionRepository
     {
     public:
-        explicit SqliteRequirementDecisionRepository(std::string const& dbPath);
+        explicit SqliteRequirementDecisionRepository(mayasaba::Storage& storage);
         ~SqliteRequirementDecisionRepository() override;
 
         SqliteRequirementDecisionRepository(SqliteRequirementDecisionRepository const&) = delete;

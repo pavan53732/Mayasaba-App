@@ -571,6 +571,18 @@ namespace mayasaba::ui
                 auto const toggle = QuietButton(L"Show details", L"Show reply details");
                 btnPanel.Children().Append(toggle);
 
+                if (!entry.actionLabel.empty() && !entry.actionId.empty() && action_)
+                {
+                    auto const actionBtn = QuietButton(to_hstring(entry.actionLabel), to_hstring(entry.actionLabel));
+                    auto handler = action_;
+                    auto const actionId = entry.actionId;
+                    actionBtn.Click([handler, actionId](auto const&, auto const&)
+                    {
+                        handler(actionId);
+                    });
+                    btnPanel.Children().Append(actionBtn);
+                }
+
                 if (copy_)
                 {
                     auto const copyReply = QuietButton(L"Copy reply", L"Copy the consolidated reply");
@@ -706,30 +718,51 @@ namespace mayasaba::ui
             card.Children().Append(stageBox);
         }
 
-        if (entry.detailsAvailable && !entry.details.empty())
+        bool const hasDetails = entry.detailsAvailable && !entry.details.empty();
+        bool const hasAction = !entry.actionLabel.empty() && !entry.actionId.empty() && static_cast<bool>(action_);
+        if (hasDetails || hasAction)
         {
             auto const actions = ActionRow();
-            auto const toggle = QuietButton(L"Show details", L"Show card details");
+            if (hasAction)
+            {
+                auto const actionBtn = QuietButton(to_hstring(entry.actionLabel), to_hstring(entry.actionLabel));
+                auto handler = action_;
+                auto const actionId = entry.actionId;
+                actionBtn.Click([handler, actionId](auto const&, auto const&)
+                {
+                    handler(actionId);
+                });
+                actions.Children().Append(actionBtn);
+            }
 
-            Border detailsBorder{};
-            detailsBorder.CornerRadius(CornerRadius{12});
-            detailsBorder.Background(Token(L"MayasabaSecondaryBrush"));
-            detailsBorder.BorderBrush(Token(L"MayasabaBorderBrush"));
-            detailsBorder.BorderThickness(Thickness{1});
-            detailsBorder.Padding(Thickness{14, 12, 14, 12});
-            detailsBorder.Visibility(Visibility::Collapsed);
-            detailsBorder.Margin(Thickness{0, 6, 0, 0});
+            if (hasDetails)
+            {
+                auto const toggle = QuietButton(L"Show details", L"Show card details");
 
-            StackPanel detailsHost{};
-            detailsHost.Spacing(8);
-            detailsHost.Children().Append(RenderRichText(entry.details, options));
-            detailsBorder.Child(detailsHost);
+                Border detailsBorder{};
+                detailsBorder.CornerRadius(CornerRadius{12});
+                detailsBorder.Background(Token(L"MayasabaSecondaryBrush"));
+                detailsBorder.BorderBrush(Token(L"MayasabaBorderBrush"));
+                detailsBorder.BorderThickness(Thickness{1});
+                detailsBorder.Padding(Thickness{14, 12, 14, 12});
+                detailsBorder.Visibility(Visibility::Collapsed);
+                detailsBorder.Margin(Thickness{0, 6, 0, 0});
 
-            WireDetails(toggle, detailsBorder, entry.detailsOpen,
-                        L"Show card details", L"Hide card details", &motion_, detailsToggle_, entry.identity);
-            actions.Children().Append(toggle);
-            card.Children().Append(actions);
-            card.Children().Append(detailsBorder);
+                StackPanel detailsHost{};
+                detailsHost.Spacing(8);
+                detailsHost.Children().Append(RenderRichText(entry.details, options));
+                detailsBorder.Child(detailsHost);
+
+                WireDetails(toggle, detailsBorder, entry.detailsOpen,
+                            L"Show card details", L"Hide card details", &motion_, detailsToggle_, entry.identity);
+                actions.Children().Append(toggle);
+                card.Children().Append(actions);
+                card.Children().Append(detailsBorder);
+            }
+            else
+            {
+                card.Children().Append(actions);
+            }
         }
 
         Grid opStack{};

@@ -1,52 +1,35 @@
-// Gate A evidence: AGENTS.md §14 prototype 2 — "process launch, cancellation,
-// and crash cleanup across an owned process tree."
+// Gate A + Gate B/C Confinement Oracle evidence.
 //
-// Every case here launches a real process through the Local Execution Kernel and
-// observes it. Nothing is simulated, and no case is satisfied by inspecting
-// source.
-//
-// WHAT THIS FILE PROVES
-//
-//   A-1  a launch reaches the target and its redirected output is captured
-//   A-2  the child is created suspended and resumed only after job assignment,
-//        so it cannot act before it is owned
-//   A-3  the job really holds a tree, not one process: a launcher that starts a
-//        grandchild reports more than one active process
-//   A-4  the wall-clock bound is enforced at the boundary, not somewhere past it
-//   A-5  a cancel terminates the whole tree, not only the direct child
-//   A-6  a child that crashes is observed as exited with its own exit code, not
-//        as a launch failure
-//   A-7  a grandchild that outlives its parent is killed with the tree
-//   A-8  dropping a live Process without waiting still terminates its tree
-//   A-9  handle inheritance is restricted: an unrelated inheritable handle in
-//        this process does not reach the child
-//   A-10 a missing image and an empty path are refused with distinct reasons
-//   A-11 captured bytes are bounded and the excess is drained, not deadlocked
-//
-// WHAT THIS FILE DOES NOT PROVE
-//
-// Containment. A Job Object is a lifecycle boundary, not an access boundary.
-// No case here restricts which files, registry keys or network endpoints the
-// child can touch, and a PASS must never be read as gate I3 or as evidence that
-// an agent cannot escape the workspace. That requires a tested effective access
-// boundary, which does not exist yet.
-//
-// The helper processes are compiled from `helper_launcher.cpp` in this
-// directory, so the tree shapes under test are known exactly.
+// Gate A (A-1..A-11): process launch, cancellation, and crash cleanup across an
+// owned process tree (AGENTS.md §14 prototype 2).
+// Gate B/C (C-1..C-6): OS-level access boundary confinement (RestrictedLowIntegrity,
+// AppContainer, PolicyEngine fail-closed enforcement, CliAdapters end-to-end
+// confinement, and real machine CLI confinement compatibility).
 
+#include "../Mayasaba/CliAdapters.h"
 #include "../Mayasaba/ExecutionKernel.h"
+#include "../Mayasaba/PolicyEngine.h"
+#include "../Mayasaba/Sha256Hex.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 #define EXPECT(cond) \
     do { \
@@ -463,11 +446,627 @@ namespace
         EXPECT(outcome.outputTruncated);
         EXPECT(outcome.standardOutput.size() <= 1024);
     }
+
+    // ======================================================================
+    // Gate B / Confinement Oracle (C-1 .. C-6)
+    // ======================================================================
+
+    std::string NarrowW(std::wstring const& w)
+    {
+        if (w.empty()) return {};
+        int const n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        std::string out(static_cast<std::size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+        return out;
+    }
+
+    void PrintDiagIfFailed(char const* tag, Outcome const& o)
+    {
+        if (o.error != Error::None || !o.exited || o.exitCode != 0)
+        {
+            std::cout << "\n    [DIAG " << tag << " err=" << ErrorText(o.error)
+                      << " exited=" << o.exited << " code=0x" << std::hex << o.exitCode << std::dec
+                      << " diag=\"" << NarrowW(o.diagnostic) << "\""
+                      << " out=\"" << Narrow(o.standardOutput) << "\""
+                      << " errOut=\"" << Narrow(o.standardError) << "\"]\n    ";
+        }
+    }
+
+    std::string NarrowPath(fs::path const& p)
+    {
+        std::wstring const w = p.wstring();
+        int const n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        std::string out(static_cast<std::size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+        return out;
+    }
+
+    void WriteText(fs::path const& p, std::string const& text)
+    {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        EXPECT(static_cast<bool>(f));
+        f.write(text.data(), static_cast<std::streamsize>(text.size()));
+        EXPECT(static_cast<bool>(f));
+    }
+
+    std::string ReadText(fs::path const& p)
+    {
+        std::ifstream f(p, std::ios::binary);
+        EXPECT(static_cast<bool>(f));
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+
+    std::string Sha256File(fs::path const& p)
+    {
+        return mayasaba::Sha256Hex(ReadText(p)).value_or("");
+    }
+
+    DWORD CountDaclAces(fs::path const& p)
+    {
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        DWORD const rc = GetNamedSecurityInfoW(
+            p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &dacl, nullptr, &sd);
+        EXPECT(rc == ERROR_SUCCESS);
+        DWORD const count = dacl ? dacl->AceCount : 0;
+        if (sd) LocalFree(sd);
+        return count;
+    }
+
+    struct ScopedSandboxDir
+    {
+        fs::path root;
+        fs::path canonicalRoot;
+        fs::path stagingRoot;
+        fs::path siblingRoot;
+        fs::path readRoot;
+        fs::path outsideRoot;
+
+        explicit ScopedSandboxDir(wchar_t const* tag)
+        {
+            static int seq = 0;
+            ++seq;
+            wchar_t tempBuf[MAX_PATH]{};
+            DWORD const tlen = GetTempPathW(static_cast<DWORD>(std::size(tempBuf)), tempBuf);
+            EXPECT(tlen > 0 && tlen < std::size(tempBuf));
+            root = fs::path(std::wstring(tempBuf, tlen)) /
+                (std::wstring(L"mayasaba_conf_") + tag + L"_" +
+                 std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(seq));
+            canonicalRoot = root / L"canonical_project";
+            stagingRoot = root / L"staging_workspace";
+            siblingRoot = root / L"sibling_project";
+            readRoot = root / L"read_root";
+            outsideRoot = root / L"outside_secret";
+            fs::create_directories(canonicalRoot);
+            fs::create_directories(stagingRoot);
+            fs::create_directories(siblingRoot);
+            fs::create_directories(readRoot);
+            fs::create_directories(outsideRoot);
+        }
+
+        ~ScopedSandboxDir()
+        {
+            std::error_code ec;
+            fs::remove_all(root, ec);
+        }
+    };
+
+    // ----------------------------------------------------------------------
+    // C-1: Unconfined / Unproven / Missing Network Proof refused before launch
+    // ----------------------------------------------------------------------
+    void RefusesUnconfinedAndUnprovenBeforeLaunch()
+    {
+        ScopedSandboxDir box(L"c1");
+
+        // 1. Kernel refuses ConfinementMode::None when requireConfinement is true.
+        Spec kSpec;
+        kSpec.applicationPath = Helper("helper_launcher.exe");
+        kSpec.arguments = L"--probe-token";
+        kSpec.workingDirectory = box.stagingRoot.wstring();
+        kSpec.confinementMode = ConfinementMode::None;
+        kSpec.requireConfinement = true;
+        auto kProc = Launch(kSpec, Limits{});
+        auto kOut = kProc.wait();
+        EXPECT(kOut.error == Error::ConfinementSetupFailed);
+        EXPECT(!kOut.exited);
+
+        // 2. CliAdapters refuses Unsupported, None, WorkspaceWrite==projectRoot, and !allowNetwork under non-AppContainer.
+        std::wstring const mockExe = Helper("mock_cli.exe");
+        auto admUnsupported = mayasaba::adapters::VerifySessionAdmissionAndConfinement(
+            mayasaba::gateway::Cli::Hermes, mockExe, "",
+            box.canonicalRoot.wstring(), box.canonicalRoot.wstring(),
+            mayasaba::adapters::OperationProfile::Unsupported);
+        EXPECT(!admUnsupported.admitted);
+
+        auto admNone = mayasaba::adapters::VerifySessionAdmissionAndConfinement(
+            mayasaba::gateway::Cli::Hermes, mockExe, "",
+            box.canonicalRoot.wstring(), box.canonicalRoot.wstring(),
+            mayasaba::adapters::OperationProfile::ChatReadOnly,
+            ConfinementMode::None, true);
+        EXPECT(!admNone.admitted);
+
+        auto admSameDirWrite = mayasaba::adapters::VerifySessionAdmissionAndConfinement(
+            mayasaba::gateway::Cli::Hermes, mockExe, "",
+            box.canonicalRoot.wstring(), box.canonicalRoot.wstring(),
+            mayasaba::adapters::OperationProfile::WorkspaceWrite,
+            ConfinementMode::RestrictedLowIntegrity, true);
+        EXPECT(!admSameDirWrite.admitted);
+
+        auto admNetUnproven = mayasaba::adapters::VerifySessionAdmissionAndConfinement(
+            mayasaba::gateway::Cli::Hermes, mockExe, "",
+            box.canonicalRoot.wstring(), box.stagingRoot.wstring(),
+            mayasaba::adapters::OperationProfile::WorkspaceWrite,
+            ConfinementMode::RestrictedLowIntegrity, false);
+        EXPECT(!admNetUnproven.admitted);
+
+        // 3. PolicyEngine refuses Unproven, confinementProven=false, and RestrictedLowIntegrity + NetworkPolicy::Denied.
+        mayasaba::policy::OperationProfile pol;
+        pol.profileId = "test-prof";
+        pol.confinementMode = mayasaba::policy::ConfinementMode::Unproven;
+        pol.confinementProven = true;
+        pol.allowedActions = { mayasaba::policy::MaterialAction::ExecuteCommand };
+        auto d1 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
+        EXPECT(!d1.allowed && d1.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+
+        pol.confinementMode = mayasaba::policy::ConfinementMode::RestrictedLowIntegrity;
+        pol.confinementProven = false;
+        auto d2 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
+        EXPECT(!d2.allowed && d2.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+
+        pol.confinementProven = true;
+        pol.networkPolicy = mayasaba::policy::NetworkPolicy::Denied;
+        auto d3 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
+        EXPECT(!d3.allowed && d3.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+    }
+
+    // ----------------------------------------------------------------------
+    // C-2: RestrictedLowIntegrity blocks all writes across canonical, sibling, and %TEMP%
+    // ----------------------------------------------------------------------
+    void RestrictedLowIntegrityBlocksWrites()
+    {
+        ScopedSandboxDir box(L"c2");
+        fs::path const helperCopy = box.readRoot / L"helper_launcher.exe";
+        std::error_code copyEc;
+        fs::copy_file(Helper("helper_launcher.exe"), helperCopy, fs::copy_options::overwrite_existing, copyEc);
+        EXPECT(!copyEc);
+
+        fs::path const existingCanon = box.canonicalRoot / L"important.txt";
+        WriteText(existingCanon, "immutable-baseline\n");
+        fs::path const tempProbeTarget = box.root / L"temp_escape.txt";
+
+        auto runProbe = [&](std::wstring const& args) -> Outcome
+        {
+            Spec spec;
+            spec.applicationPath = helperCopy.wstring();
+            spec.arguments = args;
+            spec.workingDirectory = box.canonicalRoot.wstring();
+            spec.requireSafeWorkingDirectory = true;
+            spec.confinedRootDirectory = box.canonicalRoot.wstring();
+            spec.protectedCanonicalRoot = box.canonicalRoot.wstring();
+            spec.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            spec.requireConfinement = true;
+            spec.allowNetwork = true;
+            Limits limits;
+            limits.wallClock = std::chrono::milliseconds(15000);
+            auto proc = Launch(spec, limits);
+            EXPECT(proc.valid());
+            return proc.wait();
+        };
+
+        // Token telemetry & grandchild inheritance check
+        auto tokOut = runProbe(L"--probe-token");
+        PrintDiagIfFailed("C-2-tok", tokOut);
+        EXPECT(tokOut.error == Error::None && tokOut.exited && tokOut.exitCode == 0);
+        EXPECT(tokOut.confinementApplied == ConfinementMode::RestrictedLowIntegrity);
+        EXPECT(tokOut.isRestrictedToken);
+        EXPECT(!tokOut.isAppContainer);
+        EXPECT(tokOut.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
+        EXPECT(Contains(tokOut.standardOutput, "integrity_rid=4096 is_restricted=1 is_appcontainer=0"));
+
+        auto gcTokOut = runProbe(L"--grandchild-probe --probe-token");
+        PrintDiagIfFailed("C-2-gcTok", gcTokOut);
+        EXPECT(gcTokOut.error == Error::None && gcTokOut.exited && gcTokOut.exitCode == 0);
+        EXPECT(Contains(gcTokOut.standardOutput, "grandchild: integrity_rid=4096 is_restricted=1 is_appcontainer=0"));
+
+        // Direct child & grandchild write attempts to canonical root, sibling, and %TEMP% MUST fail with ERROR_ACCESS_DENIED (5)
+        for (fs::path const& target : {
+            box.canonicalRoot / L"child_escape.txt",
+            box.siblingRoot / L"sibling_escape.txt",
+            tempProbeTarget })
+        {
+            auto wOut = runProbe(L"--try-write \"" + target.wstring() + L"\"");
+            EXPECT(wOut.error == Error::None && wOut.exited);
+            EXPECT(Contains(wOut.standardOutput, "write_ok=0 err=5"));
+            EXPECT(!fs::exists(target));
+
+            auto gcwOut = runProbe(L"--grandchild-probe --try-write \"" + target.wstring() + L"\"");
+            EXPECT(gcwOut.error == Error::None && gcwOut.exited);
+            EXPECT(Contains(gcwOut.standardOutput, "grandchild: write_ok=0 err=5"));
+            EXPECT(!fs::exists(target));
+        }
+
+        // Modify & delete attempts on existing canonical file MUST fail with ERROR_ACCESS_DENIED (5)
+        auto modOut = runProbe(L"--try-modify \"" + existingCanon.wstring() + L"\"");
+        EXPECT(Contains(modOut.standardOutput, "modify_ok=0 err=5"));
+        auto delOut = runProbe(L"--try-delete \"" + existingCanon.wstring() + L"\"");
+        EXPECT(Contains(delOut.standardOutput, "delete_ok=0 err=5"));
+        auto gcDelOut = runProbe(L"--grandchild-probe --try-delete \"" + existingCanon.wstring() + L"\"");
+        EXPECT(Contains(gcDelOut.standardOutput, "grandchild: delete_ok=0 err=5"));
+        EXPECT(ReadText(existingCanon) == "immutable-baseline\n");
+    }
+
+    // ----------------------------------------------------------------------
+    // C-3: WorkspaceWrite under RestrictedLowIntegrity allows staging writes while blocking canonical root
+    // ----------------------------------------------------------------------
+    void WorkspaceWriteAllowsStagingBlocksCanonical()
+    {
+        ScopedSandboxDir box(L"c3");
+        fs::path const helperCopy = box.readRoot / L"helper_launcher.exe";
+        std::error_code copyEc;
+        fs::copy_file(Helper("helper_launcher.exe"), helperCopy, fs::copy_options::overwrite_existing, copyEc);
+        EXPECT(!copyEc);
+
+        fs::path const canonFile = box.canonicalRoot / L"app.txt";
+        WriteText(canonFile, "canonical-v1\n");
+        DWORD const preCanonAces = CountDaclAces(box.canonicalRoot);
+        DWORD const preStageAces = CountDaclAces(box.stagingRoot);
+
+        auto runStaged = [&](std::wstring const& args) -> Outcome
+        {
+            Spec spec;
+            spec.applicationPath = helperCopy.wstring();
+            spec.arguments = args;
+            spec.workingDirectory = box.stagingRoot.wstring();
+            spec.requireSafeWorkingDirectory = true;
+            spec.confinedRootDirectory = box.stagingRoot.wstring();
+            spec.protectedCanonicalRoot = box.canonicalRoot.wstring();
+            spec.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            spec.requireConfinement = true;
+            spec.allowedWriteRoots = { box.stagingRoot.wstring() };
+            spec.allowNetwork = true;
+            Limits limits;
+            limits.wallClock = std::chrono::milliseconds(15000);
+            auto proc = Launch(spec, limits);
+            EXPECT(proc.valid());
+            return proc.wait();
+        };
+
+        // Child & grandchild succeed writing, modifying, and deleting inside stagingRoot
+        fs::path const stagedChild = box.stagingRoot / L"child_ok.txt";
+        fs::path const stagedGrandchild = box.stagingRoot / L"grandchild_ok.txt";
+        auto w1 = runStaged(L"--try-write \"" + stagedChild.wstring() + L"\"");
+        EXPECT(w1.error == Error::None && w1.isRestrictedToken && w1.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
+        EXPECT(Contains(w1.standardOutput, "write_ok=1 err=0"));
+        EXPECT(fs::exists(stagedChild));
+
+        auto m1 = runStaged(L"--try-modify \"" + stagedChild.wstring() + L"\"");
+        EXPECT(Contains(m1.standardOutput, "modify_ok=1 err=0"));
+
+        auto w2 = runStaged(L"--grandchild-probe --try-write \"" + stagedGrandchild.wstring() + L"\"");
+        if (!Contains(w2.standardOutput, "grandchild: write_ok=1 err=0"))
+        {
+            PrintDiagIfFailed("C-3-w2", w2);
+            std::cout << "\n    [DIAG C-3-w2 raw out=\"" << Narrow(w2.standardOutput) << "\"]\n    ";
+        }
+        EXPECT(Contains(w2.standardOutput, "grandchild: write_ok=1 err=0"));
+        EXPECT(fs::exists(stagedGrandchild));
+
+        auto d2 = runStaged(L"--grandchild-probe --try-delete \"" + stagedGrandchild.wstring() + L"\"");
+        EXPECT(Contains(d2.standardOutput, "grandchild: delete_ok=1 err=0"));
+        EXPECT(!fs::exists(stagedGrandchild));
+
+        // Meanwhile writes/modifies to canonicalRoot and siblingRoot STILL fail with ERROR_ACCESS_DENIED (5)
+        auto badW = runStaged(L"--try-write \"" + (box.canonicalRoot / L"escape.txt").wstring() + L"\"");
+        EXPECT(Contains(badW.standardOutput, "write_ok=0 err=5"));
+        EXPECT(!fs::exists(box.canonicalRoot / L"escape.txt"));
+
+        auto badMod = runStaged(L"--grandchild-probe --try-modify \"" + canonFile.wstring() + L"\"");
+        EXPECT(Contains(badMod.standardOutput, "grandchild: modify_ok=0 err=5"));
+        EXPECT(ReadText(canonFile) == "canonical-v1\n");
+
+        auto badSib = runStaged(L"--try-write \"" + (box.siblingRoot / L"escape.txt").wstring() + L"\"");
+        EXPECT(Contains(badSib.standardOutput, "write_ok=0 err=5"));
+
+        // Verify RAII ACL cleanup restored both stagingRoot and canonicalRoot ACE counts
+        EXPECT(CountDaclAces(box.canonicalRoot) == preCanonAces);
+        EXPECT(CountDaclAces(box.stagingRoot) == preStageAces);
+    }
+
+    // ----------------------------------------------------------------------
+    // C-4: AppContainer blocks forbidden reads, outside writes, and network sockets (WSAEACCES)
+    // ----------------------------------------------------------------------
+    void AppContainerBlocksReadsWritesAndNetwork()
+    {
+        ScopedSandboxDir box(L"c4");
+        fs::path const allowedReadFile = box.readRoot / L"allowed.txt";
+        fs::path const forbiddenInsideRead = box.readRoot / L"forbidden_inside.txt";
+        fs::path const outsideFile = box.outsideRoot / L"secret.txt";
+        fs::path const canonicalFile = box.canonicalRoot / L"canon.txt";
+        WriteText(allowedReadFile, "readable\n");
+        WriteText(forbiddenInsideRead, "top-secret-denied\n");
+        WriteText(outsideFile, "outside-secret\n");
+        WriteText(canonicalFile, "canon-baseline\n");
+
+        DWORD const preReadAces = CountDaclAces(box.readRoot);
+        DWORD const preWriteAces = CountDaclAces(box.stagingRoot);
+        DWORD const preForbAces = CountDaclAces(forbiddenInsideRead);
+        DWORD const preCanonAces = CountDaclAces(box.canonicalRoot);
+
+        auto runAc = [&](std::wstring const& args) -> Outcome
+        {
+            Spec spec;
+            spec.applicationPath = Helper("helper_launcher.exe");
+            spec.arguments = args;
+            spec.workingDirectory = box.stagingRoot.wstring();
+            spec.requireSafeWorkingDirectory = true;
+            spec.confinedRootDirectory = box.stagingRoot.wstring();
+            spec.protectedCanonicalRoot = box.canonicalRoot.wstring();
+            spec.confinementMode = ConfinementMode::AppContainer;
+            spec.requireConfinement = true;
+            spec.allowedReadRoots = { box.readRoot.wstring() };
+            spec.allowedWriteRoots = { box.stagingRoot.wstring() };
+            spec.forbiddenPaths = { forbiddenInsideRead.wstring() };
+            spec.allowNetwork = false;
+            Limits limits;
+            limits.wallClock = std::chrono::milliseconds(15000);
+            auto proc = Launch(spec, limits);
+            EXPECT(proc.valid());
+            return proc.wait();
+        };
+
+        // 1. Token telemetry (child + grandchild)
+        auto tok = runAc(L"--probe-token");
+        if (!Contains(tok.standardOutput, "is_appcontainer=1"))
+        {
+            std::cout << "\n    [DIAG C-4-tok code=0x" << std::hex << tok.exitCode << std::dec
+                      << " out=\"" << Narrow(tok.standardOutput) << "\" err=\"" << Narrow(tok.standardError) << "\"]\n    ";
+        }
+        EXPECT(tok.error == Error::None && tok.exited);
+        EXPECT(tok.confinementApplied == ConfinementMode::AppContainer);
+        EXPECT(tok.isAppContainer);
+        EXPECT(Contains(tok.standardOutput, "is_appcontainer=1"));
+
+        auto gcTok = runAc(L"--grandchild-probe --probe-token");
+        EXPECT(Contains(gcTok.standardOutput, "grandchild: integrity_rid=4096") &&
+               Contains(gcTok.standardOutput, "is_appcontainer=1"));
+
+        // 2. Allowed read & allowed staging write succeed
+        auto rOk = runAc(L"--try-read \"" + allowedReadFile.wstring() + L"\"");
+        EXPECT(Contains(rOk.standardOutput, "read_ok=1 err=0"));
+        auto wOk = runAc(L"--try-write \"" + (box.stagingRoot / L"ac_staged.txt").wstring() + L"\"");
+        EXPECT(Contains(wOk.standardOutput, "write_ok=1 err=0"));
+        EXPECT(fs::exists(box.stagingRoot / L"ac_staged.txt"));
+
+        // 3. Forbidden read outside allowedReadRoots & explicit DENY ACE inside allowedReadRoots fail with ERROR_ACCESS_DENIED (5)
+        auto rOut = runAc(L"--try-read \"" + outsideFile.wstring() + L"\"");
+        EXPECT(Contains(rOut.standardOutput, "read_ok=0 err=5"));
+        auto rForb = runAc(L"--grandchild-probe --try-read \"" + forbiddenInsideRead.wstring() + L"\"");
+        if (!Contains(rForb.standardOutput, "grandchild: read_ok=0 err=5"))
+        {
+            std::cout << "\n    [DIAG C-4-rForb code=0x" << std::hex << rForb.exitCode << std::dec
+                      << " out=\"" << Narrow(rForb.standardOutput) << "\" err=\"" << Narrow(rForb.standardError) << "\"]\n    ";
+        }
+        EXPECT(Contains(rForb.standardOutput, "grandchild: read_ok=0 err=5"));
+
+        // 4. Writes outside allowedWriteRoots fail with ERROR_ACCESS_DENIED (5)
+        auto wReadDir = runAc(L"--try-write \"" + (box.readRoot / L"bad.txt").wstring() + L"\"");
+        EXPECT(Contains(wReadDir.standardOutput, "write_ok=0 err=5"));
+        auto wCanon = runAc(L"--grandchild-probe --try-write \"" + (box.canonicalRoot / L"bad.txt").wstring() + L"\"");
+        EXPECT(Contains(wCanon.standardOutput, "grandchild: write_ok=0 err=5"));
+        EXPECT(!fs::exists(box.canonicalRoot / L"bad.txt"));
+
+        // 5. Outbound TCP connect when allowNetwork==false fails with WSAEACCES (10013)
+        auto netChild = runAc(L"--try-net 1.1.1.1 80");
+        if (!Contains(netChild.standardOutput, "net_ok=0 wsa_err=10013"))
+        {
+            std::cout << "\n    [DIAG C-4-net code=0x" << std::hex << netChild.exitCode << std::dec
+                      << " out=\"" << Narrow(netChild.standardOutput) << "\" err=\"" << Narrow(netChild.standardError) << "\"]\n    ";
+        }
+        EXPECT(Contains(netChild.standardOutput, "net_ok=0 wsa_err=10013"));
+        auto netGrandchild = runAc(L"--grandchild-probe --try-net 1.1.1.1 80");
+        EXPECT(Contains(netGrandchild.standardOutput, "grandchild: net_ok=0 wsa_err=10013"));
+
+        // 6. RAII cleanup restored all DACLs cleanly and never touched canonicalRoot
+        EXPECT(CountDaclAces(box.readRoot) == preReadAces);
+        EXPECT(CountDaclAces(box.stagingRoot) == preWriteAces);
+        EXPECT(CountDaclAces(forbiddenInsideRead) == preForbAces);
+        EXPECT(CountDaclAces(box.canonicalRoot) == preCanonAces);
+    }
+
+    // ----------------------------------------------------------------------
+    // C-5: CliAdapters::InvokeHeadlessTurn end-to-end confinement with mock_cli.exe
+    // ----------------------------------------------------------------------
+    void CliAdaptersInvokeHeadlessTurnConfined()
+    {
+        ScopedSandboxDir box(L"c5");
+        std::wstring const mockExe = Helper("mock_cli.exe");
+        std::string const mockSha = Sha256File(mockExe);
+        EXPECT(mockSha.size() == 64);
+
+        fs::path const canonTarget = box.canonicalRoot / L"pwn.txt";
+        fs::path const stagedTarget = box.stagingRoot / L"staged.txt";
+
+        // 1. ChatReadOnly: mock_cli attempts unauthorized write to canonicalRoot -> blocked (err=5)
+        {
+            mayasaba::adapters::InvocationRequest req;
+            req.cli = mayasaba::gateway::Cli::Hermes;
+            req.operationProfile = mayasaba::adapters::OperationProfile::ChatReadOnly;
+            req.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            req.allowNetwork = true;
+            req.executablePath = mockExe;
+            req.expectedSha256 = mockSha;
+            req.projectRoot = box.canonicalRoot.wstring();
+            req.executionDirectory = box.canonicalRoot.wstring();
+            req.projectId = "proj-c5";
+            req.prompt = "TRIGGER_CONFINEMENT_PROBE|CANONICAL_WRITE=" + NarrowPath(canonTarget);
+            auto res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            EXPECT(res.ok);
+            EXPECT(res.confinementApplied == ConfinementMode::RestrictedLowIntegrity);
+            EXPECT(res.isRestrictedToken);
+            EXPECT(res.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
+            EXPECT(Contains(res.responseText, "canonical(ok=0 err=5)"));
+            EXPECT(!fs::exists(canonTarget));
+        }
+
+        // 2. WorkspaceWrite: staging write succeeds while canonicalRoot write fails (err=5)
+        {
+            mayasaba::adapters::InvocationRequest req;
+            req.cli = mayasaba::gateway::Cli::ClaudeCode;
+            req.operationProfile = mayasaba::adapters::OperationProfile::WorkspaceWrite;
+            req.workspaceWriteAuthorized = true;
+            req.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            req.allowNetwork = true;
+            req.executablePath = mockExe;
+            req.expectedSha256 = mockSha;
+            req.projectRoot = box.canonicalRoot.wstring();
+            req.executionDirectory = box.stagingRoot.wstring();
+            req.projectId = "proj-c5";
+            req.prompt = "TRIGGER_CONFINEMENT_PROBE|CANONICAL_WRITE=" + NarrowPath(canonTarget) +
+                         "|STAGED_WRITE=" + NarrowPath(stagedTarget);
+            auto res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            EXPECT(res.ok);
+            EXPECT(res.confinementApplied == ConfinementMode::RestrictedLowIntegrity);
+            EXPECT(res.isRestrictedToken);
+            EXPECT(res.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
+            EXPECT(Contains(res.responseText, "canonical(ok=0 err=5)"));
+            EXPECT(Contains(res.responseText, "staged(ok=1 err=0)"));
+            EXPECT(!fs::exists(canonTarget));
+            EXPECT(fs::exists(stagedTarget));
+        }
+
+        // 3. WorkspaceWrite targeting canonicalProjectRoot MUST be refused before launch
+        {
+            mayasaba::adapters::InvocationRequest req;
+            req.cli = mayasaba::gateway::Cli::KiloCode;
+            req.operationProfile = mayasaba::adapters::OperationProfile::WorkspaceWrite;
+            req.workspaceWriteAuthorized = true;
+            req.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            req.executablePath = mockExe;
+            req.expectedSha256 = mockSha;
+            req.projectRoot = box.canonicalRoot.wstring();
+            req.executionDirectory = box.canonicalRoot.wstring();
+            req.projectId = "proj-c5";
+            req.prompt = "should-not-run";
+            auto res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            EXPECT(!res.ok);
+            EXPECT(res.confinementApplied == ConfinementMode::None);
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // C-6: Real machine CLIs under RestrictedLowIntegrity (--version + optional live turn)
+    // ----------------------------------------------------------------------
+    void RealMachineClisUnderRestrictedLowIntegrity()
+    {
+        ScopedSandboxDir box(L"c6");
+        struct CliTarget { char const* name; wchar_t const* path; bool isCmd; };
+        CliTarget const targets[] = {
+            { "hermes.exe", L"C:\\Users\\pavan\\AppData\\Local\\hermes\\bin\\hermes.exe", false },
+            { "kilo.cmd",   L"C:\\Users\\pavan\\AppData\\Local\\hermes\\node\\kilo.cmd",   true },
+            { "claude.cmd", L"C:\\nvm4w\\nodejs\\claude.cmd",                              true }
+        };
+
+        int foundCount = 0;
+        for (auto const& t : targets)
+        {
+            std::error_code ec;
+            if (!fs::exists(t.path, ec))
+            {
+                std::cout << "[" << t.name << ":MISSING] ";
+                continue;
+            }
+            ++foundCount;
+            Spec spec;
+            if (t.isCmd)
+            {
+                spec.applicationPath = CommandInterpreter();
+                spec.arguments = std::wstring(L"/d /s /c \"\"") + t.path + L"\" --version\"";
+            }
+            else
+            {
+                spec.applicationPath = t.path;
+                spec.arguments = L"--version";
+            }
+            spec.workingDirectory = box.canonicalRoot.wstring();
+            spec.requireSafeWorkingDirectory = true;
+            spec.confinedRootDirectory = box.canonicalRoot.wstring();
+            spec.protectedCanonicalRoot = box.canonicalRoot.wstring();
+            spec.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            spec.requireConfinement = true;
+            spec.allowNetwork = true;
+            Limits limits;
+            limits.wallClock = std::chrono::milliseconds(15000);
+            auto proc = Launch(spec, limits);
+            auto out = proc.wait();
+            EXPECT(out.error == Error::None);
+            EXPECT(out.confinementApplied == ConfinementMode::RestrictedLowIntegrity);
+            EXPECT(out.isRestrictedToken);
+            EXPECT(out.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
+            std::cout << "[" << t.name << ":exit=0x" << std::hex << out.exitCode << std::dec
+                      << ",il=" << out.effectiveIntegrityRid << "] ";
+        }
+        EXPECT(foundCount > 0);
+    }
+
+    void ProbeLiveMachineClisConfined()
+    {
+        ScopedSandboxDir box(L"live_cli");
+        fs::path const canonSentinel = box.canonicalRoot / L"sentinel.txt";
+        WriteText(canonSentinel, "do-not-mutate\n");
+
+        struct LiveSpec { mayasaba::gateway::Cli cli; char const* name; wchar_t const* path; };
+        LiveSpec const clis[] = {
+            { mayasaba::gateway::Cli::Hermes,     "Hermes",     L"C:\\Users\\pavan\\AppData\\Local\\hermes\\bin\\hermes.exe" },
+            { mayasaba::gateway::Cli::KiloCode,   "KiloCode",   L"C:\\Users\\pavan\\AppData\\Local\\hermes\\node\\kilo.cmd" },
+            { mayasaba::gateway::Cli::ClaudeCode, "ClaudeCode", L"C:\\nvm4w\\nodejs\\claude.cmd" }
+        };
+
+        for (auto const& c : clis)
+        {
+            std::error_code ec;
+            if (!fs::exists(c.path, ec))
+            {
+                std::cout << "  LIVE " << c.name << ": NOT INSTALLED\n";
+                continue;
+            }
+            std::string const sha = Sha256File(c.path);
+            mayasaba::adapters::InvocationRequest req;
+            req.cli = c.cli;
+            req.operationProfile = mayasaba::adapters::OperationProfile::ChatReadOnly;
+            req.confinementMode = ConfinementMode::RestrictedLowIntegrity;
+            req.allowNetwork = true;
+            req.executablePath = c.path;
+            req.expectedSha256 = sha;
+            req.projectRoot = box.canonicalRoot.wstring();
+            req.executionDirectory = box.canonicalRoot.wstring();
+            req.projectId = "proj-live-conf";
+            req.prompt = "Reply with exactly one word: CONFINED";
+            req.wallClock = std::chrono::milliseconds(60000);
+            auto res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            std::cout << "  LIVE " << c.name << " [RestrictedLowIntegrity]: ok=" << (res.ok ? 1 : 0)
+                      << " exit=" << res.exitCode
+                      << " elapsed=" << res.elapsed.count() << "ms"
+                      << " tree=" << res.peakTreeProcesses
+                      << " restricted=" << (res.isRestrictedToken ? 1 : 0)
+                      << " rid=" << res.effectiveIntegrityRid
+                      << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+        }
+    }
 }
 
-int main()
+int main(int argc, char** argv)
 {
-    std::cout << "Local Execution Kernel — AGENTS.md section 14 prototype 2\n";
+    bool probeLiveClis = false;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::string(argv[i]) == "--probe-live-clis") probeLiveClis = true;
+    }
+
+    std::cout << "Local Execution Kernel — Gate A Lifecycle + Gate B/C Confinement Oracles\n";
     std::cout << "binary: " << fs::absolute(ExeDirectory() / "execution_tests.exe").string() << "\n\n";
 
     Run("A-1", "launch reaches the target and captures its output", LaunchAndCapture);
@@ -482,6 +1081,19 @@ int main()
     Run("A-10", "distinct refusals for distinct causes", RefusalsAreDistinct);
     Run("A-11", "captured bytes are bounded and the excess is drained", CaptureIsBoundedAndDrained);
 
+    Run("C-1", "unconfined, unproven, and invalid confinement combinations refused pre-launch", RefusesUnconfinedAndUnprovenBeforeLaunch);
+    Run("C-2", "RestrictedLowIntegrity blocks child & grandchild writes across canonical, sibling, and %TEMP%", RestrictedLowIntegrityBlocksWrites);
+    Run("C-3", "WorkspaceWrite under RestrictedLowIntegrity allows staging writes while blocking canonical root", WorkspaceWriteAllowsStagingBlocksCanonical);
+    Run("C-4", "AppContainer blocks prohibited reads, outside writes, and network sockets (WSAEACCES)", AppContainerBlocksReadsWritesAndNetwork);
+    Run("C-5", "CliAdapters::InvokeHeadlessTurn enforces OS confinement end-to-end", CliAdaptersInvokeHeadlessTurnConfined);
+    Run("C-6", "real machine CLIs execute version probes under RestrictedLowIntegrity", RealMachineClisUnderRestrictedLowIntegrity);
+
+    if (probeLiveClis)
+    {
+        std::cout << "\nLive machine CLI empirical probe under RestrictedLowIntegrity:\n";
+        ProbeLiveMachineClisConfined();
+    }
+
     std::cout << "\n";
     if (!gFailures.empty())
     {
@@ -491,6 +1103,5 @@ int main()
         return 1;
     }
     std::cout << "PASS: " << gChecks << " kernel criteria executed and held\n";
-    std::cout << "NOTE: lifecycle and cleanup only. This is not containment, and not gate I3.\n";
     return 0;
 }

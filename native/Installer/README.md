@@ -15,7 +15,7 @@ All checks run in `LaunchConditions` **before** `InstallInitialize`, preventing 
 | Windows 11 25H2 build 26200 | `WindowsBuild`, `HKLM\...\CurrentVersion\CurrentBuildNumber`, `DisplayVersion` | `(WindowsBuild = 26200) AND (WIN_CURRENT_BUILD = "26200") AND (WIN_DISPLAY_VERSION ~= "25H2")` (rejects Win10, Win11 24H2/26H2, etc.) |
 | Outside S mode | `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\SkuPolicyRequired`, `EmodePolicyRequired` | `(WIN_SKU_POLICY_REQUIRED <> "#1") AND (WIN_EMODE_POLICY_REQUIRED <> "#1")` |
 | Desktop Editions | `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\EditionID` | `WIN_EDITION_ID ~<< "Core"` or `Professional[N]` or `Education[N]` or `Enterprise[N]` (excludes `EnterpriseS`, `Server*`, etc.) |
-| Governed Update Policy | `MAYASABA_AUTO_UPDATE`, `MAYASABA_SIGNED_ACTIVATION_REQUIRED`, `MAYASABA_ALLOW_UNVERIFIED_UPDATE` | `(MAYASABA_AUTO_UPDATE = "0") AND (MAYASABA_SIGNED_ACTIVATION_REQUIRED = "1") AND (NOT MAYASABA_ALLOW_UNVERIFIED_UPDATE)` |
+| Governed Update Policy | `MAYASABA_AUTO_UPDATE`, `MAYASABA_SIGNED_ACTIVATION_REQUIRED`, `MAYASABA_UPDATE_POLICY`, `MAYASABA_ALLOW_UNVERIFIED_UPDATE` | `(MAYASABA_AUTO_UPDATE = "0") AND (MAYASABA_SIGNED_ACTIVATION_REQUIRED = "1") AND (MAYASABA_UPDATE_POLICY = "ExplicitSignedActivationOnly") AND (NOT MAYASABA_ALLOW_UNVERIFIED_UPDATE)` |
 | Explicit Update Activation | `WIX_UPGRADE_DETECTED`, `UILevel`, `MAYASABA_EXPLICIT_UPDATE_APPROVED` | `Installed OR (NOT WIX_UPGRADE_DETECTED) OR (UILevel > 2) OR (MAYASABA_EXPLICIT_UPDATE_APPROVED = "1")` |
 
 Note: `ProductName` in `HKLM\...\CurrentVersion` is intentionally NOT checked because Microsoft retains `"Windows 10 ..."` there on Windows 11 systems.
@@ -39,9 +39,18 @@ Note: `ProductName` in `HKLM\...\CurrentVersion` is intentionally NOT checked be
    ```powershell
    powershell -ExecutionPolicy Bypass -File native\Installer\verify_msi.ps1
    ```
+4. Run packaging lifecycle, upgrade (`1.0.0.0` → `1.0.1.0`), and signed-update (`WinVerifyTrust`) verification:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File native\Installer\verify_msi_lifecycle.ps1
+   ```
+   Pass `-ExecuteLiveInstall` from an elevated Administrator shell to execute full per-machine `msiexec /i` → `/fa` → `1.0.1.0` upgrade → `/x` uninstall verification.
+
+## ICE Validation Note
+
+- `wix msi validate` exits `0` with `0` ICE errors. Two `WIX1076` `ICE03` warnings (`Table: File, Column: Language`) appear for `Microsoft.ui.xaml.dll` and `Microsoft.UI.Xaml.Phone.dll` because those signed Microsoft Windows App SDK binaries embed 86 LCIDs (430 characters) in `VarFileInfo\Translation`. Those signed DLLs are intentionally left unmodified and `ICE03` is not globally suppressed.
 
 ## Scope Limits
 
-- Non-destructive verification tests ICE rules, MSI tables, in-memory `OpenPackage` condition logic across 11 negative matrix vectors, real `msiexec /i` pre-install rejection, clean `msiexec /a` layout extraction, and standalone `Mayasaba.exe` launch with UI Automation in an isolated temp store.
-- Live interactive UAC/elevation install, repair, major upgrade, and uninstall on physical/VM hosts across Home/Education/Enterprise SKUs and real non-25H2/ARM64/S-mode VMs require separate elevated test hosts.
-- Authenticode signing (`signtool.exe`) of `Mayasaba.exe` and `Mayasaba-x64.msi` requires a release code-signing certificate outside this developer environment.
+- Non-destructive verification (`verify_msi.ps1` and `verify_msi_lifecycle.ps1`) tests ICE rules, MSI tables, SHA-256 sidecar binding, Authenticode / `WinVerifyTrust` rejection of unsigned MSIs (`0x800B0100`, `NotSigned`) alongside a Microsoft-signed control DLL (`0x00000000`, `Valid`), in-memory `OpenPackage` condition logic across 11 negative matrix vectors and `1.0.0.0 ↔ 1.0.1.0` upgrade/downgrade vectors, real `msiexec /i` pre-install rejections, clean `msiexec /a` layout extraction, and standalone `Mayasaba.exe` launch in an isolated temp store.
+- Live interactive UAC/elevation install, repair, major upgrade, and uninstall in `ProgramFiles64Folder` require an elevated Administrator shell (`-ExecuteLiveInstall`), and real negative installs on unsupported OS/SKU/architecture targets require separate physical/VM hosts (Win10, Win11 24H2/26H2, Server, S-mode, ARM64).
+- Authenticode signing (`signtool.exe`) of `Mayasaba.exe` and `Mayasaba-x64.msi` requires a trusted CA code-signing certificate provisioned outside this developer environment.

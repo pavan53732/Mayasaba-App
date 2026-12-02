@@ -6,6 +6,7 @@
 #include "Storage.h"
 
 #include <windows.h>
+#include <aclapi.h>
 
 #include <cassert>
 #include <chrono>
@@ -244,6 +245,29 @@ try
     // ------------------------------------------------------------------
     fs::path const dbPath = root / L"store.db";
     fs::path const traceLog = root / L"mock_cli_trace.jsonl";
+    {
+        // Mock CLI runs under RestrictedLowIntegrity (Low-IL), so pre-create the
+        // test trace log file outside the project root and label it Low-IL so
+        // mock_cli.exe can append prompt traces while projDir stays Medium-IL.
+        HANDLE tf = CreateFileW(traceLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Require(tf != INVALID_HANDLE_VALUE, "Create trace log file");
+        CloseHandle(tf);
+
+        SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+        PSID lowSid = nullptr;
+        Require(AllocateAndInitializeSid(&mlAuth, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &lowSid) != FALSE,
+            "Allocate Low-IL SID for trace log");
+        DWORD const aclBytes = static_cast<DWORD>(sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) - sizeof(DWORD) + GetLengthSid(lowSid));
+        std::vector<BYTE> saclBuf(aclBytes, 0);
+        PACL sacl = reinterpret_cast<PACL>(saclBuf.data());
+        Require(InitializeAcl(sacl, aclBytes, ACL_REVISION) != FALSE, "Init trace SACL");
+        Require(AddMandatoryAce(sacl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, lowSid) != FALSE, "Add Low-IL ACE");
+        Require(SetNamedSecurityInfoW(const_cast<LPWSTR>(traceLog.c_str()), SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl) == ERROR_SUCCESS,
+            "Apply Low-IL label to test trace log");
+        FreeSid(lowSid);
+    }
     ScopedEnvVar traceEnv("MAYASABA_MOCK_CLI_LOG", Utf8(traceLog.wstring()));
 
     Storage store(dbPath);
