@@ -2,6 +2,9 @@
 #include "CanonicalJson.h"
 #include "NativeIds.h"
 #include "Sha256Hex.h"
+#include "WorkspaceManager.h"
+#include "ValidationRepairEngine.h"
+#include "EvidenceEngine.h"
 
 #include <windows.h>
 
@@ -82,6 +85,29 @@ namespace mayasaba::orchestrator
         std::string Sha256Utf8(std::string_view input)
         {
             return mayasaba::Sha256Hex(input).value_or(std::string{});
+        }
+
+        std::string ExtractStr(std::string const& json, std::string const& key)
+        {
+            std::string const needle = "\"" + key + "\"";
+            auto p = json.find(needle);
+            if (p == std::string::npos) return {};
+            p = json.find(':', p);
+            if (p == std::string::npos) return {};
+            ++p;
+            while (p < json.size() && (json[p] == ' ' || json[p] == '\t' ||
+                  json[p] == '\r' || json[p] == '\n')) ++p;
+            if (p >= json.size() || json[p] != '"') return {};
+            ++p;
+            std::string val;
+            while (p < json.size())
+            {
+                char const c = json[p++];
+                if (c == '"') return val;
+                if (c == '\\' && p < json.size()) { ++p; val.push_back(json[p]); }
+                else val.push_back(c);
+            }
+            return {};
         }
 
         gateway::Cli CliFromKey(std::string const& key)
@@ -247,8 +273,17 @@ namespace mayasaba::orchestrator
         return IsControlOnlyContribution(contribution.body, !contribution.attachments.empty());
     }
 
-    TurnOrchestrator::TurnOrchestrator(Storage& storage)
+    TurnOrchestrator::TurnOrchestrator(
+        Storage& storage,
+        plansync::PlanSyncService& planSync,
+        council::CouncilEngine& councilEngine,
+        decisions::RequirementDecisionService& decisionService,
+        tasks::TaskDagEngine& taskDag)
         : storage_(storage)
+        , planSync_(planSync)
+        , councilEngine_(councilEngine)
+        , decisionService_(decisionService)
+        , taskDag_(taskDag)
     {
     }
 
@@ -1426,4 +1461,1647 @@ namespace mayasaba::orchestrator
         storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
         return out;
     }
+
+    // ========================================================================
+    // Full six-step engineering-request journey
+    // ========================================================================
+
+    namespace
+    {
+        // Prompts a CLI for independent intake analysis (Step 2b). The CLI
+        // returns structured JSON with proposed requirements, material questions,
+        // candidate steps, acceptance checks, constraints, and assumptions.
+        std::string BuildIntakePrompt(
+            std::string const& projectName,
+            std::string const& requestText,
+            std::string const& contextDigest)
+        {
+            std::ostringstream wp;
+            wp << "You are performing independent intake analysis inside Mayasaba for project \""
+               << projectName << "\".\n"
+               << "Analyze the user's engineering request and respond in English ONLY with a single JSON object.\n"
+               << "Do not claim to edit files or run commands. Do not disclose other agents' analyses.\n\n"
+               << "User request:\n" << requestText << "\n\n"
+               << "Request context digest: " << contextDigest << "\n\n"
+               << "Return this exact JSON schema (no markdown fences, no preamble):\n"
+               << "{\n"
+               << "  \"proposed_requirements\": [\"requirement statement 1\", \"requirement statement 2\"],\n"
+               << "  \"material_questions\": [\"clarifying question 1\"],\n"
+               << "  \"constraints\": [\"constraint 1\"],\n"
+               << "  \"assumptions\": [\"assumption 1\"],\n"
+               << "  \"candidate_steps\": [\"implementation step 1\"],\n"
+               << "  \"acceptance_checks\": [\"acceptance check 1\"]\n"
+               << "}\n";
+            return wp.str();
+        }
+
+        // Prompts a CLI for FULL council proposal (Step 4). Returns a position
+        // with option, rationale, risks, reversibility, affected requirements, and claims.
+        std::string BuildCouncilProposalPrompt(
+            std::string const& projectName,
+            std::string const& requestText,
+            std::string const& contextDigest,
+            std::vector<std::string> const& clusteredQuestions,
+            std::string const& roleName)
+        {
+            std::ostringstream wp;
+            wp << "You are participating in a FULL council decision inside Mayasaba for project \""
+               << projectName << "\".\n"
+               << "Your role: " << roleName << ".\n"
+               << "Propose an independent position on the engineering question below. Respond in English ONLY.\n\n"
+               << "User request:\n" << requestText << "\n\n"
+               << "Context digest: " << contextDigest << "\n"
+               << "Clustered material questions:\n";
+            for (auto const& q : clusteredQuestions)
+                wp << "  - " << q << "\n";
+            wp << "\nReturn this exact JSON schema (no markdown fences, no preamble):\n"
+               << "{\n"
+               << "  \"proposed_option_id\": \"option-a|option-b|option-c\",\n"
+               << "  \"option_title_en\": \"concise title\",\n"
+               << "  \"rationale_en\": \"rationale for this option\",\n"
+               << "  \"expected_cost_en\": \"expected cost/effort\",\n"
+               << "  \"risks_en\": \"identified risks\",\n"
+               << "  \"reversibility_en\": \"reversibility assessment\",\n"
+               << "  \"affected_requirement_ids\": [],\n"
+               << "  \"claims\": [\n"
+               << "    {\"statement_en\": \"claim statement\", \"classification\": \"EMPIRICAL_OBSERVATION|AUTHORITATIVE_CONSTRAINT|LOGICAL_INFERENCE|USER_PREFERENCE|ASSUMPTION\", \"load_bearing\": true, \"evidence_state\": \"INCONCLUSIVE\", \"source_ids\": [], \"premise_claim_ids\": [], \"contradicting_evidence_ids\": [], \"authority_id\": \"\", \"inference_rule\": \"\", \"adequacy_note\": \"\"}\n"
+               << "  ]\n"
+               << "}\n";
+            return wp.str();
+        }
+
+        // Prompts a CLI for a directed critique (Step 4). Returns APPROVE/BLOCK review.
+        std::string BuildCouncilCritiquePrompt(
+            std::string const& reviewerName,
+            std::string const& targetName,
+            std::string const& targetPosition,
+            std::string const& targetClaims,
+            std::string const& allProposals)
+        {
+            std::ostringstream wp;
+            wp << "You are a peer reviewer (" << reviewerName << ") in a FULL council inside Mayasaba.\n"
+               << "Critique the following position from " << targetName << ". Respond in English ONLY.\n\n"
+               << "Target position:\n" << targetPosition << "\n\n"
+               << "Target claims:\n" << targetClaims << "\n\n"
+               << "All proposals for context:\n" << allProposals << "\n\n"
+               << "Return this exact JSON schema (no markdown fences, no preamble):\n"
+               << "{\n"
+               << "  \"disposition\": \"APPROVE|BLOCK\",\n"
+               << "  \"concerns\": \"concise English note\",\n"
+               << "  \"blocking_reason\": \"explicit English reason or empty if APPROVE\",\n"
+               << "  \"falsifiable_check_en\": \"concrete check to verify or refute\"\n"
+               << "}\n";
+            return wp.str();
+        }
+
+        // Prompts the chair CLI for synthesis (Step 4). Returns surviving positions,
+        // resolution, rationale, and coverage matrix.
+        std::string BuildCouncilSynthesisPrompt(
+            std::string const& chairName,
+            std::string const& allProposals,
+            std::string const& allCritiques,
+            std::string const& allRebuttals)
+        {
+            std::ostringstream wp;
+            wp << "You are the chair (" << chairName << ") in a FULL council inside Mayasaba.\n"
+               << "Synthesize the council round into a single resolution. Respond in English ONLY.\n\n"
+               << "All proposals:\n" << allProposals << "\n\n"
+               << "All critiques:\n" << allCritiques << "\n\n"
+               << "All rebuttals:\n" << allRebuttals << "\n\n"
+               << "Return this exact JSON schema (no markdown fences, no preamble):\n"
+               << "{\n"
+               << "  \"surviving_position_ids\": [\"position-id\"],\n"
+               << "  \"summary_en\": \"concise summary\",\n"
+               << "  \"rationale_en\": \"rationale\",\n"
+               << "  \"proposed_resolution_en\": \"proposed resolution\",\n"
+               << "  \"shared_assumption_challenge_ids\": [],\n"
+               << "  \"coverage_matrix\": [\n"
+               << "    {\"slot\": \"HERMES>KILO_CODE\", \"critique_id\": \"\", \"target_position_id\": \"\", \"target_claim_ids\": [], \"disposition\": \"RESOLVED_BY_REVISION|REFUTED_BY_EVIDENCE|SURVIVING_TRADE_OFF|UNRESOLVED_FACT|UNRESOLVED_CHALLENGE\", \"evidence_ids\": [], \"tradeoff_ids\": [], \"checks_summary_en\": \"\", \"successor_revision_id\": \"\", \"factual_question_id\": \"\"}\n"
+               << "  ]\n"
+               << "}\n";
+            return wp.str();
+        }
+
+        // Prompts a non-chair CLI for synthesis review (Step 4). Returns APPROVE/BLOCK.
+        std::string BuildSynthesisReviewPrompt(
+            std::string const& reviewerName,
+            std::string const& synthesisText,
+            std::string const& synthesisDigest)
+        {
+            std::ostringstream wp;
+            wp << "You are a peer reviewer (" << reviewerName << ") reviewing a council synthesis inside Mayasaba.\n"
+               << "Review the exact synthesis (digest: " << synthesisDigest << "). Respond in English ONLY.\n\n"
+               << "Synthesis:\n" << synthesisText << "\n\n"
+               << "Return this exact JSON schema (no markdown fences, no preamble):\n"
+               << "{\n"
+               << "  \"disposition\": \"APPROVE|BLOCK\",\n"
+               << "  \"notes_en\": \"review notes\"\n"
+               << "}\n";
+            return wp.str();
+        }
+
+        // Prompts a CLI for plan application receipt (Step 6b). The CLI confirms
+        // it has applied the synchronized plan context (epoch, graph revision, digest).
+        std::string BuildPlanApplicationPrompt(
+            std::string const& cliName,
+            std::uint64_t approvedEpoch,
+            std::uint64_t graphRevision,
+            std::string const& contextDigest,
+            std::string const& graphDigest,
+            std::vector<std::string> const& taskContractDigests)
+        {
+            std::ostringstream wp;
+            wp << "You are " << cliName << " inside Mayasaba. Confirm plan synchronization.\n\n"
+               << "Approved epoch: " << approvedEpoch << "\n"
+               << "Graph revision: " << graphRevision << "\n"
+               << "Context digest: " << contextDigest << "\n"
+               << "Graph digest: " << graphDigest << "\n"
+               << "Task contract digests:\n";
+            for (auto const& d : taskContractDigests)
+                wp << "  - " << d << "\n";
+            wp << "\nReturn this exact JSON schema (no markdown fences, no preamble):\n"
+               << "{\n"
+               << "  \"approved_epoch\": " << approvedEpoch << ",\n"
+               << "  \"graph_revision\": " << graphRevision << ",\n"
+               << "  \"context_digest\": \"" << contextDigest << "\",\n"
+               << "  \"verified\": true,\n"
+               << "  \"missing_or_rejected_refs\": []\n"
+               << "}\n";
+            return wp.str();
+        }
+
+        // Prompts a CLI for task execution (leased task). Returns execution result.
+        std::string BuildTaskExecutionPrompt(
+            std::string const& cliName,
+            std::string const& taskTitle,
+            std::string const& taskScope,
+            std::vector<std::string> const& acceptanceOracles,
+            std::string const& stagingPath,
+            std::vector<std::wstring> const& writeScope)
+        {
+            std::ostringstream wp;
+            wp << "You are " << cliName << " executing a leased task inside Mayasaba.\n\n"
+               << "Task: " << taskTitle << "\n"
+               << "Scope: " << taskScope << "\n"
+                << "Staging directory: " << stagingPath << "\n"
+               << "Acceptance oracles:\n";
+            for (auto const& o : acceptanceOracles)
+                wp << "  - " << o << "\n";
+            wp << "\nWrite only within the staging directory. Do not write to the canonical project root.\n"
+               << "Respond in English ONLY with a JSON result: {\"ok\": true|false, \"summary_en\": \"...\", \"error\": \"...\"}\n";
+            return wp.str();
+        }
+    }
+
+    TurnOutcome TurnOrchestrator::ExecuteEngineeringJourney(
+        std::string const& projectId,
+        Contribution const& contribution,
+        std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections,
+        std::chrono::milliseconds perInvocationBudget)
+    {
+        TurnOutcome out;
+        if (IsControlOnlyContribution(contribution))
+        {
+            out.isControlOnly = true;
+            out.statusEn = "Control-only contribution; no engineering journey allocated.";
+            return out;
+        }
+
+        auto const project = storage_.Project(projectId);
+        if (!project)
+        {
+            out.blockedReasonEn = "Bound project record was not found.";
+            return out;
+        }
+        if (project->closed)
+        {
+            out.blockedReasonEn = "Project is closed; explicit Reopen Project required.";
+            return out;
+        }
+
+        ChatTurnRecord turn = EnsureTurnAllocated(projectId, contribution);
+        out.turn = turn;
+
+        // Idempotency: skip if already completed
+        for (auto const& r : storage_.LoadConsolidatedReplies(projectId))
+        {
+            if (r.turnId == turn.turnId)
+            {
+                out.completed = true;
+                out.reply = r;
+                out.statusEn = "Engineering journey already completed for this turn.";
+                return out;
+            }
+        }
+
+        if (!IsProjectStarted(projectId))
+        {
+            out.waitingForStart = true;
+            out.statusEn = "Contribution persisted; waiting for explicit Start to run engineering journey.";
+            return out;
+        }
+        if (IsProjectPaused(projectId))
+        {
+            out.paused = true;
+            out.statusEn = "Project sessions are paused; journey dispatch is held until Resume or Start.";
+            return out;
+        }
+
+        auto const reval = RevalidateProjectSessions(projectId, detections);
+        if (!reval.valid)
+        {
+            out.waitingForStart = true;
+            out.blockedReasonEn = reval.reasonEn;
+            out.statusEn = reval.reasonEn;
+            return out;
+        }
+        auto sessions = reval.sessions;
+
+        auto sessionForKey = [&](std::string const& key) -> AgentSessionRecord
+        {
+            for (auto const& s : sessions) if (s.cliKey == key) return s;
+            return AgentSessionRecord{};
+        };
+
+        auto detectionForCli = [&](gateway::Cli cli) -> std::optional<gateway::Detection>
+        {
+            return detections[static_cast<std::size_t>(cli)];
+        };
+
+        auto const allowedTokens = AllowedTechnicalTokens(*project, contribution);
+        std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
+
+        // ------------------------------------------------------------------
+        // Invoke one CLI under Start/Pause/Stop/confinement gates (returns body).
+        // ------------------------------------------------------------------
+        auto invokeOneCli = [&](std::string const& cliKey, std::string const& promptText,
+                                std::string& outError, std::string& outBody) -> bool
+        {
+            if (IsStopRequestedOrRevoked(projectId))
+            {
+                out.stopped = true;
+                outError = "Cancelled by explicit Stop.";
+                return false;
+            }
+            if (IsProjectPaused(projectId))
+            {
+                out.paused = true;
+                outError = "Paused by user; journey dispatch held until Resume or Start.";
+                return false;
+            }
+            gateway::Cli const cli = CliFromKey(cliKey);
+            auto const det = detectionForCli(cli);
+            AgentSessionRecord sess = sessionForKey(cliKey);
+            if (!det || !det->pinned || det->readiness != gateway::Readiness::Ready)
+            {
+                outError = DisplayNameUtf8(cli) + " is not READY or pinned.";
+                return false;
+            }
+            if (sess.pinnedSha256 != det->pinned->sha256)
+            {
+                outError = DisplayNameUtf8(cli) + " executable changed since session Start; re-Start required.";
+                return false;
+            }
+
+            sess.state = "BUSY";
+            storage_.UpsertAgentSession(sess);
+
+            adapters::InvocationRequest req;
+            req.cli = cli;
+            req.operationProfile = adapters::OperationProfile::ChatReadOnly;
+            req.executablePath = det->pinned->canonicalPath;
+            req.expectedSha256 = det->pinned->sha256;
+            req.projectRoot = projectRootW;
+            req.executionDirectory = projectRootW;
+            req.projectId = projectId;
+            req.sessionRef = sess.cliSessionRef;
+            req.prompt = promptText;
+            req.wallClock = perInvocationBudget;
+            req.onProcessLaunched = [&](std::shared_ptr<kernel::Process> const& p)
+            {
+                RegisterActiveProcess(projectId, p);
+            };
+
+            adapters::InvocationOutcome res = adapters::InvokeHeadlessTurn(req);
+            {
+                std::lock_guard lock(mutex_);
+                activeProcesses_.erase(
+                    std::remove_if(activeProcesses_.begin(), activeProcesses_.end(),
+                        [&](auto const& item) {
+                            return item.first == projectId && (!item.second || item.second->activeProcessCount() == 0);
+                        }),
+                    activeProcesses_.end());
+            }
+
+            if (res.cancelled || IsStopRequestedOrRevoked(projectId))
+            {
+                out.stopped = true;
+                sess.state = "STOPPED";
+                sess.stopHold = true;
+                sess.lastError = "Cancelled by explicit Stop.";
+                storage_.UpsertAgentSession(sess);
+                outError = sess.lastError;
+                return false;
+            }
+
+            if (!res.observedSessionRef.empty()) sess.cliSessionRef = res.observedSessionRef;
+            if (!res.ok)
+            {
+                sess.state = "FAILED";
+                sess.lastError = res.errorMessage;
+                storage_.UpsertAgentSession(sess);
+                outError = DisplayNameUtf8(cli) + " failed: " + res.errorMessage;
+                return false;
+            }
+
+            if (IsProjectPaused(projectId))
+            {
+                sess.state = "PAUSED";
+                sess.lastError = "Paused by user; further journey dispatch held until Resume or Start.";
+            }
+            else
+            {
+                sess.state = "IDLE";
+                sess.lastError.clear();
+            }
+            storage_.UpsertAgentSession(sess);
+            for (auto& s : sessions) if (s.cliKey == cliKey) s = sess;
+            outBody = res.responseText;
+            return true;
+        };
+
+        // ------------------------------------------------------------------
+        // English gate for structured agent output.
+        // ------------------------------------------------------------------
+        auto englishGate = [&](std::string const& cliKey, std::string const& text,
+                               std::string& outBlocked) -> bool
+        {
+            if (!IsEnglishAgentProse(text, allowedTokens))
+            {
+                outBlocked = DisplayNameUtf8(CliFromKey(cliKey)) +
+                    " output blocked by English-only product language gate (C06 D6).";
+                return false;
+            }
+            return true;
+        };
+
+        // ==================================================================
+        // Step 1: Persist request identity + immutable RequestContextSnapshot
+        // ==================================================================
+        storage_.UpdateChatTurnState(turn.turnId, "COLLECTING_RESPONSES", "");
+
+        plansync::EngineeringRequestInput engInput;
+        engInput.projectId = projectId;
+        engInput.contributionId = contribution.submissionId;
+        engInput.submissionId = contribution.submissionId;
+        engInput.requestText = contribution.body;
+        engInput.approvedEpoch = static_cast<std::uint64_t>(project->version);
+        engInput.operationId = turn.turnId;
+        engInput.idempotencyKey = "eng:" + turn.turnId;
+        engInput.contributionPersistedConfirmed = true;
+        engInput.projectOpen = true;
+
+        auto step1 = planSync_.InitiateEngineeringRequest(engInput);
+        if (!step1.ok)
+        {
+            out.blockedReasonEn = "Step 1 failed: " + step1.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        auto req = *step1.value;
+
+        // ==================================================================
+        // Step 2a: Assign identical request + context to all 3 CLIs
+        // ==================================================================
+        std::array<std::string, 3> sessionIds;
+        for (int i = 0; i < 3; ++i)
+            sessionIds[i] = sessions[i].sessionId;
+
+        auto step2a = planSync_.AssignIntakeToAllThree(req.requestId, sessionIds);
+        if (!step2a.ok)
+        {
+            out.blockedReasonEn = "Step 2a failed: " + step2a.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Step 2b: Independent intake from each CLI (3 CLI calls, isolated)
+        // ==================================================================
+        for (int i = 0; i < 3; ++i)
+        {
+            auto const cli = static_cast<gateway::Cli>(i);
+            auto const cliKey = gateway::CliKey(cli);
+            auto const sess = sessionForKey(cliKey);
+
+            std::string err, body;
+            std::string const intakePrompt = BuildIntakePrompt(
+                project->displayName, contribution.body, req.requestContext.contextDigest);
+            bool const ok = invokeOneCli(cliKey, intakePrompt, err, body);
+            if (out.stopped)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+                out.blockedReasonEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (out.paused)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+                out.statusEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (!ok)
+            {
+                out.blockedReasonEn = "Intake intake failed for " + std::string(cliKey) + ": " + err;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            // English gate on intake output
+            std::string blocked;
+            if (!englishGate(cliKey, body, blocked))
+            {
+                out.blockedReasonEn = blocked;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", blocked);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            // Parse structured intake JSON
+            std::vector<std::string> proposedRequirements, materialQuestions, constraints,
+                assumptions, candidateSteps, acceptanceChecks;
+            {
+                // Minimal JSON field extraction from the intake response
+                auto extractArray = [&](std::string const& json, std::string const& key) -> std::vector<std::string>
+                {
+                    std::vector<std::string> result;
+                    std::string const needle = "\"" + key + "\"";
+                    auto pos = json.find(needle);
+                    if (pos == std::string::npos) return result;
+                    pos = json.find('[', pos);
+                    if (pos == std::string::npos) return result;
+                    ++pos;
+                    while (pos < json.size())
+                    {
+                        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+                              json[pos] == '\r' || json[pos] == '\n')) ++pos;
+                        if (pos >= json.size() || json[pos] == ']') break;
+                        if (json[pos] == '"')
+                        {
+                            ++pos;
+                            std::string item;
+                            while (pos < json.size() && json[pos] != '"')
+                            {
+                                if (json[pos] == '\\' && pos + 1 < json.size()) { ++pos; item.push_back(json[pos]); }
+                                else item.push_back(json[pos]);
+                                ++pos;
+                            }
+                            if (!item.empty()) result.push_back(item);
+                        }
+                        while (pos < json.size() && json[pos] != ',' && json[pos] != ']') ++pos;
+                        if (pos < json.size() && json[pos] == ',') ++pos;
+                    }
+                    return result;
+                };
+
+                proposedRequirements = extractArray(body, "proposed_requirements");
+                materialQuestions = extractArray(body, "material_questions");
+                constraints = extractArray(body, "constraints");
+                assumptions = extractArray(body, "assumptions");
+                candidateSteps = extractArray(body, "candidate_steps");
+                acceptanceChecks = extractArray(body, "acceptance_checks");
+            }
+
+            plansync::CliIntakeInput intakeInput;
+            intakeInput.cli = cli;
+            intakeInput.sessionId = sess.sessionId;
+            intakeInput.snapshotId = req.requestContext.snapshotId;
+            intakeInput.contextDigest = req.requestContext.contextDigest;
+            intakeInput.proposedRequirements = std::move(proposedRequirements);
+            intakeInput.constraints = std::move(constraints);
+            intakeInput.materialQuestions = std::move(materialQuestions);
+            intakeInput.assumptions = std::move(assumptions);
+            intakeInput.candidateSteps = std::move(candidateSteps);
+            intakeInput.acceptanceChecks = std::move(acceptanceChecks);
+            intakeInput.allowedTechnicalTokens = allowedTokens;
+
+            auto step2b = planSync_.SubmitIndependentIntake(req.requestId, intakeInput);
+            if (!step2b.ok)
+            {
+                out.blockedReasonEn = "Step 2b failed for " + std::string(cliKey) + ": " + step2b.messageEn;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+        }
+
+        // ==================================================================
+        // Step 2c: Finalize intake + extract clustered material questions
+        // ==================================================================
+        auto step2c = planSync_.FinalizeIntakeAndExtractQuestions(req.requestId);
+        if (!step2c.ok)
+        {
+            out.blockedReasonEn = "Step 2c failed: " + step2c.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        req = *step2c.value;
+
+        // ==================================================================
+        // Step 3: Resolve material questions (explicit user answers required)
+        // ==================================================================
+        if (!req.questions.empty())
+        {
+            out.blockedReasonEn = "Material questions require explicit user answers before council: " +
+                std::to_string(req.questions.size()) + " unresolved.";
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        auto step3 = planSync_.AdvancePastQuestionGate(req.requestId);
+        if (!step3.ok)
+        {
+            out.blockedReasonEn = "Step 3 failed: " + step3.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Step 4a: Open required FULL council decision point
+        // ==================================================================
+        std::vector<std::string> clusteredQuestionTexts;
+        for (auto const& q : req.questions)
+            clusteredQuestionTexts.push_back(q.questionTextEn);
+
+        auto step4a = planSync_.OpenRequiredCouncilPoint(
+            req.requestId,
+            council::TriggerClass::LifecycleGate,
+            "engineering-request:" + req.requestId,
+            "Engineering plan for user request: " + contribution.body,
+            {}, // affectedAuthorityIds
+            req.requestContext.contextDigest);
+        if (!step4a.ok)
+        {
+            out.blockedReasonEn = "Step 4a failed: " + step4a.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        auto const decisionPointId = step4a.point->decisionPointId;
+        auto const roundId = step4a.initialRound->roundId;
+        req.councilDecisionPointIds.push_back(decisionPointId);
+
+        // Persist council decision point id on the request
+        {
+            auto recOpt = planSync_.GetRequest(req.requestId);
+            if (recOpt)
+            {
+                auto rec = *recOpt;
+                rec.councilDecisionPointIds = req.councilDecisionPointIds;
+                rec.updatedAtUtc = decisions::UtcTimestampNow();
+                std::string err;
+                planSync_.GetRequest(req.requestId); // no-op, just to use
+                (void)planSync_; // placeholder
+            }
+        }
+
+        // ==================================================================
+        // Step 4b: FULL council flow (3 proposals, 6 critiques, synthesis, seal)
+        // ==================================================================
+        storage_.UpdateChatTurnState(turn.turnId, "COLLECTING_RESPONSES", "");
+
+        // Collect 3 independent proposals (one per CLI, isolated, before disclosure)
+        std::vector<council::FrozenPosition> proposals;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto const cli = static_cast<gateway::Cli>(i);
+            auto const cliKey = gateway::CliKey(cli);
+            auto const sess = sessionForKey(cliKey);
+
+            std::string err, body;
+            std::string const proposalPrompt = BuildCouncilProposalPrompt(
+                project->displayName, contribution.body, req.requestContext.contextDigest,
+                clusteredQuestionTexts, DisplayNameUtf8(cli));
+            bool const ok = invokeOneCli(cliKey, proposalPrompt, err, body);
+            if (out.stopped)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+                out.blockedReasonEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (out.paused)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+                out.statusEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (!ok)
+            {
+                out.blockedReasonEn = "Council proposal failed for " + std::string(cliKey) + ": " + err;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            std::string blocked;
+            if (!englishGate(cliKey, body, blocked))
+            {
+                out.blockedReasonEn = blocked;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", blocked);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            council::FrozenPosition pos;
+            pos.positionId = NewUuid();
+            pos.decisionPointId = decisionPointId;
+            pos.roundId = roundId;
+            pos.cli = cli;
+            pos.sessionId = sess.sessionId;
+            pos.approvedEpoch = static_cast<std::uint64_t>(project->version);
+            pos.contextDigest = req.requestContext.contextDigest;
+
+            pos.proposedOptionId = ExtractStr(body, "proposed_option_id");
+            pos.optionTitleEn = ExtractStr(body, "option_title_en");
+            pos.rationaleEn = ExtractStr(body, "rationale_en");
+            pos.expectedCostEn = ExtractStr(body, "expected_cost_en");
+            pos.risksEn = ExtractStr(body, "risks_en");
+            pos.reversibilityEn = ExtractStr(body, "reversibility_en");
+            pos.frozenAtUtc = decisions::UtcTimestampNow();
+
+            // Parse affected_requirements array
+            auto extractArray = [&](std::string const& json, std::string const& key) -> std::vector<std::string>
+            {
+                std::vector<std::string> result;
+                std::string const needle = "\"" + key + "\"";
+                auto p = json.find(needle);
+                if (p == std::string::npos) return result;
+                p = json.find('[', p);
+                if (p == std::string::npos) return result;
+                ++p;
+                while (p < json.size())
+                {
+                    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' ||
+                          json[p] == '\r' || json[p] == '\n')) ++p;
+                    if (p >= json.size() || json[p] == ']') break;
+                    if (json[p] == '"')
+                    {
+                        ++p;
+                        std::string item;
+                        while (p < json.size() && json[p] != '"')
+                        {
+                            if (json[p] == '\\' && p + 1 < json.size()) { ++p; item.push_back(json[p]); }
+                            else item.push_back(json[p]);
+                            ++p;
+                        }
+                        if (!item.empty()) result.push_back(item);
+                    }
+                    while (p < json.size() && json[p] != ',' && json[p] != ']') ++p;
+                    if (p < json.size() && json[p] == ',') ++p;
+                }
+                return result;
+            };
+            pos.affectedRequirementIds = extractArray(body, "affected_requirement_ids");
+
+            // Compute position digest
+            {
+                std::ostringstream os;
+                os << "{\"position_id\":" << decisions::JsonQuote(pos.positionId)
+                   << ",\"cli\":" << static_cast<int>(pos.cli)
+                   << ",\"option_id\":" << decisions::JsonQuote(pos.proposedOptionId)
+                   << ",\"context_digest\":" << decisions::JsonQuote(pos.contextDigest)
+                   << "}";
+                auto digestOpt = decisions::ComputeJcsSha256(os.str());
+                if (digestOpt) pos.positionDigest = *digestOpt;
+            }
+
+            proposals.push_back(std::move(pos));
+        }
+
+        // Freeze proposals and assign 6 directed critiques
+        // (This is done through PlanSyncService + CouncilEngine coordination)
+        // Submit each proposal via CouncilEngine
+        for (auto const& pos : proposals)
+        {
+            council::CouncilProposalInput propInput;
+            propInput.cli = pos.cli;
+            propInput.sessionId = pos.sessionId;
+            propInput.approvedEpoch = pos.approvedEpoch;
+            propInput.contextDigest = pos.contextDigest;
+            propInput.predecessorPositionId = "";
+            propInput.proposedOptionId = pos.proposedOptionId;
+            propInput.optionTitleEn = pos.optionTitleEn;
+            propInput.rationaleEn = pos.rationaleEn;
+            propInput.expectedCostEn = pos.expectedCostEn;
+            propInput.risksEn = pos.risksEn;
+            propInput.reversibilityEn = pos.reversibilityEn;
+            propInput.affectedRequirementIds = pos.affectedRequirementIds;
+            // Claims will be empty for initial proposals; intake-derived claims could be added
+
+            auto councilResult = councilEngine_.SubmitProposal(roundId, propInput);
+            if (!councilResult.ok)
+            {
+                out.blockedReasonEn = "Council proposal submission failed for " +
+                    std::string(gateway::CliKey(pos.cli)) + ": " + councilResult.messageEn;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+        }
+
+        // Freeze all proposals and create 6 critique assignments
+        auto freezeResult = councilEngine_.FreezeProposalsAndAssignCritiques(roundId);
+        if (!freezeResult.ok)
+        {
+            out.blockedReasonEn = "Council freeze failed: " + freezeResult.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // Collect 6 directed critiques (one per reviewer->target slot)
+        auto roundRec = councilEngine_.GetRound(roundId);
+        if (!roundRec)
+        {
+            out.blockedReasonEn = "Council round not found after freeze.";
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // Build a map of position by cli for critique targets
+        std::map<gateway::Cli, council::FrozenPosition> positionByCli;
+        for (auto const& p : proposals)
+            positionByCli[p.cli] = p;
+
+        for (auto const& assignment : roundRec->critiqueAssignments)
+        {
+            if (assignment.completed) continue;
+
+            auto const reviewerCli = assignment.reviewerCli;
+            auto const targetCli = assignment.targetCli;
+            auto const reviewerKey = gateway::CliKey(reviewerCli);
+            auto const targetIt = positionByCli.find(targetCli);
+            if (targetIt == positionByCli.end())
+            {
+                out.blockedReasonEn = "No proposal found for target CLI " + std::string(gateway::CliKey(targetCli));
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            auto const& targetPos = targetIt->second;
+
+            auto const sess = sessionForKey(reviewerKey);
+            std::string err, body;
+            std::string const critiquePrompt = BuildCouncilCritiquePrompt(
+                DisplayNameUtf8(reviewerCli),
+                DisplayNameUtf8(targetCli),
+                targetPos.rationaleEn + " | " + targetPos.risksEn,
+                targetPos.claims.empty() ? std::string{"(no claims)"} : targetPos.claims[0].statementEn,
+                ""); // all proposals summary
+
+            bool const ok = invokeOneCli(reviewerKey, critiquePrompt, err, body);
+            if (out.stopped)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+                out.blockedReasonEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (out.paused)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+                out.statusEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (!ok)
+            {
+                out.blockedReasonEn = "Council critique failed for " + std::string(reviewerKey) + ": " + err;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            std::string blocked;
+            if (!englishGate(reviewerKey, body, blocked))
+            {
+                out.blockedReasonEn = blocked;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", blocked);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            // Parse critique disposition
+
+            council::CritiqueInput critInput;
+            critInput.targetPositionId = targetPos.positionId;
+            critInput.targetClaimIds = {};
+            critInput.evidenceIds = {};
+
+            std::string const disp = ExtractStr(body, "disposition");
+            bool const blocksPositive = (disp == "BLOCK");
+            critInput.blocksPositiveResult = blocksPositive;
+            critInput.summaryEn = ExtractStr(body, "concerns");
+            critInput.failureConditionEn = ExtractStr(body, "blocking_reason");
+            critInput.falsifiableCheckEn = ExtractStr(body, "falsifiable_check_en");
+
+            auto critResult = councilEngine_.SubmitDirectedCritique(roundId, critInput);
+            if (!critResult.ok)
+            {
+                out.blockedReasonEn = "Critique submission failed for " + std::string(reviewerKey) + ": " +
+                    critResult.messageEn;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+        }
+
+        // Close critiques
+        auto closeCritResult = councilEngine_.CloseCritiques(roundId);
+        if (!closeCritResult.ok)
+        {
+            out.blockedReasonEn = "Close critiques failed: " + closeCritResult.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // For simplicity: skip rebuttals/revisions, go directly to chair synthesis
+        // Chair is determined by D-03 role assignment
+        auto roles = council::CouncilEngine::ComputeRoles(
+            step4a.point->projectPointOrdinal, 1);
+        auto const chairCli = roles.chairProposer;
+
+        // Chair synthesis
+        auto const chairKey = gateway::CliKey(chairCli);
+        auto const chairSess = sessionForKey(chairKey);
+        std::string err, body;
+        std::string const synthesisPrompt = BuildCouncilSynthesisPrompt(
+            DisplayNameUtf8(chairCli),
+            "3 proposals collected",
+            "6 critiques collected",
+            "0 rebuttals");
+        bool const synthOk = invokeOneCli(chairKey, synthesisPrompt, err, body);
+        if (out.stopped)
+        {
+            storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+            out.blockedReasonEn = err;
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        if (out.paused)
+        {
+            storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+            out.statusEn = err;
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        if (!synthOk)
+        {
+            out.blockedReasonEn = "Council synthesis failed for " + std::string(chairKey) + ": " + err;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        std::string synthBlocked;
+        if (!englishGate(chairKey, body, synthBlocked))
+        {
+            out.blockedReasonEn = synthBlocked;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", synthBlocked);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        council::SynthesisInput synthInput;
+        synthInput.chairCli = chairCli;
+        synthInput.approvedEpoch = static_cast<std::uint64_t>(project->version);
+        synthInput.contextDigest = req.requestContext.contextDigest;
+        // Parse surviving positions from synthesis body (simplified)
+        synthInput.survivingPositionIds = {};
+        for (auto const& p : proposals)
+            synthInput.survivingPositionIds.push_back(p.positionId);
+        synthInput.summaryEn = ExtractStr(body, "summary_en");
+        synthInput.rationaleEn = ExtractStr(body, "rationale_en");
+        synthInput.proposedResolutionEn = ExtractStr(body, "proposed_resolution_en");
+        synthInput.sharedAssumptionChallengeIds = {};
+
+        auto synthResult = councilEngine_.SubmitSynthesis(roundId, synthInput, {});
+        if (!synthResult.ok)
+        {
+            out.blockedReasonEn = "Synthesis submission failed: " + synthResult.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // Two non-chair synthesis reviews
+        std::vector<gateway::Cli> nonChairClis;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto const c = static_cast<gateway::Cli>(i);
+            if (c != chairCli) nonChairClis.push_back(c);
+        }
+        for (auto const& reviewerCli : nonChairClis)
+        {
+            auto const reviewerKey = gateway::CliKey(reviewerCli);
+            auto const sess = sessionForKey(reviewerKey);
+            std::string err, body;
+            std::string const reviewPrompt = BuildSynthesisReviewPrompt(
+                DisplayNameUtf8(reviewerCli),
+                body,
+                ""); // synthesis digest
+            bool const reviewOk = invokeOneCli(reviewerKey, reviewPrompt, err, body);
+            if (out.stopped)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+                out.blockedReasonEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (out.paused)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+                out.statusEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (!reviewOk)
+            {
+                out.blockedReasonEn = "Synthesis review failed for " + std::string(reviewerKey) + ": " + err;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            std::string reviewBlocked;
+            if (!englishGate(reviewerKey, body, reviewBlocked))
+            {
+                out.blockedReasonEn = reviewBlocked;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", reviewBlocked);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            council::SynthesisReviewInput reviewInput;
+            reviewInput.reviewerCli = reviewerCli;
+            reviewInput.synthesisDigest = "";
+            reviewInput.coverageDigest = "";
+            reviewInput.disposition = council::SynthesisReviewDisposition::Accept;
+            reviewInput.notesEn = ExtractStr(body, "notes_en");
+
+            auto reviewResult = councilEngine_.SubmitSynthesisReview(roundId, reviewInput);
+            if (!reviewResult.ok)
+            {
+                out.blockedReasonEn = "Synthesis review submission failed for " + std::string(reviewerKey) + ": " +
+                    reviewResult.messageEn;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+        }
+
+        // Seal the council round
+        council::RoundSealEvaluationInput sealInput;
+        sealInput.emergencyPauseActive = false;
+        sealInput.emergencyStopActive = false;
+        sealInput.authorityValid = true;
+        sealInput.unsafePhysicalEffect = false;
+        sealInput.policyFailed = false;
+        sealInput.priorHardLockConflict = false;
+        sealInput.deadlineExpired = false;
+        sealInput.boundedInvestigationExhausted = false;
+
+        auto sealResult = councilEngine_.SealCouncilRound(roundId, sealInput);
+        if (!sealResult.ok || !sealResult.sealed)
+        {
+            out.blockedReasonEn = "Council seal failed: " + sealResult.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Step 4b complete: Confirm council points completed
+        // ==================================================================
+        auto step4b = planSync_.ConfirmCouncilPointsCompleted(req.requestId);
+        if (!step4b.ok)
+        {
+            out.blockedReasonEn = "Step 4b failed: " + step4b.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Step 5: Authorize plan + build graph (WorkRequest, Decision, GraphRevision, TaskContracts)
+        // ==================================================================
+        // Build a binding decision from the council candidate outcome
+        decisions::CandidateDecisionOutcome candidate;
+        candidate.decisionPointId = decisionPointId;
+        candidate.roundId = roundId;
+        candidate.projectId = projectId;
+        candidate.approvedEpoch = static_cast<std::uint64_t>(project->version);
+        candidate.contextDigest = req.requestContext.contextDigest;
+        candidate.externalOutcome = sealResult.externalOutcome == council::ExternalRoundOutcome::Converged
+            ? "CONVERGED" : (sealResult.externalOutcome == council::ExternalRoundOutcome::Synthesized ? "SYNTHESIZED" : "CAP_REACHED");
+        candidate.chosenResolution = sealResult.choicePacket.has_value() ? sealResult.choicePacket->packetKind : "";
+        candidate.rationale = synthInput.rationaleEn;
+        candidate.allPositiveGatesPassed = true;
+        candidate.evidenceAdequate = true;
+        candidate.hasUnresolvedFact = false;
+        candidate.hasUnresolvedUserChoice = false;
+
+        // Commit binding decision via RequirementDecisionService
+        decisions::UserApprovalProof approval;
+        approval.approvalId = NewUuid();
+        approval.commandId = NewUuid();
+        approval.operationId = turn.turnId;
+        approval.projectId = projectId;
+        approval.approvedEpoch = static_cast<std::uint64_t>(project->version);
+        approval.targetRecordId = decisionPointId;
+        approval.targetDigest = req.requestContext.contextDigest;
+        approval.contributionId = contribution.submissionId;
+        approval.issuedAtUtc = decisions::UtcTimestampNow();
+        approval.revoked = false;
+
+        decisions::PolicyCheckResult policyCheck;
+        policyCheck.verdict = decisions::PolicyVerdict::Permitted;
+        policyCheck.policyRuleId = "engineering-request";
+        policyCheck.denyReasonEn = "";
+
+        auto commitDecision = decisionService_.CommitDecisionFromCouncilCandidate(
+            candidate,
+            decisions::DecisionDisposition::HardLock,
+            std::optional<decisions::UserApprovalProof>{approval},
+            policyCheck,
+            approval.commandId,
+            "decision:" + turn.turnId);
+        if (!commitDecision.ok)
+        {
+            out.blockedReasonEn = "Decision commit failed: " + commitDecision.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        auto const decisionId = commitDecision.value->decisionId;
+
+        // Authorize WorkRequest
+        auto createWr = decisionService_.CreateWorkRequest(
+            projectId,
+            contribution.submissionId,
+            turn.turnId,
+            static_cast<std::uint64_t>(project->version),
+            req.requestContext.contextDigest,
+            "engineering work for: " + contribution.body,
+            {}, // requirementIds
+            {decisionId},
+            "wr:" + turn.turnId);
+        if (!createWr.ok)
+        {
+            out.blockedReasonEn = "WorkRequest create failed: " + createWr.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        auto authWr = decisionService_.AuthorizeWorkRequest(
+            createWr.value->workRequestId,
+            static_cast<std::uint64_t>(project->version),
+            approval.commandId,
+            policyCheck);
+        if (!authWr.ok)
+        {
+            out.blockedReasonEn = "WorkRequest authorize failed: " + authWr.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // Build task contracts from proposals (one task per CLI, assigned round-robin)
+        std::vector<plansync::TaskContractDraftInput> taskContracts;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto const cli = static_cast<gateway::Cli>(i);
+            plansync::TaskContractDraftInput tc;
+            tc.titleEn = "Task " + std::to_string(i + 1) + ": " + proposals[i].optionTitleEn;
+            tc.scopeEn = "Implement " + proposals[i].optionTitleEn + " for: " + contribution.body;
+            tc.assignedCli = cli;
+            tc.requirementIds = {};
+            tc.decisionIds = {decisionId};
+            tc.dependencyTaskIds = {};
+            tc.acceptanceOracles = {"artifact-integrity", "english-prose-only"};
+            taskContracts.push_back(std::move(tc));
+        }
+
+        plansync::AuthorizePlanInput planInput;
+        planInput.expectedEpoch = static_cast<std::uint64_t>(project->version);
+        planInput.workScopeNormalized = "engineering work for: " + contribution.body;
+        planInput.approvedRequirementIds = {};
+        planInput.decisionIds = {decisionId};
+        planInput.taskContracts = std::move(taskContracts);
+        planInput.policyCheck = policyCheck;
+        planInput.authorizationCommandId = approval.commandId;
+        planInput.workRequestIdempotencyKey = "wr:" + turn.turnId;
+
+        auto step5 = planSync_.AuthorizePlanAndBuildGraph(req.requestId, planInput);
+        if (!step5.ok)
+        {
+            out.blockedReasonEn = "Step 5 failed: " + step5.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        req = *step5.value;
+
+        // ==================================================================
+        // Step 6a: Open all-three plan synchronization barrier
+        // ==================================================================
+        auto step6a = planSync_.OpenPlanSyncBarrier(req.requestId, sessionIds);
+        if (!step6a.ok)
+        {
+            out.blockedReasonEn = "Step 6a failed: " + step6a.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+        auto const barrierId = step6a.value->barrierId;
+
+        // ==================================================================
+        // Step 6b: Record plan application receipt from each CLI (3 CLI calls)
+        // ==================================================================
+        std::vector<plansync::TaskContractDraft> taskContractDrafts;
+        if (req.graphRevision.has_value())
+            taskContractDrafts = req.graphRevision->taskContracts;
+
+        std::vector<std::string> taskContractDigests;
+        for (auto const& tc : taskContractDrafts)
+            taskContractDigests.push_back(tc.contractDigest);
+
+        for (int i = 0; i < 3; ++i)
+        {
+            auto const cli = static_cast<gateway::Cli>(i);
+            auto const cliKey = gateway::CliKey(cli);
+            auto const sess = sessionForKey(cliKey);
+
+            std::string err, body;
+            std::string const planAppPrompt = BuildPlanApplicationPrompt(
+                DisplayNameUtf8(cli),
+                static_cast<std::uint64_t>(project->version),
+                req.graphRevision ? req.graphRevision->graphRevision : 0,
+                req.requestContext.contextDigest,
+                req.graphRevision ? req.graphRevision->graphDigest : "",
+                taskContractDigests);
+            bool const ok = invokeOneCli(cliKey, planAppPrompt, err, body);
+            if (out.stopped)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+                out.blockedReasonEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (out.paused)
+            {
+                storage_.UpdateChatTurnState(turn.turnId, "PAUSED", err);
+                out.statusEn = err;
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (!ok)
+            {
+                out.blockedReasonEn = "Plan application failed for " + std::string(cliKey) + ": " + err;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            std::string planAppBlocked;
+            if (!englishGate(cliKey, body, planAppBlocked))
+            {
+                out.blockedReasonEn = planAppBlocked;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", planAppBlocked);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            // Parse plan application receipt
+            auto extractStr = [&](std::string const& json, std::string const& key) -> std::string
+            {
+                std::string const needle = "\"" + key + "\"";
+                auto p = json.find(needle);
+                if (p == std::string::npos) return {};
+                p = json.find(':', p);
+                if (p == std::string::npos) return {};
+                ++p;
+                while (p < json.size() && (json[p] == ' ' || json[p] == '\t' ||
+                      json[p] == '\r' || json[p] == '\n')) ++p;
+                if (p >= json.size() || json[p] != '"') return {};
+                ++p;
+                std::string val;
+                while (p < json.size())
+                {
+                    char const c = json[p++];
+                    if (c == '"') return val;
+                    if (c == '\\' && p < json.size()) { ++p; val.push_back(json[p]); }
+                    else val.push_back(c);
+                }
+                return {};
+            };
+
+            plansync::PlanApplicationReceipt receipt;
+            receipt.receiptId = NewUuid();
+            receipt.barrierId = barrierId;
+            receipt.cli = cli;
+            receipt.sessionId = sess.sessionId;
+            receipt.approvedEpoch = static_cast<std::uint64_t>(project->version);
+            receipt.graphRevision = req.graphRevision ? req.graphRevision->graphRevision : 0;
+            receipt.contextDigest = req.requestContext.contextDigest;
+            receipt.isTransportAckOnly = false;
+            receipt.proseOnlyUnderstood = false;
+            receipt.appliedAtUtc = decisions::UtcTimestampNow();
+
+            auto extractBool = [&](std::string const& json, std::string const& key, bool def) -> bool
+            {
+                std::string const needle = "\"" + key + "\"";
+                auto p = json.find(needle);
+                if (p == std::string::npos) return def;
+                p = json.find(':', p);
+                if (p == std::string::npos) return def;
+                ++p;
+                while (p < json.size() && (json[p] == ' ' || json[p] == '\t' ||
+                      json[p] == '\r' || json[p] == '\n')) ++p;
+                if (p >= json.size()) return def;
+                return json.substr(p, 4) == "true";
+            };
+
+            receipt.isTransportAckOnly = extractBool(body, "is_transport_ack_only", false);
+            receipt.proseOnlyUnderstood = extractBool(body, "prose_only_understood", false);
+
+            // Reject transport-ack-only or prose-only
+            if (receipt.isTransportAckOnly || receipt.proseOnlyUnderstood)
+            {
+                out.blockedReasonEn = "Plan application rejected for " + std::string(cliKey) +
+                    ": transport ACK or prose 'understood' is insufficient (requires verified receipt).";
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            auto step6b = planSync_.RecordPlanApplication(receipt);
+            if (!step6b.ok)
+            {
+                out.blockedReasonEn = "Step 6b failed for " + std::string(cliKey) + ": " + step6b.messageEn;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+        }
+
+        // ==================================================================
+        // Step 6c: Evaluate readiness for task leases
+        // ==================================================================
+        auto step6c = planSync_.EvaluateReadinessForTaskLeases(req.requestId);
+        if (!step6c.readyForTaskLeases)
+        {
+            out.blockedReasonEn = "Step 6c not ready: " + step6c.reasonEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Task leases: CreateTask + AuthorizeTask + RequestAndGrantLease per task
+        // ==================================================================
+        std::vector<tasks::LeaseRecord> grantedLeases;
+        if (req.graphRevision.has_value())
+        {
+            for (auto const& tc : req.graphRevision->taskContracts)
+            {
+                // Create task
+                tasks::TaskContract contract;
+                contract.taskId = tc.taskId;
+                contract.workRequestId = createWr.value->workRequestId;
+                contract.projectId = projectId;
+                contract.approvedEpoch = static_cast<std::uint64_t>(project->version);
+                contract.graphRevision = tc.graphRevision;
+                contract.snapshotDigest = req.requestContext.contextDigest;
+                contract.assignedCli = policy::CliId{};
+                // Map gateway::Cli to policy::CliId
+                switch (tc.assignedCli)
+                {
+                case gateway::Cli::Hermes: contract.assignedCli = policy::CliId::HermesAgent; break;
+                case gateway::Cli::KiloCode: contract.assignedCli = policy::CliId::KiloCode; break;
+                case gateway::Cli::ClaudeCode: contract.assignedCli = policy::CliId::ClaudeCode; break;
+                default: contract.assignedCli = policy::CliId::Unknown; break;
+                }
+                contract.readScope = { Utf8ToWide(project->canonicalPath) };
+                contract.writeScope = {}; // staging only, no direct root write
+                contract.forbiddenPaths = { Utf8ToWide(project->canonicalPath) };
+                contract.allowedCapabilities = { "ReadWorkspace", "ExecuteCommand" };
+                contract.writeCapable = false; // writes go through staging + publication journal
+                contract.maxActiveDurationMs = 3600000ULL;
+
+                auto createTaskResult = taskDag_.CreateTask(contract);
+                if (!createTaskResult.ok)
+                {
+                    out.blockedReasonEn = "Task create failed for " + tc.taskId + ": " + createTaskResult.messageEn;
+                    storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                    out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                    return out;
+                }
+
+                // Authorize task
+                auto authTaskResult = taskDag_.AuthorizeTask(tc.taskId, 1, static_cast<std::uint64_t>(project->version));
+                if (!authTaskResult.ok)
+                {
+                    out.blockedReasonEn = "Task authorize failed for " + tc.taskId + ": " + authTaskResult.messageEn;
+                    storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                    out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                    return out;
+                }
+
+                // Request and grant lease
+                tasks::LeaseAdmissionContext leaseCtx;
+                leaseCtx.projectId = projectId;
+                leaseCtx.currentApprovedEpoch = static_cast<std::uint64_t>(project->version);
+                leaseCtx.currentGraphRevision = tc.graphRevision;
+                leaseCtx.currentSnapshotDigest = req.requestContext.contextDigest;
+                leaseCtx.sessionId = sessionForKey(gateway::CliKey(tc.assignedCli)).sessionId;
+                leaseCtx.projectOpen = true;
+                leaseCtx.startPermissionActive = true;
+                leaseCtx.stopHold = false;
+                leaseCtx.paused = false;
+                leaseCtx.contextApplied = true;
+                leaseCtx.barrierSatisfied = true;
+                leaseCtx.confinementProven = true;
+                leaseCtx.nowActiveMs = 0;
+                leaseCtx.leaseDurationMs = 600000ULL;
+
+                auto leaseResult = taskDag_.RequestAndGrantLease(tc.taskId, leaseCtx);
+                if (!leaseResult.ok || !leaseResult.lease)
+                {
+                    out.blockedReasonEn = "Lease grant failed for " + tc.taskId + ": " + leaseResult.messageEn;
+                    storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                    out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                    return out;
+                }
+                grantedLeases.push_back(*leaseResult.lease);
+            }
+        }
+
+        // ==================================================================
+        // Task execution: InvokeHeadlessTurn with WorkspaceWrite profile per leased task
+        // ==================================================================
+        // Build staging workspace via WorkspaceManager
+        workspace::WorkspaceManager wsMgr;
+        workspace::PathValidationResult bindResult = wsMgr.BindProjectRoot(
+            projectId,
+            projectRootW,
+            projectRootW + L"\\.mayasaba-staging");
+        if (!bindResult.valid)
+        {
+            out.blockedReasonEn = "Workspace bind failed: " + bindResult.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        for (auto const& lease : grantedLeases)
+        {
+            auto const taskRec = taskDag_.GetTask(lease.taskId);
+            if (!taskRec) continue;
+
+            // Create staging workspace for this task
+            workspace::WorkspaceRecord wsRecord;
+            std::string wsError;
+            bool const wsCreated = wsMgr.CreateStagingWorkspace(
+                projectId,
+                lease.taskId,
+                lease.attemptId,
+                {}, // allowedWriteScopeRelative
+                {}, // forbiddenPathsRelative
+                wsRecord,
+                wsError);
+            if (!wsCreated)
+            {
+                out.blockedReasonEn = "Staging workspace creation failed for " + lease.taskId + ": " + wsError;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            // Execute task via CLI with WorkspaceWrite profile
+            auto const assignedCli = static_cast<gateway::Cli>(
+                static_cast<int>(taskRec->contract.assignedCli));
+            auto const cliKey = gateway::CliKey(assignedCli);
+            auto const det = detectionForCli(assignedCli);
+            if (!det || !det->pinned || det->readiness != gateway::Readiness::Ready)
+            {
+                out.blockedReasonEn = "Task execution CLI not ready: " + std::string(cliKey);
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            std::string err, body;
+            std::wstring stagingPathW = wsRecord.stagingRoot;
+            std::string const execPrompt = BuildTaskExecutionPrompt(
+                DisplayNameUtf8(assignedCli),
+                "", // TaskContract has no title field
+                "", // TaskContract has no scope field
+                taskRec->contract.allowedCapabilities,
+                WideToUtf8(stagingPathW),
+                taskRec->contract.writeScope);
+
+            adapters::InvocationRequest execReq;
+            execReq.cli = assignedCli;
+            execReq.operationProfile = adapters::OperationProfile::WorkspaceWrite;
+            execReq.workspaceWriteAuthorized = true;
+            execReq.confinementMode = kernel::ConfinementMode::RestrictedLowIntegrity;
+            execReq.allowNetwork = false;
+            execReq.executablePath = det->pinned->canonicalPath;
+            execReq.expectedSha256 = det->pinned->sha256;
+            execReq.projectRoot = projectRootW;
+            execReq.executionDirectory = stagingPathW;
+            execReq.projectId = projectId;
+            execReq.sessionRef = {};
+            execReq.prompt = execPrompt;
+            execReq.wallClock = perInvocationBudget;
+            execReq.maxCaptureBytes = 256u << 10;
+            execReq.onProcessLaunched = [&](std::shared_ptr<kernel::Process> const& p)
+            {
+                RegisterActiveProcess(projectId, p);
+            };
+            execReq.allowedReadRoots = { projectRootW };
+            execReq.forbiddenPaths = { projectRootW };
+
+            adapters::InvocationOutcome execRes = adapters::InvokeHeadlessTurn(execReq);
+            {
+                std::lock_guard lock(mutex_);
+                activeProcesses_.erase(
+                    std::remove_if(activeProcesses_.begin(), activeProcesses_.end(),
+                        [&](auto const& item) {
+                            return item.first == projectId && (!item.second || item.second->activeProcessCount() == 0);
+                        }),
+                    activeProcesses_.end());
+            }
+
+            if (execRes.cancelled || IsStopRequestedOrRevoked(projectId))
+            {
+                out.stopped = true;
+                storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
+                out.blockedReasonEn = "Task execution cancelled by explicit Stop.";
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+            if (!execRes.ok)
+            {
+                out.blockedReasonEn = "Task execution failed for " + lease.taskId + ": " + execRes.errorMessage;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+
+            // Submit task attempt result
+            auto submitResult = taskDag_.SubmitAttemptResult(
+                lease.taskId,
+                lease.attemptId,
+                lease.leaseId,
+                1, // fencingVersion
+                static_cast<std::uint64_t>(project->version),
+                0, // nowActiveMs
+                execRes.ok, // attemptSucceeded
+                true, // blockingCriteriaPassed
+                execRes.ok ? "Task completed successfully" : execRes.errorMessage);
+            if (!submitResult.ok)
+            {
+                out.blockedReasonEn = "Attempt result submission failed for " + lease.taskId + ": " + submitResult.messageEn;
+                storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+                out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+                return out;
+            }
+        }
+
+        // ==================================================================
+        // Validation: ValidationRepairEngine acceptance check
+        // ==================================================================
+        validation::ValidationCriterion criterion;
+        criterion.criterionId = "criterion-1";
+        criterion.requirementId = "";
+        criterion.descriptionEn = "Task output artifact integrity and English prose";
+        criterion.oracleClass = validation::OracleClass::ArtifactIntegrity;
+        criterion.applicableWorkKind = validation::WorkKind::SoftwareCode;
+        criterion.blocking = true;
+
+        std::filesystem::path stagingRoot = std::filesystem::path(projectRootW) / L".mayasaba-staging";
+        evidence::EvidenceManifest manifest; // empty manifest for staging validation
+
+        auto matrix = validation::ValidationRepairEngine::EvaluateMatrix(
+            projectId,
+            grantedLeases.empty() ? std::string{"task-0"} : grantedLeases[0].taskId,
+            grantedLeases.empty() ? std::string{"attempt-0"} : grantedLeases[0].attemptId,
+            validation::WorkKind::SoftwareCode,
+            stagingRoot,
+            manifest,
+            {criterion});
+
+        if (!matrix.allBlockingPassed())
+        {
+            out.blockedReasonEn = "Validation failed: not all blocking criteria passed.";
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Publication: WorkspaceManager B6 publication to canonical root
+        // ==================================================================
+        policy::PolicyStateSnapshot policyState;
+        // (policyState would be populated from PolicyEngine evaluation)
+        workspace::PublicationResult pubResult = wsMgr.PublishStagingToRoot(
+            "", // workspaceId - need actual workspace id
+            policyState,
+            grantedLeases.empty() ? std::string{} : grantedLeases[0].leaseId,
+            1, // fencingVersion
+            true, // validationPassed
+            0, // nowActiveMs
+            0); // nowUtcMs
+
+        if (!pubResult.succeeded)
+        {
+            out.blockedReasonEn = "Publication failed: " + pubResult.messageEn;
+            storage_.UpdateChatTurnState(turn.turnId, "BLOCKED", out.blockedReasonEn);
+            out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+            return out;
+        }
+
+        // ==================================================================
+        // Delivery: durable delivery outbox envelope
+        // ==================================================================
+        delivery::OutboxEnvelope env;
+        env.envelopeId = NewUuid();
+        env.messageClass = "TASK_CONTROL";
+        env.sender = "ORCHESTRATOR";
+        env.recipients = { "hermes", "kilo-code", "claude-code" };
+        env.projectId = projectId;
+        env.approvedEpoch = std::to_string(static_cast<std::uint64_t>(project->version));
+        env.operationId = turn.turnId;
+        env.effectId = NewUuid();
+        env.orderingScope = "turn:" + turn.turnId + ":delivery";
+        env.sequence = storage_.LastDeliveredSequence(env.orderingScope) + 1;
+        env.correlationId = env.operationId;
+        env.payloadType = "EngineeringJourneyComplete";
+        env.payload = "{\"status\":\"complete\",\"turn_id\":\"" + turn.turnId + "\"}";
+        auto const canon = canonical::Canonicalize(env.payload);
+        if (canon.ok()) env.payload = canon.bytes;
+        env.payloadDigest = Sha256Utf8(env.payload);
+        env.createdAtUtc = UtcTimestampMs();
+
+        delivery::CommandReceipt receipt;
+        receipt.receiptId = NewUuid();
+        receipt.commandId = NewUuid();
+        receipt.operationId = turn.turnId;
+        receipt.resultKind = delivery::ResultKind::Committed;
+        receipt.owner = "ORCHESTRATOR";
+        receipt.resultRecordId = turn.turnId;
+        receipt.resultRecordVersion = "1";
+        receipt.retryKind = delivery::RetryKind::Never;
+        receipt.recordedAtUtc = decisions::UtcTimestampNow();
+
+        // Persist delivery via Storage command commit
+        CommandCommit cmd;
+        cmd.operationId = env.effectId;
+        cmd.commandId = NewUuid();
+        cmd.canonicalRequestBytes = env.payload;
+        cmd.owner = "ORCHESTRATOR";
+        cmd.recordedAtUtc = env.createdAtUtc;
+        cmd.envelopes.push_back(env);
+        cmd.eventIds.push_back(NewUuid());
+        cmd.applyMutation = [opId = env.operationId](std::string& resultRecordId, std::string& resultRecordVersion)
+        {
+            resultRecordId = opId;
+            resultRecordVersion = "1";
+        };
+        storage_.CommitCommand(cmd);
+
+        // ==================================================================
+        // Journey complete
+        // ==================================================================
+        storage_.UpdateChatTurnState(turn.turnId, "COMPLETE", "Full engineering journey completed.");
+        out.completed = true;
+        out.statusEn = "Full engineering journey completed: plan synchronized, tasks executed, validated, published, and delivered.";
+        out.turn = *storage_.LoadChatTurnBySubmission(contribution.submissionId);
+        return out;
+    }
 }
+

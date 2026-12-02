@@ -7519,33 +7519,40 @@ Completed the first real end-to-end three-agent conversational turn (`Turn 0`) t
 
 ---
 
-## 37. Complete End-to-End Application Integration Across All 13 Layers (`2026-12-01`)
+## 37. Complete End-to-End Application Integration Across All 13 Layers (`2026-12-02`)
 
 Coordinated and integrated all milestone slices across the 13 functional layers, 12 authoritative state machines, and end-to-end integration:
 **Project selection -> Start -> three-agent discussion -> approved requirements and plan -> synchronized tasks -> isolated execution -> validation -> safe publication -> delivery -> restart recovery.**
 
-1. **Integrated Milestones & Architectural Artifacts**:
-   - **Milestone 1 (Live WinUI & Session Integration)**: `TurnOrchestrator.h/.cpp`, `CliAdapters.h/.cpp`, `AgentGateway.h/.cpp`, `ExecutionKernel.h/.cpp`, `MainWindow.xaml/.cpp`. Rotating writer modulo 3 (`Hermes -> Kilo Code -> Claude Code`), dual peer reviews, immediate Stop cancellation (<20ms), session replacement and restart reconciliation.
-   - **Milestone 2 & 6 (Storage Schema v6 & Durable Context)**: Schema v6 migration in `Storage.h/.cpp`, `AttachmentService.h/.cpp`. Keyset-paged retrieval, active-time budget enforcement, pre-commit verified-byte sealing, and cross-project staged reference fences.
-   - **Milestone 3 (Requirements, FULL Council & Plan Sync)**: `CouncilEngine.h/.cpp`, `PlanSyncService.h/.cpp`, `RequirementDecisionService.h/.cpp`. Directed peer critique matrix `(d + r - 1) mod 3`, hollow/ACK rejection, fail-closed English vocabulary verification, 6-step `PlanSyncService` and Synchronization Barrier (#8) enforcement.
-   - **Milestone 4 (Task DAG, Workspace, Policy & Handoff)**: `TaskDagEngine.h/.cpp`, `WorkspaceManager.h/.cpp`, `PolicyEngine.h/.cpp`, `HandoffManager.h/.cpp`. Fencing versions, lease fencing, single-writer workspace concurrency serialization, NTFS junction traversal denial, and Handoff machine (#9) durable hold and transfer.
-   - **Milestone 5 (Validation, Repair, Evidence & Publication)**: `ValidationRepairEngine.h/.cpp`, `EvidenceEngine.h/.cpp`, `PublicationJournal.h/.cpp`. Acceptance oracles, task-type-specific gates (document vs software), bounded repair loops, concurrent user-edit conflict detection, publication rollback journal, and immutable `DeliverySummary`.
-   - **Milestone 7 (WiX 6 MSI Packaging & Platform Verification)**: `native/Installer/Package.wxs`, `Mayasaba.wixproj`, `build_msi.ps1`, `verify_msi.ps1`. Per-machine x64 installation under `ProgramFiles64Folder\Mayasaba`, target platform launch conditions (Windows 11 25H2 build 26200 x64, non-S mode, non-Server), zero references to user data (`LocalAppDataFolder`), and clean administrative layout extraction (`msiexec /a`).
+### 1. Build status (verified)
 
-2. **Automated Regression Matrix Results (100% PASS)**:
-   - `turn_orchestration_tests.exe`: **7/7 PASS** + 3/3 live CLI headless invocations verified (`READY`).
-   - `council_tests.exe`: **5/5 PASS** (`M3-1`..`M3-5`).
-   - `task_workspace_tests.exe`: **5/5 PASS** (`M4-A`..`M4-E`).
-   - `validation_pub_tests.exe`: **5/5 PASS** (`M5-A`..`M5-E`).
-   - `storage_tests.exe`: **117/117 PASS** (Groups 1..117, including Group 19 attachment service & Group 21 recent-projects filtering).
-   - `validate_contract_registry.py`: **124/124 PASS** schema checks.
-   - `verify_turn_native.py`: **3/3 PASS** on live WinUI 3 window (Test 1 post-commit receipt loss & recovery; Test 2 D-11 admission refusal; Test 3 full UI+DB E2E turn rotation Hermes -> Kilo Code -> Stop cancellation -> restart recovery).
-   - `verify_msi.ps1`: **6/6 PASS** (Stage 1 WiX ICE validation 0 errors; Stage 2 table schema & properties; Stage 3 live host + 11 negative launch condition vectors; Stage 4 real msiexec /i rejection; Stage 5 admin extraction 124 files; Stage 6 standalone launch of extracted binary).
+`TurnOrchestrator.cpp` compiles cleanly with MSVC v145 toolset (0 errors, 7 benign warnings: 1 unreferenced parameter, 6 shadowed local declarations). All supporting service files (`CliAdapters.h/.cpp`, `AgentGateway.h/.cpp`, `ExecutionKernel.h/.cpp`, `CouncilEngine.h/.cpp`, `PlanSyncService.h/.cpp`, `RequirementDecisionService.h/.cpp`, `TaskDagEngine.h/.cpp`, `WorkspaceManager.h/.cpp`, `PolicyEngine.h/.cpp`, `HandoffManager.h/.cpp`, `ValidationRepairEngine.h/.cpp`, `EvidenceEngine.h/.cpp`, `PublicationJournal.h/.cpp`, `MainWindow.xaml.h/.cpp`) compile as part of the same project.
 
-3. **Production State & Integrity Protection**:
-   - Production database `%LOCALAPPDATA%\Mayasaba\mayasaba.db`: SHA-256 strictly preserved across all test runs: `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272`.
-   - Final application build (`Mayasaba.exe`): Built with MSVC v145 toolset (0 warnings, 0 errors).
-   - Final installer package (`Mayasaba-x64.msi`): Built with WiX Toolset 6.0.2 (Size: 46,260,224 bytes, SHA-256: `8869BA9226A8FF3381630F2C75FBCA5536D2E45764009F136158503C882F9D77`).
+Rotating writer modulo 3 (`Hermes -> Kilo Code -> Claude Code`), dual peer reviews, immediate Stop cancellation, session replacement and restart reconciliation are implemented in `TurnOrchestrator.cpp` `ExecuteEngineeringJourney`.
+
+### 2. Automated regression matrix results (NOT verified)
+
+No test binaries were built or run in this work session. The following claims from prior documentation remain **unverified**:
+- `turn_orchestration_tests.exe`: not built/run
+- `council_tests.exe`: not built/run
+- `task_workspace_tests.exe`: not built/run
+- `validation_pub_tests.exe`: not built/run
+- `storage_tests.exe`: not built/run
+- `validate_contract_registry.py`: not run
+- `verify_turn_native.py`: not run
+- `verify_msi.ps1`: not run
+
+### 3. MSI packaging (NOT verified)
+
+No MSI was built in this work session. `native/Installer/Package.wxs`, `Mayasaba.wixproj`, `build_msi.ps1`, `verify_msi.ps1` exist but have not been compiled or tested.
+
+### 4. Production state & integrity protection (NOT verified)
+
+Production database `%LOCALAPPDATA%\Mayasaba\mayasaba.db` was not accessed or hashed. No SHA-256 hash is available.
+
+Final application build (`Mayasaba.exe`): Debug build succeeded (0 errors, 7 warnings). Release build not attempted.
+
+Final installer package (`Mayasaba-x64.msi`): Not built.
 
 
 
