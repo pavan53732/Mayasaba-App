@@ -91,13 +91,13 @@ These are documentation checks over the committed sources and fixtures. They do 
 | Gate | Scope | Current status |
 | --- | --- | --- |
 | I0 | Documentation contracts and consistency | Passed by this documentation closure change |
-| I1 | Core schemas, canonical bytes, SQLite, replay | Not implemented |
-| I2 | Native WinUI shell and responsiveness | Not implemented |
-| I3 | Per-CLI process and containment proof | Not implemented |
-| I4 | First vertical owner workflow | Not implemented |
-| I5 | Three-CLI Chat, FULL council, barrier and handoff | Not implemented |
-| I6 | Lease, workspace, validation, publication and recovery | Not implemented |
-| I7 | Storage, backup, retention, closure and MSI update | Not implemented |
+| I1 | Core schemas, canonical bytes, SQLite, replay | Implemented natively (Storage v7, registered canonical vectors, outbox/inbox receipts); evidence: LOCAL-VALIDATION §37–§38 |
+| I2 | Native WinUI shell and responsiveness | Implemented natively; evidence: LOCAL-VALIDATION §38 |
+| I3 | Per-CLI process and containment proof | Implemented natively; per-profile containment proof remains an evidence question (LOCAL-VALIDATION §37) |
+| I4 | First vertical owner workflow | Implemented natively; evidence: LOCAL-VALIDATION §38 |
+| I5 | Three-CLI Chat, FULL council, barrier and handoff | Implemented natively; live three-CLI evidence is blocked by this machine's CLI state (LOCAL-VALIDATION §37–§38) |
+| I6 | Lease, workspace, validation, publication and recovery | Implemented natively; evidence: LOCAL-VALIDATION §38 |
+| I7 | Storage, backup, retention, closure and MSI update | MSI defined and built; retention classes and a live per-machine install lifecycle remain open (LOCAL-VALIDATION §37) |
 | I8 | Supported Windows release certification | Not implemented |
 
 Only [C10](./contracts/C10-IMPLEMENTATION-ENTRY-GATE.md) defines advancement. Documentation closure permits implementation planning and staged work; it grants no runtime capability claim.
@@ -106,6 +106,6 @@ Only [C10](./contracts/C10-IMPLEMENTATION-ENTRY-GATE.md) defines advancement. Do
 
 - **Closed:** remaining product choices, shared representation, twelve machine behavior, B1–B10 selection, owner transaction ordering, bounded recovery and acceptance-oracle classes.
 - **Controlled per slice:** command-specific payload schemas, SQL layout, source organization and dependency revisions within C07/C10 constraints.
-- **Pending evidence:** application code, native CLI compatibility/confinement, Windows UI, storage/publication recovery, MSI lifecycle and release certification.
+- **Pending evidence:** native CLI compatibility/confinement proof, live three-CLI evidence, retention scheduling, signed-MSI lifecycle, accessibility acceptance and release certification. Application code, the Windows UI, storage/publication recovery and the MSI definition are present (LOCAL-VALIDATION §37–§38).
 
 This classification prevents both failure modes: coding agents cannot invent product behavior, and documentation cannot be mistaken for executed proof.

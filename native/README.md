@@ -4,7 +4,7 @@
 >
 > **2026-10-16 three-screen refinement:** the Welcome, Project selection and Chat screens and their presentation wiring have native implementation and recorded local observations — see [the validation record](LOCAL-VALIDATION.md) for the artifacts, observations and UX-01–UX-32 matrix, including incomplete theme, accessibility, size/DPI and performance checks. The [three-screen guide](../docs/THREE-SCREEN-UX-IMPLEMENTATION.md) defines the required scope; source presence or fixture rendering does not close every criterion. New native units: `Motion.*` (motion and elevation), `RichText.*` (bounded reply renderer), `Timeline.*` (typed projections and the virtualized timeline), `Fixtures.*` (opt-in test fixture harness). `tests/seed_store.*` seeds an isolated store for UI verification and refuses the production store path.
 
-**Implementation status: INCOMPLETE.** This directory contains a **real native C++20 / C++/WinRT / WinUI 3 unpackaged application starting slice**, not a renamed browser preview. Windows App SDK 2.5.1 and Microsoft.Windows.CppWinRT 3.0.260818.1 are pinned in the `.vcxproj`. Initial x64 support targets the previously approved Windows 11 system class. A local Release x64 build and native Welcome/Open Folder launch were verified on 2026-10-14 using VS 18 Enterprise with the v145 toolset. See [local validation](LOCAL-VALIDATION.md) for commands, evidence and outstanding runtime checks. This does not establish full application acceptance.
+**Implementation status: NATIVE SLICE IMPLEMENTED, NOT CERTIFIED.** This directory contains a **real native C++20 / C++/WinRT / WinUI 3 unpackaged application**, not a renamed browser preview. Windows App SDK 2.5.1 and Microsoft.Windows.CppWinRT 3.0.260818.1 are pinned in the `.vcxproj`. Initial x64 support targets the previously approved Windows 11 system class. A local Release x64 build and native Welcome/Open Folder launch were verified on 2026-10-14 using VS 18 Enterprise with the v145 toolset. See [local validation](LOCAL-VALIDATION.md) for commands, evidence and outstanding runtime checks. This does not establish full application acceptance.
 
 ## What's implemented in this slice
 
@@ -22,19 +22,17 @@
 
 `MAYASABA_UI_FIXTURES=mixed` (with an isolated `MAYASABA_STORE_PATH`) renders the reply, running-task, blocked and unknown presentation states so the renderer can be exercised without any agent runtime. The cards carry a visible fixture banner, are inserted above restored history (so in a project with history they sit at the top of the timeline), are never written to the store, and are never read by ordinary startup. A fixture proves the renderer and its controls only; it is not evidence of live agent work.
 
-## Still missing — NOT an end-to-end application
+## Remaining proof obligations
 
-The three-screen UI slice is implemented; the following runtime dependencies are not, so
-the **live three-agent application workflow is blocked**. Nothing in the UI pretends
-otherwise: every dependent surface shows a precise unavailable or waiting state, and the
-fixture harness that exercises reply/work states is opt-in and clearly labelled.
+The native application implements the thirteen layers and the end-to-end workflow (see [LOCAL-VALIDATION.md](LOCAL-VALIDATION.md) §37–§38), but it is not certified. What genuinely remains:
 
-- Native Hermes/Kilo Code/Claude Code session protocol adapters, session admission, applied context, pre-effect confinement proof, persistent CLI supervision, effective descendant/service revocation, automatic project-safe Start/Stop, safe handoff and real controller session evidence. (Agent Gateway detection and `--version` probe execution exist; session adapters and confinement do not).
-- Full approved `SubmitUserContribution` schema/owner/event/outbox/idempotency receipt and complete unknown-commit reconciliation with durable original submission identity. The 2026-10-17 attachment milestone adds native selection, bounded preparation/hash checks, persisted draft/submission attachments and timeline chips; its reported tests do not by themselves establish every draft-protection, authorization or recovery requirement.
-- Three-agent reply orchestration and exact peer reviews, FULL council execution, approved requirement/task/lease machines, independent verification, guarded publication, backup/retention and user-governed MSI activation.
-- Full accessibility/UI Automation acceptance, packaging as a signed MSI, system matrix and all physical Windows tests. A successful compile, when achieved, will still not establish any of these.
-
-**No material CLI work is launched** by this slice. Buttons are intentionally fail-closed because the repository's actual native confinement/adapter proofs have not been implemented.
+- MCF-v2 transport: durable envelope, receipt, retry and dead-letter state exist in `DeliveryContract.*` and `Storage.*`, but no dispatch loop calls `LoadDueMcfOutbox`, so nothing is delivered.
+- A dedicated Context Synchronizer owner: context snapshot/application records and the plan-sync barrier exist in `Storage.*` and `PlanSyncService.*`, but `CreateContextSnapshot`/`UpsertContextApplication` have no product caller.
+- Retention scheduling: the R05 retention classes and the startup/changed-day/80 % evaluation loop are not implemented (declared gaps in the validation record).
+- Pre-effect confinement proof for every admitted execution profile. `execution_tests` exercises AppContainer, RestrictedLowIntegrity and WorkspaceWrite boundaries, but C10 Gate I3 remains an evidence question; a Job Object is lifecycle ownership, not containment.
+- Live three-CLI evidence on this machine: the installed CLIs are in the documented D-11 tie / missing-pin state, and the product truthfully refuses Start instead of fabricating replies.
+- A signed MSI and a live per-machine install/repair/upgrade/uninstall run: these need administrator elevation and a trusted code-signing certificate, which this machine does not provide.
+- Complete accessibility/Narrator acceptance, the supported-Windows system matrix, and I8 release certification.
 
 ## Windows build
 
@@ -44,7 +42,7 @@ On an eligible Windows x64 developer machine, install VS 2022 Desktop developmen
 msbuild native/Mayasaba/Mayasaba.vcxproj /restore /p:Configuration=Release /p:Platform=x64
 ```
 
-The local VS 2022 BuildTools installation has v143 but lacks the Windows/XAML targets. On this machine, use VS 18 Enterprise MSBuild with `/p:PlatformToolset=v145`; this is an explicit build override and leaves the project default at v143. Do not remove `ApplicationType` to bypass missing targets: doing so skips required XAML compilation. Deployment of this unpackaged self-contained app via a user-approved MSI is future work, **not** a completed installer.
+The local VS 2022 BuildTools installation has v143 but lacks the Windows/XAML targets. On this machine, use VS 18 Enterprise MSBuild with `/p:PlatformToolset=v145`; this is an explicit build override and leaves the project default at v143. Do not remove `ApplicationType` to bypass missing targets: doing so skips required XAML compilation. Deployment of this unpackaged self-contained app is packaged by the WiX MSI under `native/Installer` (`Package.wxs`, built as `out/Mayasaba-x64.msi`); a signed release and a live per-machine install remain outstanding.
 
 Verified working invocation on this machine (Git Bash; `MSYS2_ARG_CONV_EXCL='*'` keeps the `/p:` switches intact, and the lowercase `*_proxy` duplicates must be unset because Windows environment keys are case-insensitive and CL.exe then fails with `MSB6001`):
 

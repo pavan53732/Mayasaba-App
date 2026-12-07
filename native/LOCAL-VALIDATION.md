@@ -4,7 +4,7 @@
 
 > **Status: Screen 2 slice ACCEPTED (29/29 applicable PASS, 1 N/A).** Criteria S2-01 through S2-13 and S2-15 through S2-30 for the native Screen 2 project selector slice are verified with native unit tests, contract registry validation, and live WinUI 3 runtime observation under active interaction (including high-DPI scaling and live reduced-motion preference toggling). S2-14 is recorded as NOT_APPLICABLE (2026-10-17) following the approved permanent removal of the Screen 2 pre-binding draft composer. Per repository rules, this certifies the native Screen 2 selector slice; whole-product gating (CLI adapters, council orchestration, MSI packaging) remains separate.
 
-**Scope.** This report covers the native C++20 / C++/WinRT / WinUI 3 starting slice under `native/Mayasaba/` and unit test runner `native/tests/storage_tests.cpp`. It is **not** certification of the complete Mayasaba application: the three CLI adapters, orchestration, work authority, publication, accessibility acceptance and MSI packaging are not implemented, so no whole-product acceptance is claimed anywhere below.
+**Scope.** This report covers the native C++20 / C++/WinRT / WinUI 3 starting slice under `native/Mayasaba/` and unit test runner `native/tests/storage_tests.cpp`. It is **not** certification of the complete Mayasaba application: CLI adapters, orchestration, work authority, publication and MSI packaging now have native implementation (see §37), while accessibility acceptance, live three-CLI evidence and release certification remain incomplete, so no whole-product acceptance is claimed anywhere below.
 
 **Current revision.** `main` plus the native Screen 2 implementation in `MainWindow.xaml`, `MainWindow.xaml.h`, `MainWindow.xaml.cpp`, `Storage.h`, `Storage.cpp`, `ProjectRoot.h`, `ProjectRoot.cpp`, and `storage_tests.cpp`.
 **Current binary.** `native/Mayasaba/bin/x64/Release/Mayasaba.exe`, built 2026-10-26 (0 warnings, 0 errors).
@@ -15,6 +15,8 @@
 ## What is built and what is not (2026-10-22)
 
 This section exists because the acceptance harness reports numbers that are easy to misread. `AGENTS.md` §13 now states the reading rule; this section supplies the facts it points at. It is a survey of `native/Mayasaba/` as it stands, not a run result.
+
+> **Superseded 2026-12-08 (historical snapshot kept).** This survey predates §37–§38. Its claim that eleven layers are absent, that no agent turn exists and that no MSI exists no longer describes the tree: all thirteen layers now have source (layers 3 and 6 partial), the three-agent turn path and the engines it needs exist, and the WiX MSI is defined and built under `native/Installer`. Read §37 for integration evidence and §38 for the executed suites. The Job Object containment limit it states remains true: lifecycle ownership is not an access boundary.
 
 ### What is built
 
@@ -63,7 +65,7 @@ The executable is a real, running application. A person can launch it, pick a fo
 
 **The twelve authoritative state machines are not implemented.** None of project lifecycle, agent session, message delivery, context, task, lease, council round, synchronization barrier, handoff, execution, validation or repair has an implementation. The slice holds durable project and contribution records; it does not run a state machine over them. The I1 slice records the durable facts that Message Delivery (machine #3) will need and adds no state machine of its own; its tables are storage, not a machine, and no transition is evaluated over them.
 
-**No MSI exists.** There is no `.wxs` file anywhere in the repository. There is no installer, no OS/build/edition gate, no upgrade path.
+**No MSI exists** (superseded 2026-12-08: `native/Installer/Package.wxs` defines the WiX MSI with the OS/build/edition gate, and `out/Mayasaba-x64.msi` is built; see §37).
 
 **One of `AGENTS.md` §14's three required prototypes is satisfied; two are not.** Prototype 2 — process launch, cancellation and crash cleanup across an owned process tree — is satisfied by the Local Execution Kernel and its 11-criterion oracle (§28.3). Prototype 1, a responsive Control Room under sustained CLI/event streaming, is **not** demonstrated, because no CLI stream exists. Prototype 3, enforceable workspace access and stale-write rejection for every admitted execution profile, is **not** satisfied and is the gate this slice sits behind: a Job Object owns a process tree's lifecycle and confines nothing that tree reads, writes or sends.
 
