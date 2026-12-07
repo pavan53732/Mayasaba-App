@@ -77,8 +77,27 @@ def wait_for_sql(store_path, query, params, predicate, timeout=45.0, desc="condi
     raise AssertionError(f"Timed out waiting for {desc} (last={last_val})")
 
 
-def wait_and_invoke_button(win, name, timeout=45.0):
+def wait_and_invoke_button(win, name, timeout=45.0, scroll_aid=None):
+    """Wait for a named UIA button and invoke it.
+
+    `scroll_aid` names a scrollable container to step through while waiting.
+    A virtualized timeline realizes only the rows its viewport shows, so an
+    action on a card outside the current window is absent from the UIA tree
+    even though it is rendered and reachable by scrolling (measured: the
+    Resume Work action sits at 40 % after a restart, while the view restores
+    at 0 %). Without the scroll the wait can only report absence.
+    """
     deadline = time.time() + timeout
+    sp = None
+    pct = 0.0
+    if scroll_aid:
+        scroller = H.find_by_aid(win, scroll_aid)
+        if scroller is not None:
+            try:
+                sp = scroller.iface_scroll
+                pct = float(sp.CurrentVerticalScrollPercent)
+            except Exception:
+                sp = None
     while time.time() < deadline:
         obs = H.observe_by_name(win, name, retries=1)
         if obs.is_found and obs.element is not None:
@@ -87,6 +106,12 @@ def wait_and_invoke_button(win, name, timeout=45.0):
                 return
             except Exception:
                 pass
+        if sp is not None:
+            try:
+                pct = min(100.0, pct + 6.0)
+                sp.SetScrollPercent(-1, pct)
+            except Exception:
+                sp = None
         time.sleep(0.35)
     raise AssertionError(f"Timed out finding/invoking UIA button '{name}'")
 
@@ -272,7 +297,7 @@ def run_e2e():
         )
         assert sat_b2, "Fresh Start after restart failed"
 
-        wait_and_invoke_button(win_b2, "Resume Work", timeout=30.0)
+        wait_and_invoke_button(win_b2, "Resume Work", timeout=45.0, scroll_aid="HistoryScroller")
         wait_for_sql(
             store_path,
             "SELECT COUNT(*) FROM workflow_runs WHERE project_id = ? AND phase = 'DELIVERED';",

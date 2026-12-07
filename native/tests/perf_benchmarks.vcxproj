@@ -37,6 +37,8 @@
     <ClCompile Include="perf_benchmarks.cpp" />
     <ClCompile Include="..\Mayasaba\Storage.cpp" />
     <ClCompile Include="..\Mayasaba\ProjectRoot.cpp" />
+    <ClCompile Include="..\Mayasaba\CanonicalJson.cpp" /><ClCompile Include="..\Mayasaba\DeliveryContract.cpp" />
+    <ClCompile Include="..\Mayasaba\Sha256Hex.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

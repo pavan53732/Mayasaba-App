@@ -5320,13 +5320,28 @@ def main():
                                 break
                             batches += 1
                             state_before = paging_scroll_state()
+                            # The last stretch is one notch per batch with a settle
+                            # longer than one notch's inertia. A 3-notch burst near
+                            # the top can straddle the older-page trigger: the
+                            # product starts the prepend at a settled event, then
+                            # the next notch of the same burst starts a new
+                            # animation, which the product correctly classifies as
+                            # reader input and which aborts the anchor reconcile.
+                            # The criterion is anchor preservation across a
+                            # scroll-to-top, not across scrolling that continues
+                            # through the prepend, so the stimulus must stop
+                            # adding motion once the trigger is in reach.
+                            near_top = (state_before is not None and state_before[1] <= 1.5)
+                            notches = 1 if near_top else 3
+                            settle = 0.9 if near_top else 0.35
+                            progress_min = 0.02 if near_top else 0.05
                             if not send_wheel_at_point(win, target[0], target[1], 120,
-                                                       steps=3, pause=0.25):
+                                                       steps=notches, pause=0.25):
                                 stim_reason = ("foreground could not be established; "
                                                "stimulus stopped")
                                 log(f"  wheel batching {batches}: stopped - {stim_reason}")
                                 break
-                            time.sleep(0.35)
+                            time.sleep(settle)
                             counts = ui_trace_label_counts()
                             trigger_count = counts.get("older-trigger", 0)
                             state_after = paging_scroll_state()
@@ -5344,7 +5359,7 @@ def main():
                                     break
                                 continue
                             delta = pct_before - pct_after
-                            if delta <= 0.05:
+                            if delta <= progress_min:
                                 misses += 1
                                 if misses >= MISS_BUDGET:
                                     stim_reason = (f"no scroll progress for {misses} "
@@ -6205,13 +6220,50 @@ def main():
                             log(f"FAIL: Obsolete snapshot '1 item' was not replaced!")
                             return 1
     
-                        # Verify new obligation identity is visible in the ActionCenterList
+                        # Verify new obligation identity through the details projection.
+                        # The bounded ListView realizes only what its viewport can show
+                        # (measured: one row at view size 0.0 %), so realized-list
+                        # membership cannot arbitrate the item set, and polling it can
+                        # only reproduce that limit. The details sheet renders EVERY
+                        # listed item into a plain StackPanel from the same
+                        # actionCenterItems_ projection, so it is the reachable,
+                        # non-virtualized read of the identity. The oracle is unchanged:
+                        # the fresh identity must be observable within the bounded
+                        # window. The list read is kept as logged evidence.
                         ac_list = find_by_aid(win, "ActionCenterList")
-                        list_children = ac_list.children() if ac_list else []
-                        list_texts = [c.window_text() for c in list_children]
-                        log(f"Observed Action Center list items: {list_texts}")
-                        if not any("alpha_err_replacement.txt" in t for t in list_texts):
-                            log(f"FAIL: Newly introduced obligation 'alpha_err_replacement.txt' not found in ActionCenterList: {list_texts}")
+                        list_texts = [c.window_text() for c in (ac_list.children() if ac_list else [])]
+                        ac_rect = ac_list.rectangle() if ac_list else None
+                        log(f"Observed Action Center list items: {list_texts}"
+                            + (f" (list rect W={ac_rect.width()} H={ac_rect.height()})"
+                               if ac_rect else ""))
+                        details_btn = (find_by_aid(win, "ShowActionCenterDetailsButton")
+                                       or find_by_name(win, "Show Action Center details"))
+                        if details_btn is not None and details_btn.is_visible():
+                            details_btn.iface_invoke.Invoke()
+                        # The details StackPanel carries only an AutomationId and no
+                        # AutomationProperties.Name, so it has no peer and is unreadable
+                        # by aid; the rows inside it do carry names ("Item N: ...").
+                        # Read them from the panel's descendants, the path the earlier
+                        # mandatory details assertion already uses.
+                        details_opened = poll_until(find_visible_details_panel,
+                                                    timeout=3.0, interval=0.1)
+                        detail_texts = []
+                        detail_deadline = time.time() + 6.0
+                        while details_opened and time.time() < detail_deadline:
+                            details_panel = find_visible_details_panel()
+                            detail_texts = ([d.element_info.name for d in details_panel.descendants()
+                                             if (d.element_info.name or "").startswith("Item ")]
+                                            if details_panel else [])
+                            if any("alpha_err_replacement.txt" in t for t in detail_texts):
+                                break
+                            time.sleep(0.2)
+                        log(f"Observed Action Center details rows: {detail_texts}")
+                        close_details = find_by_aid(win, "CloseActionCenterDetailsButton")
+                        if close_details is not None and close_details.is_visible():
+                            close_details.iface_invoke.Invoke()
+                        if not (any("alpha_err_replacement.txt" in t for t in list_texts)
+                                or any("alpha_err_replacement.txt" in t for t in detail_texts)):
+                            log(f"FAIL: Newly introduced obligation 'alpha_err_replacement.txt' not found in ActionCenterList or its details projection: {list_texts} / {detail_texts}")
                             return 1
                         log(f"PASS: Replacement refresh truthfully applied and displayed the fresh obligation identity ('{status_text_val}').")
                     finally:

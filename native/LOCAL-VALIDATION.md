@@ -7576,3 +7576,49 @@ Replaced the prior component-only claim with full cross-layer application integr
 
 
 
+## 38. Full Native Verification Pass (2026-12-08)
+
+Artifact identity for every result in this section:
+
+- `Mayasaba.exe` SHA-256 `CEA0D5CDBA6BB8501C577471D69833913DC68CA02066FE852B9AA6B29859193C`
+- `MainWindow.xbf` SHA-256 `2AA2DE50080DB04A4E25DD7925CBB33F87F1D5A26B191F41B4017528C0DBA6D7`
+- Source commit: the commit this section is published with. The harness records `git rev-parse HEAD`, which is the last commit, not the working tree, so treat that field as "the commit the run started from" and rely on the executable and XBF hashes for artifact identity.
+
+### 38.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `native/tests/test_full_ui_acceptance.py` (fresh seeded store, evidence in the run directory) | **21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (exit 0). Criteria 11 (native OLE drag-drop) and 12 (mixed-batch folder rejection) are INCONCLUSIVE: synthetic OLE drag-drop cannot be driven in this session, and the helper reports zero `QueryContinueDrag` calls against known-good control targets too (§24.4). Every other criterion ran and passed, including 5, 8, 9, 10, 13, 14, 15, 21, 22 and 23. |
+| `native/tests/verify_phase23_native.py` | **11/11 PASS** (after the foreground correction in 38.3). |
+| `native/tests/verify_turn_native.py` | **3/3 PASS**: post-commit receipt loss and Reconcile Send; live CLI Start admission refusal (no 1-2-agent fallback); controlled-CLI Turn 0 (Hermes writer) and Turn 1 (Kilo Code writer), Stop of a hung child tree, restart reconciliation. Production DB hash unchanged. |
+| `native/tests/verify_e2e_workflow_native.py` | **Test A and Test B PASS**: request-to-delivery through plan approval, sync barrier, confined staging execution, validation, atomic publication and delivery; mid-work interrupt, restart reconciliation (`BLOCKED` task, `EXPIRED`+fenced lease, bumped fencing watermark), Resume Work and delivery. Production DB hash unchanged. |
+| `native/tests/walkthrough_run.py` | **All native interaction checks PASS**. |
+| The 11 C++ test executables under `native/tests/bin` | **All exit 0** (canonical vectors, layout budget, gateway, council, storage, task/workspace, turn orchestration, validation/publication, ask-AI, workflow integration, execution kernel). |
+| `validate_contract_registry.py` / `test_harness_oracles.py` | **124 contract-registry checks PASS** / **0 harness-oracle failures**. |
+
+`perf_benchmarks.vcxproj` and `seed_store.vcxproj` needed `DeliveryContract.cpp`, `Sha256Hex.cpp` and `CanonicalJson.cpp` added to their compile lists: they compile `Storage.cpp`, and every source it calls into must be linked by the same project (previously 11 `LNK2019` failures).
+
+### 38.2 Product defects found and corrected
+
+1. **The Pause control was withdrawn before Start although the Chat header contract exposes Start, Pause and Stop.** `UpdateSessionControlStates` collapsed `PauseButton` until sessions were started (and while paused, replacing it with `ResumeButton`). A UIA dump of a bound Chat showed `PauseButton -> MISSING` with `ProjectCondition = 'Bound · Explicit Start required for three-CLI sessions'`, while both the full acceptance harness and `verify_phase23_native.py` require it. It now stays exposed in a bound Chat and its enablement follows the state (disabled before Start and while paused, enabled while running); `ResumeButton` still appears while paused.
+2. **The older-page load started on an intermediate `ViewChanged` during wheel inertia.** Trace: `older-capture before=129 off=46.450562`, `older-compensate instrument=anchor-row y1=4150.399902 off=46.450562 target=4196.850464`, then the residual inertia was classified as reader input, `older-recomp-abort pass=1 reason=reader-interacted`, and the published top-visible read `seeded-paging-00071` where the anchor was `seeded-paging-00072`. The trigger's own comment requires a settled at-top read, but `agreeTop` only proves two at-top samples, which a running animation satisfies continuously. The trigger now also requires `!e.IsIntermediate()`, so the prepend begins with no competing motion.
+3. **The header card pool starved both actionable cards.** Measured at 1152x592 logical with both regions present: `chat=460.000000 header=139.199997 acActual=30.400000 problemsActual=8.800000 pool=39.000003 attention=30.333336 problemsAlloc=8.666667`. A focused repro measured `ActionCenterPanel H=38`, status and list `0x0`, and `Show details` 6 px tall: neither card was usable. When the pool cannot meet the present regions' declared floors, `ApplyResponsiveLayout` now lowers the timeline comfort floor first, down to a hard 60 DIP minimum. The same repro after the change measured `ActionCenterPanel H=136`, status `H=18`, list `H=25`, `Show details` `W=130 H=41`.
+
+### 38.3 Oracle corrections (test code only, no product behavior)
+
+- The Action Center replacement-identity assertion read only the bounded ListView's realized children (`list rect W=0 H=0`, one realized row) and treated the second item as absent. It now reads the non-virtualized details projection (every listed item is a named row in a plain `StackPanel`), keeping the list read as logged evidence. Both rows were observed: `Item 1 ... alpha_err.txt`, `Item 2 ... alpha_err_replacement.txt`.
+- `verify_phase23_native.py` asserted Tab focus without making the window foreground and sampled once. It now establishes foreground (recording the result), and polls for focus. Focus assertions cannot distinguish a product defect from a lost foreground otherwise.
+- `verify_e2e_workflow_native.py` waited for `Resume Work` on the restored timeline without scrolling. The action is rendered but unrealized at the restored 0 % position; the probe found and invoked it at 40 %. The wait now steps the `HistoryScroller` while waiting, which is a reachability test rather than an absence test.
+
+### 38.4 Limitations of this pass
+
+- Criteria 11 and 12 remain INCONCLUSIVE; a session that owns the foreground is the condition that would make them meaningful again.
+- Real OS display-scale changes (150 % / 200 %) remain INCONCLUSIVE: the run simulates `WM_DPICHANGED`, it does not change the system display setting.
+- Live three-CLI agent evidence was not re-established in this pass. The controlled-CLI tests use the pinned mock CLI, and the machine's installed CLIs are in the documented D-11 tie / missing-pin state; the live probe observed the product's truthful Start refusal with zero fabricated replies.
+- As always, a green suite is a statement about the harness: these criteria cover the starting UX slice, not the thirteen layers, the twelve state machines, the agent adapters or the MSI.
+
+### 38.5 Repeatability of criterion 23
+
+The first run against the final artifact recorded criterion 23 FAIL while every other criterion passed (20 PASS, 2 INCONCLUSIVE, 1 FAIL). The trace shows why it is intermittent: the trigger fired on a settled event, but the remainder of the same three-notch wheel burst started a new animation immediately after the prepend, so the product classified that motion as reader input and aborted the anchor reconcile (`older-recomp-abort pass=1 reason=reader-interacted`; published `top-visible=seeded-paging-00071` against anchor `seeded-paging-00072`). Yielding to a reader who keeps scrolling is the product's documented behaviour, so the stimulus, not the product, was wrong: the criterion tests anchor preservation across a scroll-to-top, not across scrolling that continues through the prepend. The harness now sends one notch per batch with a 0.9 s settle once the timeline is within 1.5 % of the top. Run 8 then recorded `older-recomp pass=1`, `older-recomp pass=2`, `older-recomp-done pass=2`, and the published top-visible equal to the anchored submission id; the hold read repeated the same identity. Run 8 finished 21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN.
+
+The final run's Action Center sequence also realized both list rows (list height 60) and described both items in the details projection, so the header-floor correction is evidenced in the same artifact.

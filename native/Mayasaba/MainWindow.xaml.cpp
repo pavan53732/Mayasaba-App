@@ -2306,24 +2306,53 @@ namespace winrt::Mayasaba::implementation
             bool const attentionPresent = ActionCenterPanel().Visibility() == Visibility::Visible;
             bool const problemsPresent = ChatProblemCardsScroller()
                 && ChatProblemCardsScroller().Visibility() == Visibility::Visible;
-            double conversationContent = ComposerStack() ? ComposerStack().ActualHeight() : 0.0;
+            double const composerContent = ComposerStack() ? ComposerStack().ActualHeight() : 0.0;
+            bool timelineVisible = false;
+            double fixedContent = 0.0;
             if (EmptyChatHero() && EmptyChatHero().Visibility() == Visibility::Visible)
             {
-                conversationContent += EmptyChatHero().ActualHeight();
+                fixedContent = EmptyChatHero().ActualHeight();
             }
             else if (HistoryScroller() && HistoryScroller().Visibility() == Visibility::Visible)
             {
-                // Preserve a readable timeline band when Chat is populated so two stacked
-                // CLI problem cards cannot squeeze HistoryScroller down to ~20 DIPs.
-                double const timelineFloor = std::min(220.0, std::max(80.0, chatHeight * 0.35));
-                conversationContent += timelineFloor;
+                timelineVisible = true;
             }
-            auto const allocation = mayasaba::ui::AllocateHeaderLayout(
-                chatHeight, headerHeight,
-                attentionPresent ? ActionCenterPanel().ActualHeight() : 0.0,
-                problemsPresent ? ChatProblemCardsScroller().ActualHeight() : 0.0,
-                conversationContent,
-                attentionPresent, problemsPresent);
+            // Preserve a readable timeline band when Chat is populated so two stacked
+            // CLI problem cards cannot squeeze HistoryScroller down to ~20 DIPs.
+            double timelineFloor = timelineVisible
+                ? std::min(220.0, std::max(80.0, chatHeight * 0.35))
+                : fixedContent;
+            auto const allocate = [&](double floor)
+            {
+                return mayasaba::ui::AllocateHeaderLayout(
+                    chatHeight, headerHeight,
+                    attentionPresent ? ActionCenterPanel().ActualHeight() : 0.0,
+                    problemsPresent ? ChatProblemCardsScroller().ActualHeight() : 0.0,
+                    composerContent + floor,
+                    attentionPresent, problemsPresent);
+            };
+            auto allocation = allocate(timelineFloor);
+            // A card allocation smaller than the card's own chrome makes its list,
+            // status and actions unreachable (measured at 1152x592 logical with both
+            // regions present: pool 39, attention 30, list and status 0x0, Show
+            // details 6 px tall). The allocator guarantees both regions non-zero,
+            // not usable. When the pool cannot meet the present regions' floors,
+            // the timeline's comfort floor yields first, down to a hard minimum
+            // that still leaves a scrollable conversation band.
+            double const cardFloors = (attentionPresent && problemsPresent) ? 180.0
+                : attentionPresent ? 140.0
+                : problemsPresent ? 40.0 : 0.0;
+            if (timelineVisible && cardFloors > 0.0 && allocation.pool < cardFloors)
+            {
+                constexpr double hardTimelineMin = 60.0;
+                double const yield = std::min(std::max(0.0, timelineFloor - hardTimelineMin),
+                                              cardFloors - allocation.pool);
+                if (yield > 0.0)
+                {
+                    timelineFloor -= yield;
+                    allocation = allocate(timelineFloor);
+                }
+            }
             headerCardPool_ = allocation.pool;
             headerCardsPresent_ = problemsPresent;
             if (ActionCenterPanel().MaxHeight() != allocation.attention)
@@ -2621,7 +2650,18 @@ namespace winrt::Mayasaba::implementation
         // measured, f4r5-run4). A scroll-to-end pass in flight or still owed
         // means the reader's intent is the bottom, so the top is meaningless
         // while it runs.
-        if (agreeTop && !stlActive && !historyLoading_ && historyHasMore_)
+        // Agreement alone is not settledness: `agreeTop` only proves the
+        // offset was inside the at-top zone on two samples, and a wheel
+        // gesture's inertia satisfies that continuously while the view is
+        // still animating. Starting the load mid-animation makes the prepend's
+        // own ChangeView compensation fail (WinUI refuses a view change while
+        // one is in progress), and the residual inertia is then classified as
+        // reader input, which aborts the anchor reconcile and leaves the reader
+        // one row off the anchor (measured: older-recomp-abort pass=1
+        // reason=reader-interacted, published top-visible 71 vs anchor 72).
+        // The non-intermediate ViewChanged is the end of the animation, so the
+        // prepend begins with no competing motion.
+        if (agreeTop && !e.IsIntermediate() && !stlActive && !historyLoading_ && historyHasMore_)
         {
             UiTraceEvent("older-trigger",
                 "pendST=" + std::to_string(pendingScrollToEnd_ ? 1 : 0) +
@@ -5493,7 +5533,8 @@ namespace winrt::Mayasaba::implementation
             ReopenButton().Visibility(Visibility::Visible);
             StartButton().Visibility(Visibility::Visible);
             StartButton().IsEnabled(false);
-            PauseButton().Visibility(Visibility::Collapsed);
+            PauseButton().Visibility(Visibility::Visible);
+            PauseButton().IsEnabled(false);
             ResumeButton().Visibility(Visibility::Collapsed);
             StopButton().IsEnabled(false);
             return;
@@ -5511,7 +5552,8 @@ namespace winrt::Mayasaba::implementation
             {
                 ProjectCondition().Text(L"PAUSED · Sessions held; resume required");
                 StartButton().Visibility(Visibility::Collapsed);
-                PauseButton().Visibility(Visibility::Collapsed);
+                PauseButton().Visibility(Visibility::Visible);
+                PauseButton().IsEnabled(false);
                 ResumeButton().Visibility(Visibility::Visible);
                 ResumeButton().IsEnabled(!startInFlight_);
             }
@@ -5531,7 +5573,8 @@ namespace winrt::Mayasaba::implementation
             ProjectCondition().Text(L"Bound · Explicit Start required for three-CLI sessions");
             StartButton().Visibility(Visibility::Visible);
             StartButton().IsEnabled(!startInFlight_);
-            PauseButton().Visibility(Visibility::Collapsed);
+            PauseButton().Visibility(Visibility::Visible);
+            PauseButton().IsEnabled(false);
             ResumeButton().Visibility(Visibility::Collapsed);
         }
     }

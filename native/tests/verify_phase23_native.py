@@ -303,16 +303,35 @@ def _run_verification(evidence_dir_or_ctx):
         assert nr.width() > 0 and nr.height() > 0, "NextButton collapsed"
         assert sr.width() > 0 and sr.height() > 0, "SkipButton collapsed"
 
+        # Foreground must be established before any focus or keyboard assertion:
+        # UIA reports CurrentHasKeyboardFocus false for EVERY element when the
+        # top-level window is not the OS foreground window, and a posted key goes
+        # to the foreground window, not to this one (AGENTS.md §13). Without this
+        # the result cannot distinguish a product defect from a lost foreground.
+        try:
+            win.set_focus()
+        except Exception as exc:  # noqa: BLE001
+            log(f"set_focus raised {type(exc).__name__}: {exc}")
+        fg_ok, fg_detail = H.establish_foreground(win)
+        log(f"foreground establishment: established={fg_ok} ({fg_detail})")
+        assert fg_ok, f"window could not be made foreground for focus checks: {fg_detail}"
+
+        def _focus_poll(control, timeout=3.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if control.has_keyboard_focus():
+                    return True
+                time.sleep(0.05)
+            return False
+
         # Check keyboard focus appearance on SkipButton
         skip_btn.set_focus()
-        time.sleep(0.3)
-        assert skip_btn.has_keyboard_focus(), "SkipButton must accept keyboard focus"
+        assert _focus_poll(skip_btn), "SkipButton must accept keyboard focus"
 
         # Tab navigation from SkipButton to NextButton (natural forward XAML tab order)
         log("Testing Tab key navigation from SkipButton to NextButton...")
         H.send_key_to_window(hwnd, 0x09) # VK_TAB
-        time.sleep(0.4)
-        assert next_btn.has_keyboard_focus(), "NextButton must receive focus after Tab"
+        assert _focus_poll(next_btn), "NextButton must receive focus after Tab"
 
         # 3. Enter on NextButton advances to Screen 2 (FolderScreen)
         log("Testing Enter key on NextButton to advance to Screen 2...")
