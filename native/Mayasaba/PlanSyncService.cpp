@@ -73,6 +73,52 @@ namespace mayasaba::plansync
             return SerializeStringArray(v);
         }
 
+        // The one canonical byte form of a PlanContextSnapshot. The digest is computed
+        // over exactly this string and the Context Synchronizer stores exactly this
+        // string as canonical_payload; there is deliberately no second serialization.
+        std::string SerializePlanSnapshotForDigest(PlanContextSnapshot const& snap)
+        {
+            // Non-cyclic: references finalized graph_revision + graph_digest + task_contract_digests.
+            std::ostringstream os;
+            os << "{"
+               << "\"snapshot_id\":" << JsonQuote(snap.snapshotId) << ","
+               << "\"project_id\":" << JsonQuote(snap.projectId) << ","
+               << "\"request_id\":" << JsonQuote(snap.requestId) << ","
+               << "\"approved_epoch\":\"" << snap.approvedEpoch << "\","
+               << "\"graph_revision\":\"" << snap.graphRevision << "\","
+               << "\"graph_digest\":" << JsonQuote(snap.graphDigest) << ","
+               << "\"requirement_ids\":" << SortedUniqueJsonArray(snap.requirementIds) << ","
+               << "\"decision_ids\":" << SortedUniqueJsonArray(snap.decisionIds) << ","
+               << "\"task_contract_digests\":" << SortedUniqueJsonArray(snap.taskContractDigests)
+               << "}";
+            return os.str();
+        }
+
+        // Describes only the source identities the snapshot actually carries. There is no
+        // separate source-manifest record, so this is derived from the snapshot itself and
+        // is "[]" when it references nothing.
+        std::string SerializePlanSourceManifest(PlanContextSnapshot const& snap)
+        {
+            std::vector<std::pair<std::string, std::string>> sources;
+            auto add = [&sources](char const* kind, std::string const& id) {
+                if (!id.empty()) sources.emplace_back(kind, id);
+            };
+            add("graph", snap.graphDigest);
+            for (auto const& id : snap.requirementIds) add("requirement", id);
+            for (auto const& id : snap.decisionIds) add("decision", id);
+            for (auto const& digest : snap.taskContractDigests) add("task-contract", digest);
+
+            std::string out = "[";
+            for (std::size_t i = 0; i < sources.size(); ++i)
+            {
+                if (i > 0) out += ",";
+                out += "{\"kind\":" + JsonQuote(sources[i].first) +
+                       ",\"id\":" + JsonQuote(sources[i].second) + "}";
+            }
+            out += "]";
+            return out;
+        }
+
         struct JsonCursor
         {
             std::string_view s;
@@ -772,6 +818,100 @@ namespace mayasaba::plansync
         return it->second;
     }
 
+    bool InMemoryPlanSyncRepository::SaveContextApplication(PlanContextApplication const& application, std::string& errorEn)
+    {
+        if (application.snapshotId.empty() || application.cliKey.empty() || application.sessionId.empty())
+        {
+            errorEn = "Context application requires snapshotId, cliKey and sessionId.";
+            return false;
+        }
+        std::lock_guard lock(mutex_);
+        contextApplications_[application.snapshotId + "|" + application.cliKey + "|" + application.sessionId] =
+            application;
+        return true;
+    }
+
+    ContextBarrierQuery InMemoryPlanSyncRepository::QueryContextBarrier(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest) const
+    {
+        std::lock_guard lock(mutex_);
+        ContextBarrierQuery out;
+        std::string const identity = projectId + "|" + std::to_string(approvedEpoch) + "|" + contextDigest;
+
+        for (auto const& [requestId, req] : requests_)
+        {
+            if (!req.executionPlanSnapshot.has_value()) continue;
+            auto const& snap = *req.executionPlanSnapshot;
+            if (snap.projectId == projectId && snap.approvedEpoch == approvedEpoch &&
+                snap.contextDigest == contextDigest)
+            {
+                out.snapshotFound = true;
+                out.snapshotId = snap.snapshotId;
+                break;
+            }
+        }
+        if (!out.snapshotFound)
+        {
+            out.reasonEn = "No plan context snapshot exists for the requested project, epoch and digest.";
+            return out;
+        }
+        if (invalidatedContexts_.count(identity) > 0)
+        {
+            out.reasonEn = "Plan context records for this project and epoch were invalidated.";
+            return out;
+        }
+
+        static char const* const kRequiredClis[] = { "hermes", "kilo-code", "claude-code" };
+        for (char const* cliKey : kRequiredClis)
+        {
+            bool applied = false;
+            for (auto const& [key, app] : contextApplications_)
+            {
+                if (app.snapshotId == out.snapshotId && app.cliKey == cliKey &&
+                    app.projectId == projectId && app.approvedEpoch == approvedEpoch &&
+                    app.contextDigest == contextDigest && app.state == "APPLIED")
+                {
+                    applied = true;
+                    break;
+                }
+            }
+            if (!applied) out.missingOrStaleClis.push_back(cliKey);
+        }
+        out.allApplied = out.missingOrStaleClis.empty();
+        out.reasonEn = out.allApplied
+            ? "All three CLIs applied the plan context snapshot."
+            : "No APPLIED context application for every required CLI.";
+        return out;
+    }
+
+    ContextInvalidationResult InMemoryPlanSyncRepository::InvalidateProjectContexts(
+        std::string const& projectId, std::optional<std::uint64_t> approvedEpoch, std::string const& reason)
+    {
+        std::lock_guard lock(mutex_);
+        ContextInvalidationResult out;
+        out.ok = true;
+
+        for (auto& [key, app] : contextApplications_)
+        {
+            if (app.projectId != projectId) continue;
+            if (approvedEpoch.has_value() && app.approvedEpoch != *approvedEpoch) continue;
+            if (app.state == "STALE" || app.state == "FAILED") continue;
+            app.state = "STALE";
+            app.errorMessage = reason;
+        }
+        for (auto const& [requestId, req] : requests_)
+        {
+            if (!req.executionPlanSnapshot.has_value()) continue;
+            auto const& snap = *req.executionPlanSnapshot;
+            if (snap.projectId != projectId) continue;
+            if (approvedEpoch.has_value() && snap.approvedEpoch != *approvedEpoch) continue;
+            std::string const identity =
+                snap.projectId + "|" + std::to_string(snap.approvedEpoch) + "|" + snap.contextDigest;
+            if (invalidatedContexts_.insert(identity).second) ++out.snapshotsInvalidated;
+        }
+        return out;
+    }
+
     // ------------------------------------------------------------------
     // SqlitePlanSyncRepository (delegates all durable state to Storage)
     // ------------------------------------------------------------------
@@ -898,6 +1038,44 @@ namespace mayasaba::plansync
                 s.graphRevision = std::move(gr);
             }
 
+            // The plan snapshot is also an owning Context Synchronizer record. Persist it
+            // by digest so re-saving the same request is idempotent and never creates a
+            // second snapshot. Persisted before the request payload: if this fails, the
+            // caller sees a failed save rather than a request pointing at no context.
+            if (req.executionPlanSnapshot.has_value())
+            {
+                auto const& ps = *req.executionPlanSnapshot;
+                auto& storage = impl_->storage;
+                if (!storage.LoadContextSnapshotByDigest(ps.projectId, ps.approvedEpoch, ps.contextDigest).has_value())
+                {
+                    std::uint64_t nextVersion = 1;
+                    bool firstForEpoch = true;
+                    for (auto const& existing : storage.LoadContextSnapshots(ps.projectId))
+                    {
+                        if (existing.approvedEpoch != ps.approvedEpoch) continue;
+                        std::uint64_t const candidate = existing.contextVersion + 1;
+                        nextVersion = firstForEpoch ? candidate : (std::max)(nextVersion, candidate);
+                        firstForEpoch = false;
+                    }
+
+                    ContextSnapshotRecord snapshot;
+                    snapshot.snapshotId = ps.snapshotId;
+                    snapshot.projectId = ps.projectId;
+                    snapshot.approvedEpoch = ps.approvedEpoch;
+                    snapshot.contextVersion = nextVersion;
+                    snapshot.graphRevision = ps.graphRevision;
+                    snapshot.purpose = "TURN";
+                    snapshot.coverageResult = "COMPLETE";
+                    snapshot.state = "FROZEN";
+                    snapshot.canonicalPayload = SerializePlanSnapshotForDigest(ps);
+                    snapshot.contextDigest = ps.contextDigest;
+                    snapshot.sourceManifestJson = SerializePlanSourceManifest(ps);
+                    snapshot.createdAtUtc = ps.createdAtUtc;
+                    snapshot.updatedAtUtc = ps.createdAtUtc;
+                    storage.CreateContextSnapshot(snapshot);
+                }
+            }
+
             impl_->storage.SaveEngineeringRequest(s);
             return true;
         }
@@ -966,6 +1144,74 @@ namespace mayasaba::plansync
         return DeserializeBarrier(rec->payloadJson);
     }
 
+    bool SqlitePlanSyncRepository::SaveContextApplication(PlanContextApplication const& a, std::string& errorEn)
+    {
+        try
+        {
+            ContextApplicationRecord rec;
+            rec.applicationId = a.applicationId;
+            rec.snapshotId = a.snapshotId;
+            rec.projectId = a.projectId;
+            rec.approvedEpoch = a.approvedEpoch;
+            rec.contextDigest = a.contextDigest;
+            rec.cliKey = a.cliKey;
+            rec.sessionId = a.sessionId;
+            rec.state = a.state;
+            rec.envelopeId = a.envelopeId;
+            rec.observationMethod = a.observationMethod;
+            rec.errorMessage = a.errorMessage;
+            rec.appliedAtUtc = a.appliedAtUtc;
+            rec.updatedAtUtc = a.updatedAtUtc;
+            impl_->storage.UpsertContextApplication(rec);
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
+            return false;
+        }
+    }
+
+    ContextBarrierQuery SqlitePlanSyncRepository::QueryContextBarrier(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest) const
+    {
+        ContextBarrierQuery out;
+        try
+        {
+            auto const status = impl_->storage.QueryContextBarrier(projectId, approvedEpoch, contextDigest);
+            out.allApplied = status.allApplied;
+            out.snapshotFound = status.snapshotFound;
+            out.snapshotId = status.snapshotId;
+            out.missingOrStaleClis = status.missingOrStaleClis;
+            out.reasonEn = status.reasonEn;
+        }
+        catch (std::exception const& ex)
+        {
+            out.queried = false;
+            out.allApplied = false;
+            out.reasonEn = ex.what();
+        }
+        return out;
+    }
+
+    ContextInvalidationResult SqlitePlanSyncRepository::InvalidateProjectContexts(
+        std::string const& projectId, std::optional<std::uint64_t> approvedEpoch, std::string const& reason)
+    {
+        ContextInvalidationResult out;
+        try
+        {
+            out.snapshotsInvalidated =
+                impl_->storage.InvalidateProjectContexts(projectId, approvedEpoch, reason);
+            out.ok = true;
+        }
+        catch (std::exception const& ex)
+        {
+            out.ok = false;
+            out.errorEn = ex.what();
+        }
+        return out;
+    }
+
     // ------------------------------------------------------------------
     // Digest Helpers
     // ------------------------------------------------------------------
@@ -1024,20 +1270,7 @@ namespace mayasaba::plansync
 
     std::optional<std::string> PlanSyncService::ComputePlanSnapshotDigest(PlanContextSnapshot const& snap)
     {
-        // Non-cyclic: references finalized graph_revision + graph_digest + task_contract_digests.
-        std::ostringstream os;
-        os << "{"
-           << "\"snapshot_id\":" << JsonQuote(snap.snapshotId) << ","
-           << "\"project_id\":" << JsonQuote(snap.projectId) << ","
-           << "\"request_id\":" << JsonQuote(snap.requestId) << ","
-           << "\"approved_epoch\":\"" << snap.approvedEpoch << "\","
-           << "\"graph_revision\":\"" << snap.graphRevision << "\","
-           << "\"graph_digest\":" << JsonQuote(snap.graphDigest) << ","
-           << "\"requirement_ids\":" << SortedUniqueJsonArray(snap.requirementIds) << ","
-           << "\"decision_ids\":" << SortedUniqueJsonArray(snap.decisionIds) << ","
-           << "\"task_contract_digests\":" << SortedUniqueJsonArray(snap.taskContractDigests)
-           << "}";
-        return ComputeJcsSha256(os.str());
+        return ComputeJcsSha256(SerializePlanSnapshotForDigest(snap));
     }
 
     // ------------------------------------------------------------------
@@ -1965,6 +2198,33 @@ namespace mayasaba::plansync
         slot.failureReasonEn.clear();
         slot.appliedAtUtc = receipt.appliedAtUtc.empty() ? UtcTimestampNow() : receipt.appliedAtUtc;
 
+        // Persist the Context Synchronizer's owning application record. The evidence basis
+        // is exactly what this path observed: a controller-invoked headless turn reported
+        // success, the receipt fields were verified to echo the barrier, and no CLI output
+        // was parsed into application references. Never claim more than that.
+        PlanContextApplication contextApp;
+        contextApp.applicationId =
+            barrier.barrierId + ":" + CliKeyString(receipt.cli) + ":" + receipt.sessionId;
+        contextApp.snapshotId = barrier.contextSnapshotId;
+        contextApp.projectId = barrier.projectId;
+        contextApp.approvedEpoch = receipt.approvedEpoch;
+        contextApp.contextDigest = receipt.contextDigest;
+        contextApp.cliKey = CliKeyString(receipt.cli);
+        contextApp.sessionId = receipt.sessionId;
+        contextApp.state = "APPLIED";
+        contextApp.envelopeId = slot.receiptId;
+        contextApp.observationMethod =
+            "controller-invoked headless turn succeeded; receipt fields echoed from the barrier; "
+            "no parsed CLI application references";
+        contextApp.appliedAtUtc = slot.appliedAtUtc;
+        std::string contextErr;
+        if (!repo_.SaveContextApplication(contextApp, contextErr))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Verified plan application could not be recorded as a context application: " + contextErr;
+            return res;
+        }
+
         bool const allThreeVerified =
             barrier.participants[0].verified &&
             barrier.participants[1].verified &&
@@ -2084,6 +2344,24 @@ namespace mayasaba::plansync
             }
         }
 
+        // Require the owning Context Synchronizer barrier as well: the barrier record above
+        // is this service's projection, while the APPLIED applications are the owning
+        // records. A missing or stale owning record withholds dependent leases.
+        auto const contextBarrier = repo_.QueryContextBarrier(
+            req.projectId, req.approvedEpoch, req.executionPlanSnapshot->contextDigest);
+        if (!contextBarrier.queried)
+        {
+            out.errorCode = "CONTEXT_BARRIER_UNKNOWN";
+            out.reasonEn = "Owning context barrier could not be evaluated: " + contextBarrier.reasonEn;
+            return out;
+        }
+        if (!contextBarrier.allApplied)
+        {
+            out.errorCode = "BARRIER_NOT_SATISFIED";
+            out.reasonEn = "Owning context barrier is not satisfied: " + contextBarrier.reasonEn;
+            return out;
+        }
+
         out.readyForTaskLeases = true;
         out.reasonEn = "All three CLIs synchronized on exact approvedEpoch and contextDigest; ready for task leases.";
         return out;
@@ -2133,6 +2411,18 @@ namespace mayasaba::plansync
             res.messageEn = err;
             return res;
         }
+
+        // The owning context records go STALE with the barrier, in the same call, so a
+        // query cannot observe an invalidated barrier next to apparently APPLIED context.
+        auto const invalidation = repo_.InvalidateProjectContexts(
+            req.projectId, req.approvedEpoch, barrier.failureReasonEn);
+        if (!invalidation.ok)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Barrier was invalidated but its context records could not be: " + invalidation.errorEn;
+            return res;
+        }
+
         res.ok = true;
         res.value = std::move(barrier);
         res.messageEn = "Synchronization barrier invalidated; task leases withheld until re-synchronized.";

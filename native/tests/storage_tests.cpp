@@ -9897,6 +9897,368 @@ fs::remove(bigManaged);
             EXPECT(store.LoadHandoffs(projId).empty());
             CASES_END();
         }
+
+        // 121. Context Synchronizer persistence, immutability and the three-CLI barrier
+        {
+            CASES_BEGIN("121. Context Synchronizer persistence, immutability and three-CLI barrier");
+
+            // (a) Snapshots: create/load, greatest version by digest, duplicate refusal,
+            // the immutability trigger, and state updates.
+            {
+                auto const dbFile = folder / "case121_snapshots.db";
+                mayasaba::Storage store(dbFile);
+                std::string const proj = "proj-121a";
+                store.BindProject(proj, "Case 121 Snapshots", "C:/Projects/Case121a");
+
+                auto snapshot = [&](std::string id, std::uint64_t version, std::string digest,
+                                    std::string state, std::string coverage) {
+                    mayasaba::ContextSnapshotRecord s;
+                    s.snapshotId = id;
+                    s.projectId = proj;
+                    s.approvedEpoch = 1;
+                    s.contextVersion = version;
+                    s.graphRevision = 7;
+                    s.purpose = "TURN";
+                    s.coverageResult = coverage;
+                    s.state = state;
+                    s.canonicalPayload = "payload-" + id;
+                    s.contextDigest = digest;
+                    s.sourceManifestJson = "[{\"path\":\"src/a.cpp\"}]";
+                    s.omittedDependenciesJson = "[]";
+                    s.errorMessage = "";
+                    s.createdAtUtc = "2026-01-01T00:00:00.000Z";
+                    s.updatedAtUtc = "2026-01-01T00:00:00.000Z";
+                    return s;
+                };
+
+                auto const created1 = store.CreateContextSnapshot(
+                    snapshot("snap-1", 1, "digest-shared", "FROZEN", "COMPLETE"));
+                EXPECT(created1.snapshotId == "snap-1");
+                EXPECT(created1.projectId == proj);
+                EXPECT(created1.contextDigest == "digest-shared");
+                EXPECT(created1.contextVersion == 1);
+                EXPECT(created1.createdAtUtc == "2026-01-01T00:00:00.000Z");
+                EXPECT(created1.updatedAtUtc == "2026-01-01T00:00:00.000Z");
+
+                store.CreateContextSnapshot(
+                    snapshot("snap-2", 2, "digest-shared", "BUILDING", "COMPLETE"));
+
+                auto const byId = store.LoadContextSnapshot("snap-1");
+                EXPECT(byId.has_value());
+                EXPECT(byId->approvedEpoch == 1);
+                EXPECT(byId->graphRevision == 7);
+                EXPECT(byId->sourceManifestJson == "[{\"path\":\"src/a.cpp\"}]");
+                EXPECT(!store.LoadContextSnapshot("missing-snapshot").has_value());
+
+                // Greatest context_version wins for one (project, epoch, digest).
+                auto const byDigest = store.LoadContextSnapshotByDigest(proj, 1, "digest-shared");
+                EXPECT(byDigest.has_value());
+                EXPECT(byDigest->snapshotId == "snap-2");
+                EXPECT(byDigest->contextVersion == 2);
+                EXPECT(!store.LoadContextSnapshotByDigest(proj, 2, "digest-shared").has_value());
+
+                auto const all = store.LoadContextSnapshots(proj);
+                EXPECT(all.size() == 2);
+                EXPECT(all[0].snapshotId == "snap-1");
+                EXPECT(all[1].snapshotId == "snap-2");
+
+                // Duplicate identities are refused with the conflicting identity named,
+                // and the stored row is left unchanged.
+                bool duplicateIdRefused = false;
+                try { store.CreateContextSnapshot(snapshot("snap-1", 9, "other", "FROZEN", "COMPLETE")); }
+                catch (std::runtime_error const& e)
+                {
+                    duplicateIdRefused = std::string(e.what()).find("snap-1") != std::string::npos;
+                }
+                EXPECT(duplicateIdRefused);
+                bool duplicateVersionRefused = false;
+                try { store.CreateContextSnapshot(snapshot("snap-3", 1, "other", "FROZEN", "COMPLETE")); }
+                catch (std::runtime_error const& e)
+                {
+                    duplicateVersionRefused =
+                        std::string(e.what()).find("context version 1") != std::string::npos;
+                }
+                EXPECT(duplicateVersionRefused);
+                auto const unchanged = store.LoadContextSnapshot("snap-1");
+                EXPECT(unchanged.has_value());
+                EXPECT(unchanged->contextDigest == "digest-shared");
+                EXPECT(unchanged->state == "FROZEN");
+
+                // The schema trigger refuses changing immutable identity/content columns.
+                {
+                    sqlite3* raw = nullptr;
+                    EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                    char* err = nullptr;
+                    int const rcDigest = sqlite3_exec(raw,
+                        "UPDATE context_snapshots SET context_digest='tampered' WHERE snapshot_id='snap-1';",
+                        nullptr, nullptr, &err);
+                    if (err) sqlite3_free(err);
+                    err = nullptr;
+                    int const rcPayload = sqlite3_exec(raw,
+                        "UPDATE context_snapshots SET canonical_payload='tampered' WHERE snapshot_id='snap-1';",
+                        nullptr, nullptr, &err);
+                    if (err) sqlite3_free(err);
+                    sqlite3_close(raw);
+                    // The pinned winsqlite3 shim does not declare SQLITE_CONSTRAINT; 19 is
+                    // its stable base result code.
+                    int constexpr kSqliteConstraint = 19;
+                    EXPECT(rcDigest == kSqliteConstraint);
+                    EXPECT(rcPayload == kSqliteConstraint);
+                }
+                auto const afterTamper = store.LoadContextSnapshot("snap-1");
+                EXPECT(afterTamper->contextDigest == "digest-shared");
+                EXPECT(afterTamper->canonicalPayload == "payload-snap-1");
+
+                // State updates are visible; a blank state or an unknown id is refused.
+                store.UpdateContextSnapshotState("snap-2", "DELIVERED", "");
+                EXPECT(store.LoadContextSnapshot("snap-2")->state == "DELIVERED");
+                store.UpdateContextSnapshotState("snap-2", "FAILED", "probe failed");
+                EXPECT(store.LoadContextSnapshot("snap-2")->state == "FAILED");
+                EXPECT(store.LoadContextSnapshot("snap-2")->errorMessage == "probe failed");
+                bool blankRefused = false;
+                try { store.UpdateContextSnapshotState("snap-2", "", "x"); }
+                catch (std::runtime_error const&) { blankRefused = true; }
+                EXPECT(blankRefused);
+                EXPECT(store.LoadContextSnapshot("snap-2")->state == "FAILED");
+                bool missingRefused = false;
+                try { store.UpdateContextSnapshotState("no-such-snapshot", "FROZEN"); }
+                catch (std::runtime_error const&) { missingRefused = true; }
+                EXPECT(missingRefused);
+            }
+
+            // (b) Applications: insert, in-place update of the same identity only,
+            // and both load paths.
+            {
+                auto const dbFile = folder / "case121_applications.db";
+                mayasaba::Storage store(dbFile);
+                std::string const proj = "proj-121b";
+                store.BindProject(proj, "Case 121 Applications", "C:/Projects/Case121b");
+
+                mayasaba::ContextSnapshotRecord s;
+                s.snapshotId = "snap-app";
+                s.projectId = proj;
+                s.approvedEpoch = 2;
+                s.contextVersion = 1;
+                s.canonicalPayload = "payload";
+                s.contextDigest = "digest-app";
+                s.state = "FROZEN";
+                store.CreateContextSnapshot(s);
+
+                mayasaba::ContextApplicationRecord app;
+                app.applicationId = "app-1";
+                app.snapshotId = "snap-app";
+                app.projectId = proj;
+                app.approvedEpoch = 2;
+                app.contextDigest = "digest-app";
+                app.cliKey = "hermes";
+                app.sessionId = "session-h";
+                app.state = "BUILDING";
+                app.envelopeId = "env-1";
+                app.observationMethod = "probe";
+                app.updatedAtUtc = "2026-01-01T00:00:00.000Z";
+
+                auto const inserted = store.UpsertContextApplication(app);
+                EXPECT(inserted.applicationId == "app-1");
+                EXPECT(inserted.state == "BUILDING");
+                EXPECT(inserted.envelopeId == "env-1");
+
+                // Same (snapshot, CLI, session): mutable fields update, identity does not.
+                app.applicationId = "ignored-on-update";
+                app.state = "APPLIED";
+                app.envelopeId = "env-2";
+                app.observationMethod = "confirmation";
+                app.appliedAtUtc = "2026-01-01T00:05:00.000Z";
+                auto const updated = store.UpsertContextApplication(app);
+                EXPECT(updated.applicationId == "app-1");
+                EXPECT(updated.state == "APPLIED");
+                EXPECT(updated.envelopeId == "env-2");
+                EXPECT(updated.observationMethod == "confirmation");
+                EXPECT(updated.appliedAtUtc == "2026-01-01T00:05:00.000Z");
+
+                auto const byIdentity = store.LoadContextApplication("snap-app", "hermes", "session-h");
+                EXPECT(byIdentity.has_value());
+                EXPECT(byIdentity->applicationId == "app-1");
+                EXPECT(byIdentity->state == "APPLIED");
+                EXPECT(!store.LoadContextApplication("snap-app", "kilo-code", "session-h").has_value());
+
+                auto const forSnapshot = store.LoadContextApplicationsForSnapshot("snap-app");
+                EXPECT(forSnapshot.size() == 1);
+                EXPECT(forSnapshot[0].cliKey == "hermes");
+                EXPECT(forSnapshot[0].state == "APPLIED");
+            }
+
+            // (c) Barrier: absence, field matching, one/two/three applied, stale and partial.
+            {
+                auto const dbFile = folder / "case121_barrier.db";
+                mayasaba::Storage store(dbFile);
+                std::string const proj = "proj-121c";
+                std::uint64_t const epoch = 3;
+                store.BindProject(proj, "Case 121 Barrier", "C:/Projects/Case121c");
+
+                auto const none = store.QueryContextBarrier(proj, epoch, "digest-none");
+                EXPECT(!none.snapshotFound);
+                EXPECT(!none.snapshotValid);
+                EXPECT(!none.allApplied);
+                EXPECT(!none.reasonEn.empty());
+                EXPECT(none.projectId == proj);
+                EXPECT(none.approvedEpoch == epoch);
+                EXPECT(none.contextDigest == "digest-none");
+
+                auto snap = [&](std::string id, std::uint64_t version, std::string digest,
+                                std::string state, std::string coverage) {
+                    mayasaba::ContextSnapshotRecord s;
+                    s.snapshotId = id;
+                    s.projectId = proj;
+                    s.approvedEpoch = epoch;
+                    s.contextVersion = version;
+                    s.canonicalPayload = "payload-" + id;
+                    s.contextDigest = digest;
+                    s.state = state;
+                    s.coverageResult = coverage;
+                    return store.CreateContextSnapshot(s);
+                };
+                auto app = [&](std::string snapshotId, std::string digest, std::uint64_t appEpoch,
+                               std::string cli, std::string session, std::string state) {
+                    mayasaba::ContextApplicationRecord a;
+                    a.applicationId = "app-" + cli + "-" + session;
+                    a.snapshotId = snapshotId;
+                    a.projectId = proj;
+                    a.approvedEpoch = appEpoch;
+                    a.contextDigest = digest;
+                    a.cliKey = cli;
+                    a.sessionId = session;
+                    a.state = state;
+                    return store.UpsertContextApplication(a);
+                };
+
+                snap("snap-barrier", 1, "digest-1", "FROZEN", "COMPLETE");
+
+                // An application recorded for a different epoch does not count.
+                app("snap-barrier", "digest-1", 99, "hermes", "s-h-mismatch", "APPLIED");
+                auto const mismatched = store.QueryContextBarrier(proj, epoch, "digest-1");
+                EXPECT(mismatched.snapshotFound);
+                EXPECT(mismatched.snapshotValid);
+                EXPECT(mismatched.completeCoverage);
+                EXPECT(!mismatched.allApplied);
+                EXPECT(mismatched.missingOrStaleClis.size() == 3);
+
+                app("snap-barrier", "digest-1", epoch, "hermes", "s-h", "APPLIED");
+                auto const one = store.QueryContextBarrier(proj, epoch, "digest-1");
+                EXPECT(one.snapshotFound);
+                EXPECT(!one.allApplied);
+                EXPECT(one.missingOrStaleClis.size() == 2);
+                EXPECT(one.missingOrStaleClis[0] == "kilo-code");
+                EXPECT(one.missingOrStaleClis[1] == "claude-code");
+                EXPECT(one.reasonEn.find("kilo-code") != std::string::npos);
+
+                app("snap-barrier", "digest-1", epoch, "kilo-code", "s-k", "APPLIED");
+                auto const two = store.QueryContextBarrier(proj, epoch, "digest-1");
+                EXPECT(!two.allApplied);
+                EXPECT(two.missingOrStaleClis.size() == 1);
+                EXPECT(two.missingOrStaleClis[0] == "claude-code");
+
+                app("snap-barrier", "digest-1", epoch, "claude-code", "s-c", "APPLIED");
+                auto const all = store.QueryContextBarrier(proj, epoch, "digest-1");
+                EXPECT(all.allApplied);
+                EXPECT(all.snapshotValid);
+                EXPECT(all.completeCoverage);
+                EXPECT(all.missingOrStaleClis.empty());
+                EXPECT(store.AllThreeContextApplied(proj, epoch, "digest-1"));
+
+                // A stale snapshot cannot satisfy the barrier even with every application.
+                store.UpdateContextSnapshotState("snap-barrier", "STALE", "superseded");
+                auto const stale = store.QueryContextBarrier(proj, epoch, "digest-1");
+                EXPECT(stale.snapshotFound);
+                EXPECT(!stale.snapshotValid);
+                EXPECT(!stale.allApplied);
+                EXPECT(stale.reasonEn.find("STALE") != std::string::npos);
+                EXPECT(!store.AllThreeContextApplied(proj, epoch, "digest-1"));
+
+                // Partial coverage cannot satisfy the barrier either.
+                snap("snap-partial", 2, "digest-2", "FROZEN", "PARTIAL");
+                app("snap-partial", "digest-2", epoch, "hermes", "p-h", "APPLIED");
+                app("snap-partial", "digest-2", epoch, "kilo-code", "p-k", "APPLIED");
+                app("snap-partial", "digest-2", epoch, "claude-code", "p-c", "APPLIED");
+                auto const partial = store.QueryContextBarrier(proj, epoch, "digest-2");
+                EXPECT(partial.snapshotFound);
+                EXPECT(partial.snapshotValid);
+                EXPECT(!partial.completeCoverage);
+                EXPECT(partial.missingOrStaleClis.empty());
+                EXPECT(!partial.allApplied);
+                EXPECT(partial.reasonEn.find("PARTIAL") != std::string::npos);
+            }
+
+            // (d) Invalidation: one epoch only, the project-wide form, the returned
+            // count, and the barrier dropping afterwards.
+            {
+                auto const dbFile = folder / "case121_invalidate.db";
+                mayasaba::Storage store(dbFile);
+                std::string const proj = "proj-121d";
+                store.BindProject(proj, "Case 121 Invalidate", "C:/Projects/Case121d");
+
+                auto snap = [&](std::string id, std::uint64_t epoch, std::uint64_t version,
+                                std::string digest) {
+                    mayasaba::ContextSnapshotRecord s;
+                    s.snapshotId = id;
+                    s.projectId = proj;
+                    s.approvedEpoch = epoch;
+                    s.contextVersion = version;
+                    s.canonicalPayload = "payload-" + id;
+                    s.contextDigest = digest;
+                    s.state = "FROZEN";
+                    s.coverageResult = "COMPLETE";
+                    return store.CreateContextSnapshot(s);
+                };
+                snap("snap-a", 5, 1, "digest-a");
+                snap("snap-b", 5, 2, "digest-b");
+                snap("snap-c", 6, 1, "digest-c");
+
+                auto app = [&](std::string cli, std::string session) {
+                    mayasaba::ContextApplicationRecord a;
+                    a.applicationId = "app-" + cli;
+                    a.snapshotId = "snap-a";
+                    a.projectId = proj;
+                    a.approvedEpoch = 5;
+                    a.contextDigest = "digest-a";
+                    a.cliKey = cli;
+                    a.sessionId = session;
+                    a.state = "APPLIED";
+                    return store.UpsertContextApplication(a);
+                };
+                app("hermes", "s-h");
+                app("kilo-code", "s-k");
+                app("claude-code", "s-c");
+                EXPECT(store.AllThreeContextApplied(proj, 5, "digest-a"));
+
+                std::size_t const invalidated =
+                    store.InvalidateProjectContexts(proj, 5, "approved epoch superseded");
+                EXPECT(invalidated == 2); // snap-a and snap-b; snap-c is epoch 6
+
+                auto const a = store.LoadContextSnapshot("snap-a");
+                EXPECT(a->state == "STALE");
+                EXPECT(a->errorMessage == "approved epoch superseded");
+                EXPECT(store.LoadContextSnapshot("snap-b")->state == "STALE");
+                EXPECT(store.LoadContextSnapshot("snap-c")->state == "FROZEN");
+                EXPECT(!store.AllThreeContextApplied(proj, 5, "digest-a"));
+                auto const apps = store.LoadContextApplicationsForSnapshot("snap-a");
+                EXPECT(apps.size() == 3);
+                for (auto const& x : apps)
+                {
+                    EXPECT(x.state == "STALE");
+                    EXPECT(x.errorMessage == "approved epoch superseded");
+                }
+
+                // Already invalidated records are not counted again.
+                EXPECT(store.InvalidateProjectContexts(proj, 5, "again") == 0);
+                // A null epoch applies to every epoch of the project.
+                EXPECT(store.InvalidateProjectContexts(proj, std::nullopt, "project context reset") == 1);
+                EXPECT(store.LoadContextSnapshot("snap-c")->state == "STALE");
+                EXPECT(store.LoadContextSnapshot("snap-c")->errorMessage == "project context reset");
+                EXPECT(store.InvalidateProjectContexts(proj, std::nullopt, "nothing left") == 0);
+            }
+
+            CASES_END();
+        }
         }
 
         fs::remove_all(folder);

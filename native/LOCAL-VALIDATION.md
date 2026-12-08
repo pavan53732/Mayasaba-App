@@ -7624,3 +7624,28 @@ Artifact identity for every result in this section:
 The first run against the final artifact recorded criterion 23 FAIL while every other criterion passed (20 PASS, 2 INCONCLUSIVE, 1 FAIL). The trace shows why it is intermittent: the trigger fired on a settled event, but the remainder of the same three-notch wheel burst started a new animation immediately after the prepend, so the product classified that motion as reader input and aborted the anchor reconcile (`older-recomp-abort pass=1 reason=reader-interacted`; published `top-visible=seeded-paging-00071` against anchor `seeded-paging-00072`). Yielding to a reader who keeps scrolling is the product's documented behaviour, so the stimulus, not the product, was wrong: the criterion tests anchor preservation across a scroll-to-top, not across scrolling that continues through the prepend. The harness now sends one notch per batch with a 0.9 s settle once the timeline is within 1.5 % of the top. Run 8 then recorded `older-recomp pass=1`, `older-recomp pass=2`, `older-recomp-done pass=2`, and the published top-visible equal to the anchored submission id; the hold read repeated the same identity. Run 8 finished 21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN.
 
 The final run's Action Center sequence also realized both list rows (list height 60) and described both items in the details projection, so the header-floor correction is evidenced in the same artifact.
+## 39. Context Synchronizer Persistence and Plan-Sync Wiring (2026-12-08)
+
+Artifact identity: `Mayasaba.exe` SHA-256 `DFC6BED73BF2997280D34371B3B07A145E9E74948E7B5609B8419117E5C2EEA9`, `MainWindow.xbf` SHA-256 `2AA2DE50080DB04A4E25DD7925CBB33F87F1D5A26B191F41B4017528C0DBA6D7`.
+
+Before this change the Context Synchronizer's owning records were never written. `Storage.h` declared eleven context methods that had no definitions anywhere, and the plan-sync path kept its snapshot inside `engineering_requests.payload_json` and its applications inside `synchronization_barriers.payload_json` and `cli_plan_applications`, so `context_snapshots` and `context_applications` stayed empty. The same investigation found that the extended MCF API in `Storage.h` is likewise declared only: no `Storage::*Mcf*` method is defined, and the adapters are invoked directly by the turn orchestrator. `native/README.md` was corrected for both.
+
+### 39.1 Product change
+
+- `Storage.cpp`: implemented `CreateContextSnapshot`, `UpdateContextSnapshotState`, `LoadContextSnapshot`, `LoadContextSnapshotByDigest`, `LoadContextSnapshots`, `UpsertContextApplication`, `LoadContextApplication`, `LoadContextApplicationsForSnapshot`, `InvalidateProjectContexts`, `QueryContextBarrier` and `AllThreeContextApplied`. Every mutation admits through `AdmitWrite_locked` before preparing any statement, runs in `BEGIN IMMEDIATE`, and rolls back on failure. The schema's immutability trigger remains the guard for identity fields.
+- `PlanSyncService.*`: `SqlitePlanSyncRepository::SaveRequest` persists the plan snapshot through the owning API (lookup by digest first, so repeated saves are idempotent; `contextVersion` is the next free version for the project/epoch). `RecordPlanApplication` upserts one `APPLIED` application per verified receipt. `EvaluateReadinessForTaskLeases` additionally requires `QueryContextBarrier(...).allApplied`. `InvalidateForEpochOrPlanChange` also invalidates the owning records. `IPlanSyncRepository` gained the corresponding methods, and the in-memory implementation keeps equivalent state.
+
+### 39.2 Executed verification
+
+| Check | Observed result |
+|---|---|
+| `storage_tests.exe` | exit 0, `PASS: 121 of 121 executed native regression groups` (new group 121 covers snapshot immutability, digest lookup, application upsert, three-CLI barrier, partial coverage and epoch-scoped invalidation) |
+| `council_tests.exe` | exit 0, 6 passed / 0 failed; M3-5 six-step PlanSync and barrier now also asserts the owning snapshot/application records at each stage |
+| `workflow_integration_tests.exe` | exit 0, W-1 and W-2 PASSED |
+| `verify_e2e_workflow_native.py` | exit 0, Test A and Test B PASSED; production DB hash unchanged |
+| `test_full_ui_acceptance.py` | 21 PASS, 2 INCONCLUSIVE (criteria 11/12, OLE drag-drop), 0 FAIL, 0 NOT_RUN; exit 0 |
+| `verify_turn_native.py` | exit 0 |
+
+### 39.3 Remaining limitation
+
+The plan-application receipt is still assembled from the barrier's own epoch, graph revision and digest after a successful controller-invoked headless turn; `isTransportAckOnly` and `proseOnlyUnderstood` are set without parsing CLI output. The persisted `observationMethod` states exactly that basis, so the record does not claim more than was observed, but the evidence-grammar gap (what a CLI must return to prove it applied the plan) remains open and requires a product decision. Live three-CLI evidence remains unavailable on this machine (D-11 tie / missing pin).

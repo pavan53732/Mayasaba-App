@@ -26,8 +26,8 @@
 
 The native application implements the thirteen layers and the end-to-end workflow (see [LOCAL-VALIDATION.md](LOCAL-VALIDATION.md) §37–§38), but it is not certified. What genuinely remains:
 
-- MCF-v2 transport: durable envelope, receipt, retry and dead-letter state exist in `DeliveryContract.*` and `Storage.*`, but no dispatch loop calls `LoadDueMcfOutbox`, so nothing is delivered.
-- A dedicated Context Synchronizer owner: context snapshot/application records and the plan-sync barrier exist in `Storage.*` and `PlanSyncService.*`, but `CreateContextSnapshot`/`UpsertContextApplication` have no product caller.
+- MCF-v2 fabric: `DeliveryContract.*` implements the envelope, receipt, retry, idempotency and sequence contracts, and `Storage.h` declares the extended MCF API beside its schema-v6 tables, but none of those Storage methods is defined or called, no transport or dispatcher exists, and the adapters are still invoked directly. Only the base outbox/inbox/receipt path (`CommitCommand`, `AdmitInboxEnvelope`) is implemented and tested.
+- A dedicated Context Synchronizer owner class: the plan-sync path now writes the owning snapshot/application records and readiness consults the barrier through `PlanSyncService.*` and `Storage.*`, but no separate `ContextSynchronizer` type exists; the responsibility is split across those two files.
 - Retention scheduling: the R05 retention classes and the startup/changed-day/80 % evaluation loop are not implemented (declared gaps in the validation record).
 - Pre-effect confinement proof for every admitted execution profile. `execution_tests` exercises AppContainer, RestrictedLowIntegrity and WorkspaceWrite boundaries, but C10 Gate I3 remains an evidence question; a Job Object is lifecycle ownership, not containment.
 - Live three-CLI evidence on this machine: the installed CLIs are in the documented D-11 tie / missing-pin state, and the product truthfully refuses Start instead of fabricating replies.

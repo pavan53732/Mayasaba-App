@@ -30,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mayasaba::plansync
@@ -257,6 +258,45 @@ namespace mayasaba::plansync
         std::vector<gateway::Cli> pendingOrMismatchedClis;
     };
 
+    // One CLI's verified application of a frozen plan context snapshot, as owned by the
+    // Context Synchronizer. Mirrors Storage::ContextApplicationRecord without making this
+    // header depend on Storage.
+    struct PlanContextApplication
+    {
+        std::string applicationId;
+        std::string snapshotId;
+        std::string projectId;
+        std::uint64_t approvedEpoch{ 0 };
+        std::string contextDigest;
+        std::string cliKey; // "hermes" | "kilo-code" | "claude-code"
+        std::string sessionId;
+        std::string state; // APPLIED | STALE | ...
+        std::string envelopeId;
+        std::string observationMethod;
+        std::string errorMessage;
+        std::string appliedAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    // Read-only projection of the owning Context Synchronizer barrier for one
+    // (project, approved epoch, context digest) identity.
+    struct ContextBarrierQuery
+    {
+        bool queried{ true }; // false when the owning query could not be evaluated
+        bool allApplied{ false };
+        bool snapshotFound{ false };
+        std::string snapshotId;
+        std::vector<std::string> missingOrStaleClis;
+        std::string reasonEn;
+    };
+
+    struct ContextInvalidationResult
+    {
+        bool ok{ false };
+        std::size_t snapshotsInvalidated{ 0 };
+        std::string errorEn;
+    };
+
     struct AuthorizePlanInput
     {
         std::uint64_t expectedEpoch{ 0 };
@@ -319,6 +359,15 @@ namespace mayasaba::plansync
 
         virtual bool SaveBarrier(SynchronizationBarrierRecord const& barrier, std::string& errorEn) = 0;
         virtual std::optional<SynchronizationBarrierRecord> GetBarrier(std::string const& barrierId) const = 0;
+
+        // Context Synchronizer owning records (schema v6). The SQLite implementation
+        // delegates to Storage; the in-memory implementation keeps equivalent state.
+        virtual bool SaveContextApplication(PlanContextApplication const& application, std::string& errorEn) = 0;
+        virtual ContextBarrierQuery QueryContextBarrier(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest) const = 0;
+        virtual ContextInvalidationResult InvalidateProjectContexts(
+            std::string const& projectId, std::optional<std::uint64_t> approvedEpoch,
+            std::string const& reason) = 0;
     };
 
     class InMemoryPlanSyncRepository final : public IPlanSyncRepository
@@ -331,11 +380,20 @@ namespace mayasaba::plansync
         bool SaveBarrier(SynchronizationBarrierRecord const& barrier, std::string& errorEn) override;
         std::optional<SynchronizationBarrierRecord> GetBarrier(std::string const& barrierId) const override;
 
+        bool SaveContextApplication(PlanContextApplication const& application, std::string& errorEn) override;
+        ContextBarrierQuery QueryContextBarrier(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest) const override;
+        ContextInvalidationResult InvalidateProjectContexts(
+            std::string const& projectId, std::optional<std::uint64_t> approvedEpoch,
+            std::string const& reason) override;
+
     private:
         mutable std::mutex mutex_;
         std::unordered_map<std::string, EngineeringRequestRecord> requests_;
         std::unordered_map<std::string, std::string> idempotencyIndex_;
         std::unordered_map<std::string, SynchronizationBarrierRecord> barriers_;
+        std::unordered_map<std::string, PlanContextApplication> contextApplications_;
+        std::unordered_set<std::string> invalidatedContexts_;
     };
 
     class SqlitePlanSyncRepository final : public IPlanSyncRepository
@@ -353,6 +411,13 @@ namespace mayasaba::plansync
 
         bool SaveBarrier(SynchronizationBarrierRecord const& barrier, std::string& errorEn) override;
         std::optional<SynchronizationBarrierRecord> GetBarrier(std::string const& barrierId) const override;
+
+        bool SaveContextApplication(PlanContextApplication const& application, std::string& errorEn) override;
+        ContextBarrierQuery QueryContextBarrier(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest) const override;
+        ContextInvalidationResult InvalidateProjectContexts(
+            std::string const& projectId, std::optional<std::uint64_t> approvedEpoch,
+            std::string const& reason) override;
 
     private:
         struct Impl;

@@ -11695,4 +11695,506 @@ namespace mayasaba
         r.payloadJson = Text(q.value, 4);
         return r;
     }
+
+    // ------------------------------------------------------------------
+    // Schema v6: Context Synchronizer persistence & barrier queries
+    //
+    // These are the storage-owned records of the Context Synchronizer: an
+    // immutable snapshot identity (payload, digest, project, epoch, version)
+    // with a mutable lifecycle state, and one application row per
+    // (snapshot, CLI, session). Free row readers use the SQLite C API
+    // directly because the Storage member helpers are not reachable from a
+    // free function (see AGENTS.md §17.11).
+    // ------------------------------------------------------------------
+    namespace
+    {
+        std::string ContextColumnText(sqlite3_stmt* s, int idx)
+        {
+            auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+            int const len = sqlite3_column_bytes(s, idx);
+            return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+        }
+
+        ContextSnapshotRecord ReadContextSnapshotRow(sqlite3_stmt* s)
+        {
+            ContextSnapshotRecord r;
+            r.snapshotId = ContextColumnText(s, 0);
+            r.projectId = ContextColumnText(s, 1);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 2));
+            r.contextVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 3));
+            r.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(s, 4));
+            r.purpose = ContextColumnText(s, 5);
+            r.coverageResult = ContextColumnText(s, 6);
+            r.state = ContextColumnText(s, 7);
+            r.canonicalPayload = ContextColumnText(s, 8);
+            r.contextDigest = ContextColumnText(s, 9);
+            r.sourceManifestJson = ContextColumnText(s, 10);
+            r.omittedDependenciesJson = ContextColumnText(s, 11);
+            r.errorMessage = ContextColumnText(s, 12);
+            r.createdAtUtc = ContextColumnText(s, 13);
+            r.updatedAtUtc = ContextColumnText(s, 14);
+            return r;
+        }
+
+        ContextApplicationRecord ReadContextApplicationRow(sqlite3_stmt* s)
+        {
+            ContextApplicationRecord r;
+            r.applicationId = ContextColumnText(s, 0);
+            r.snapshotId = ContextColumnText(s, 1);
+            r.projectId = ContextColumnText(s, 2);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 3));
+            r.contextDigest = ContextColumnText(s, 4);
+            r.cliKey = ContextColumnText(s, 5);
+            r.sessionId = ContextColumnText(s, 6);
+            r.state = ContextColumnText(s, 7);
+            r.envelopeId = ContextColumnText(s, 8);
+            r.observationMethod = ContextColumnText(s, 9);
+            r.errorMessage = ContextColumnText(s, 10);
+            r.appliedAtUtc = ContextColumnText(s, 11);
+            r.updatedAtUtc = ContextColumnText(s, 12);
+            return r;
+        }
+
+        constexpr char const* kContextSnapshotColumns =
+            "snapshot_id, project_id, approved_epoch, context_version, graph_revision, purpose, "
+            "coverage_result, state, canonical_payload, context_digest, source_manifest_json, "
+            "omitted_dependencies_json, error_message, created_at_utc, updated_at_utc";
+
+        constexpr char const* kContextApplicationColumns =
+            "application_id, snapshot_id, project_id, approved_epoch, context_digest, cli_key, "
+            "session_id, state, envelope_id, observation_method, error_message, applied_at_utc, updated_at_utc";
+
+        // The pinned winsqlite3 shim does not declare SQLITE_CONSTRAINT or the extended
+        // result-code API, so the base result code is used and the conflicting identity is
+        // established by querying the rows that could conflict.
+        constexpr int kSqliteConstraint = 19;
+    }
+
+    ContextSnapshotRecord Storage::CreateContextSnapshot(ContextSnapshotRecord const& snapshot)
+    {
+        if (snapshot.snapshotId.empty() || snapshot.projectId.empty() ||
+            snapshot.contextDigest.empty() || snapshot.state.empty())
+            throw std::runtime_error(
+                "Invalid ContextSnapshotRecord: snapshotId, projectId, contextDigest and state are required");
+
+        std::lock_guard lock(mutex_);
+        // Admission before any statement is prepared (AGENTS.md §11).
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO context_snapshots(snapshot_id, project_id, approved_epoch, context_version, "
+                "graph_revision, purpose, coverage_result, state, canonical_payload, context_digest, "
+                "source_manifest_json, omitted_dependencies_json, error_message, created_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,"
+                "CASE WHEN ?14='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?14 END,"
+                "CASE WHEN ?15='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?15 END);");
+            Bind(q.value, 1, snapshot.snapshotId);
+            Bind(q.value, 2, snapshot.projectId);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(snapshot.approvedEpoch));
+            sqlite3_bind_int64(q.value, 4, static_cast<sqlite3_int64>(snapshot.contextVersion));
+            sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(snapshot.graphRevision));
+            Bind(q.value, 6, snapshot.purpose);
+            Bind(q.value, 7, snapshot.coverageResult);
+            Bind(q.value, 8, snapshot.state);
+            Bind(q.value, 9, snapshot.canonicalPayload);
+            Bind(q.value, 10, snapshot.contextDigest);
+            Bind(q.value, 11, snapshot.sourceManifestJson);
+            Bind(q.value, 12, snapshot.omittedDependenciesJson);
+            Bind(q.value, 13, snapshot.errorMessage);
+            Bind(q.value, 14, snapshot.createdAtUtc);
+            Bind(q.value, 15, snapshot.updatedAtUtc);
+
+            int const rc = sqlite3_step(q.value);
+            if (rc == kSqliteConstraint)
+            {
+                // Name the identity that actually conflicted. A foreign-key failure is a
+                // missing project, not a duplicate snapshot, and must not be reported as one.
+                bool idExists = false;
+                {
+                    Statement probe(db_, "SELECT 1 FROM context_snapshots WHERE snapshot_id=?1;");
+                    Bind(probe.value, 1, snapshot.snapshotId);
+                    idExists = sqlite3_step(probe.value) == SQLITE_ROW;
+                }
+                if (idExists)
+                    throw std::runtime_error(
+                        "A context snapshot with id '" + snapshot.snapshotId +
+                        "' already exists; nothing was recorded.");
+                bool projectExists = false;
+                {
+                    Statement probe(db_, "SELECT 1 FROM projects WHERE id=?1;");
+                    Bind(probe.value, 1, snapshot.projectId);
+                    projectExists = sqlite3_step(probe.value) == SQLITE_ROW;
+                }
+                if (!projectExists)
+                    throw std::runtime_error(
+                        "Context snapshot project '" + snapshot.projectId +
+                        "' does not exist, so the snapshot was not recorded.");
+                throw std::runtime_error(
+                    "A context snapshot already exists for project '" + snapshot.projectId +
+                    "', approved epoch " + std::to_string(snapshot.approvedEpoch) +
+                    " and context version " + std::to_string(snapshot.contextVersion) +
+                    "; nothing was recorded.");
+            }
+            Check(rc, db_);
+
+            Statement read(db_, (std::string("SELECT ") + kContextSnapshotColumns +
+                                 " FROM context_snapshots WHERE snapshot_id=?1;").c_str());
+            Bind(read.value, 1, snapshot.snapshotId);
+            if (sqlite3_step(read.value) != SQLITE_ROW)
+                throw std::runtime_error(
+                    "The context snapshot could not be read back after it was recorded.");
+            ContextSnapshotRecord const stored = ReadContextSnapshotRow(read.value);
+            Exec("COMMIT;");
+            return stored;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::UpdateContextSnapshotState(std::string const& snapshotId, std::string const& newState,
+                                             std::string const& errorMessage)
+    {
+        if (snapshotId.empty())
+            throw std::runtime_error("A context snapshot id is required; nothing was changed.");
+        if (newState.empty())
+            throw std::runtime_error("A context snapshot state cannot be blank; nothing was changed.");
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "UPDATE context_snapshots SET state=?2, error_message=?3, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE snapshot_id=?1;");
+            Bind(q.value, 1, snapshotId);
+            Bind(q.value, 2, newState);
+            Bind(q.value, 3, errorMessage);
+            Check(sqlite3_step(q.value), db_);
+            if (sqlite3_changes(db_) == 0)
+                throw std::runtime_error(
+                    "No context snapshot with id '" + snapshotId + "' exists; nothing was changed.");
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<ContextSnapshotRecord> Storage::LoadContextSnapshot(std::string const& snapshotId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kContextSnapshotColumns +
+                          " FROM context_snapshots WHERE snapshot_id=?1;").c_str());
+        Bind(q.value, 1, snapshotId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadContextSnapshotRow(q.value);
+    }
+
+    std::optional<ContextSnapshotRecord> Storage::LoadContextSnapshotByDigest(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kContextSnapshotColumns +
+                          " FROM context_snapshots WHERE project_id=?1 AND approved_epoch=?2 "
+                          "AND context_digest=?3 ORDER BY context_version DESC LIMIT 1;").c_str());
+        Bind(q.value, 1, projectId);
+        sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(approvedEpoch));
+        Bind(q.value, 3, contextDigest);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadContextSnapshotRow(q.value);
+    }
+
+    std::vector<ContextSnapshotRecord> Storage::LoadContextSnapshots(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ContextSnapshotRecord> out;
+        Statement q(db_, (std::string("SELECT ") + kContextSnapshotColumns +
+                          " FROM context_snapshots WHERE project_id=?1 "
+                          "ORDER BY context_version ASC, snapshot_id ASC;").c_str());
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadContextSnapshotRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    ContextApplicationRecord Storage::UpsertContextApplication(ContextApplicationRecord const& application)
+    {
+        if (application.snapshotId.empty() || application.cliKey.empty() || application.sessionId.empty())
+            throw std::runtime_error(
+                "Invalid ContextApplicationRecord: snapshotId, cliKey and sessionId are required");
+        if (application.state.empty())
+            throw std::runtime_error("Invalid ContextApplicationRecord: state is required");
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string const applicationId =
+                application.applicationId.empty() ? NewUuid() : application.applicationId;
+            Statement q(db_,
+                "INSERT INTO context_applications(application_id, snapshot_id, project_id, approved_epoch, "
+                "context_digest, cli_key, session_id, state, envelope_id, observation_method, error_message, "
+                "applied_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,"
+                "CASE WHEN ?13='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?13 END) "
+                "ON CONFLICT(snapshot_id, cli_key, session_id) DO UPDATE SET "
+                "state=excluded.state, envelope_id=excluded.envelope_id, "
+                "observation_method=excluded.observation_method, error_message=excluded.error_message, "
+                "applied_at_utc=excluded.applied_at_utc, updated_at_utc=excluded.updated_at_utc;");
+            Bind(q.value, 1, applicationId);
+            Bind(q.value, 2, application.snapshotId);
+            Bind(q.value, 3, application.projectId);
+            sqlite3_bind_int64(q.value, 4, static_cast<sqlite3_int64>(application.approvedEpoch));
+            Bind(q.value, 5, application.contextDigest);
+            Bind(q.value, 6, application.cliKey);
+            Bind(q.value, 7, application.sessionId);
+            Bind(q.value, 8, application.state);
+            Bind(q.value, 9, application.envelopeId);
+            Bind(q.value, 10, application.observationMethod);
+            Bind(q.value, 11, application.errorMessage);
+            Bind(q.value, 12, application.appliedAtUtc);
+            Bind(q.value, 13, application.updatedAtUtc);
+
+            int const rc = sqlite3_step(q.value);
+            if (rc == kSqliteConstraint)
+            {
+                // A composite-identity conflict is handled by DO UPDATE, so a constraint
+                // failure here is either the application id colliding with a different
+                // identity or a missing snapshot/project reference.
+                bool idTakenByOtherIdentity = false;
+                {
+                    Statement probe(db_,
+                        "SELECT 1 FROM context_applications WHERE application_id=?1 "
+                        "AND NOT (snapshot_id=?2 AND cli_key=?3 AND session_id=?4);");
+                    Bind(probe.value, 1, applicationId);
+                    Bind(probe.value, 2, application.snapshotId);
+                    Bind(probe.value, 3, application.cliKey);
+                    Bind(probe.value, 4, application.sessionId);
+                    idTakenByOtherIdentity = sqlite3_step(probe.value) == SQLITE_ROW;
+                }
+                if (idTakenByOtherIdentity)
+                    throw std::runtime_error(
+                        "A context application with id '" + applicationId +
+                        "' already exists for a different (snapshot, CLI, session) identity; nothing was changed.");
+            }
+            Check(rc, db_);
+
+            Statement read(db_, (std::string("SELECT ") + kContextApplicationColumns +
+                                 " FROM context_applications WHERE snapshot_id=?1 AND cli_key=?2 "
+                                 "AND session_id=?3;").c_str());
+            Bind(read.value, 1, application.snapshotId);
+            Bind(read.value, 2, application.cliKey);
+            Bind(read.value, 3, application.sessionId);
+            if (sqlite3_step(read.value) != SQLITE_ROW)
+                throw std::runtime_error(
+                    "The context application could not be read back after it was recorded.");
+            ContextApplicationRecord const stored = ReadContextApplicationRow(read.value);
+            Exec("COMMIT;");
+            return stored;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<ContextApplicationRecord> Storage::LoadContextApplication(
+        std::string const& snapshotId, std::string const& cliKey, std::string const& sessionId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kContextApplicationColumns +
+                          " FROM context_applications WHERE snapshot_id=?1 AND cli_key=?2 "
+                          "AND session_id=?3;").c_str());
+        Bind(q.value, 1, snapshotId);
+        Bind(q.value, 2, cliKey);
+        Bind(q.value, 3, sessionId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadContextApplicationRow(q.value);
+    }
+
+    std::vector<ContextApplicationRecord> Storage::LoadContextApplicationsForSnapshot(
+        std::string const& snapshotId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ContextApplicationRecord> out;
+        Statement q(db_, (std::string("SELECT ") + kContextApplicationColumns +
+                          " FROM context_applications WHERE snapshot_id=?1 "
+                          "ORDER BY cli_key ASC, session_id ASC;").c_str());
+        Bind(q.value, 1, snapshotId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadContextApplicationRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    std::size_t Storage::InvalidateProjectContexts(std::string const& projectId,
+                                                   std::optional<std::uint64_t> approvedEpoch,
+                                                   std::string const& reason)
+    {
+        if (projectId.empty())
+            throw std::runtime_error("A project id is required; nothing was invalidated.");
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::size_t snapshotCount = 0;
+            {
+                Statement q(db_, approvedEpoch.has_value()
+                    ? "UPDATE context_snapshots SET state='STALE', error_message=?3, "
+                      "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                      "WHERE project_id=?1 AND approved_epoch=?2 AND state NOT IN ('STALE','FAILED');"
+                    : "UPDATE context_snapshots SET state='STALE', error_message=?2, "
+                      "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                      "WHERE project_id=?1 AND state NOT IN ('STALE','FAILED');");
+                Bind(q.value, 1, projectId);
+                if (approvedEpoch.has_value())
+                {
+                    sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(*approvedEpoch));
+                    Bind(q.value, 3, reason);
+                }
+                else
+                {
+                    Bind(q.value, 2, reason);
+                }
+                Check(sqlite3_step(q.value), db_);
+                snapshotCount = static_cast<std::size_t>(sqlite3_changes(db_));
+            }
+            {
+                Statement q(db_, approvedEpoch.has_value()
+                    ? "UPDATE context_applications SET state='STALE', error_message=?3, "
+                      "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                      "WHERE project_id=?1 AND approved_epoch=?2 AND state NOT IN ('STALE','FAILED');"
+                    : "UPDATE context_applications SET state='STALE', error_message=?2, "
+                      "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                      "WHERE project_id=?1 AND state NOT IN ('STALE','FAILED');");
+                Bind(q.value, 1, projectId);
+                if (approvedEpoch.has_value())
+                {
+                    sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(*approvedEpoch));
+                    Bind(q.value, 3, reason);
+                }
+                else
+                {
+                    Bind(q.value, 2, reason);
+                }
+                Check(sqlite3_step(q.value), db_);
+            }
+            Exec("COMMIT;");
+            return snapshotCount;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    SynchronizationBarrierStatus Storage::QueryContextBarrier(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest)
+    {
+        // Composes the individually locked reads below; taking mutex_ here and then
+        // calling them would deadlock a non-recursive mutex. Each read is atomic, and
+        // a concurrent invalidation between them can only make the barrier fail closed.
+        SynchronizationBarrierStatus status;
+        status.projectId = projectId;
+        status.approvedEpoch = approvedEpoch;
+        status.contextDigest = contextDigest;
+
+        auto const snapshot = LoadContextSnapshotByDigest(projectId, approvedEpoch, contextDigest);
+        if (!snapshot.has_value())
+        {
+            status.snapshotFound = false;
+            status.allApplied = false;
+            status.reasonEn = "No context snapshot exists for project '" + projectId +
+                              "' at approved epoch " + std::to_string(approvedEpoch) +
+                              " with context digest '" + contextDigest + "'.";
+            return status;
+        }
+
+        status.snapshotFound = true;
+        status.snapshotId = snapshot->snapshotId;
+        status.snapshotValid =
+            snapshot->state == "FROZEN" || snapshot->state == "DELIVERED" || snapshot->state == "APPLIED";
+        status.completeCoverage = snapshot->coverageResult == "COMPLETE";
+        status.applications = LoadContextApplicationsForSnapshot(snapshot->snapshotId);
+
+        static char const* const kRequiredClis[] = {"hermes", "kilo-code", "claude-code"};
+        for (char const* cliKey : kRequiredClis)
+        {
+            bool applied = false;
+            for (auto const& application : status.applications)
+            {
+                if (application.cliKey == cliKey &&
+                    application.projectId == snapshot->projectId &&
+                    application.approvedEpoch == snapshot->approvedEpoch &&
+                    application.contextDigest == snapshot->contextDigest &&
+                    application.state == "APPLIED")
+                {
+                    applied = true;
+                    break;
+                }
+            }
+            if (!applied) status.missingOrStaleClis.push_back(cliKey);
+        }
+
+        status.allApplied = status.snapshotFound && status.snapshotValid &&
+                            status.completeCoverage && status.missingOrStaleClis.empty();
+
+        if (status.allApplied)
+        {
+            status.reasonEn = "All three CLIs applied context snapshot '" + snapshot->snapshotId + "'.";
+        }
+        else
+        {
+            std::string reason = "Synchronization barrier not satisfied for context snapshot '" +
+                                 snapshot->snapshotId + "'";
+            bool first = true;
+            auto append = [&](std::string const& detail) {
+                reason += first ? ": " : "; ";
+                reason += detail;
+                first = false;
+            };
+            if (!status.snapshotValid)
+                append("snapshot state '" + snapshot->state +
+                       "' is not one of FROZEN, DELIVERED or APPLIED");
+            if (!status.completeCoverage)
+                append("coverage is '" + snapshot->coverageResult + "', not COMPLETE");
+            if (!status.missingOrStaleClis.empty())
+            {
+                std::string keys;
+                for (auto const& key : status.missingOrStaleClis)
+                    keys += (keys.empty() ? "" : ", ") + key;
+                append("no APPLIED application for: " + keys);
+            }
+            status.reasonEn = reason + ".";
+        }
+        return status;
+    }
+
+    bool Storage::AllThreeContextApplied(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest)
+    {
+        return QueryContextBarrier(projectId, approvedEpoch, contextDigest).allApplied;
+    }
 }

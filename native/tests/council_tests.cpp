@@ -688,6 +688,8 @@ namespace
 
         std::string const projId = "proj-sync-1";
         std::uint64_t const epoch = 1;
+        // Context Synchronizer records reference projects(id), so the project must exist.
+        storage.BindProject(projId, "PlanSync Project", "C:/Projects/PlanSync");
 
         // Step 1: InitiateEngineeringRequest
         EngineeringRequestInput reqInput;
@@ -821,6 +823,17 @@ namespace
         std::string const barrierId = barRes.value->barrierId;
         EXPECT(barRes.value->state == BarrierState::Waiting);
 
+        // The plan snapshot is now an owning Context Synchronizer record, not only a
+        // field inside engineering_requests.payload_json.
+        auto const persistedSnap =
+            storage.LoadContextSnapshotByDigest(projId, epoch, barRes.value->contextDigest);
+        EXPECT(persistedSnap.has_value());
+        EXPECT(persistedSnap->snapshotId == barRes.value->contextSnapshotId);
+        EXPECT(persistedSnap->graphRevision == barRes.value->graphRevision);
+        EXPECT(persistedSnap->contextVersion > 0);
+        EXPECT(persistedSnap->contextDigest == barRes.value->contextDigest);
+        EXPECT(persistedSnap->state == "FROZEN");
+
         // Task leases must be blocked while barrier is waiting
         auto readiness1 = syncService.EvaluateReadinessForTaskLeases(requestId);
         EXPECT(!readiness1.readyForTaskLeases);
@@ -834,6 +847,15 @@ namespace
         PlanApplicationReceipt rcpt2{ "rcpt-k", barrierId, Cli::KiloCode, "sess-k", epoch, gRev, planDig, false, false, {}, UtcTimestampNow() };
         EXPECT(syncService.RecordPlanApplication(rcpt1).ok);
         EXPECT(syncService.RecordPlanApplication(rcpt2).ok);
+
+        // Two verified receipts -> two owning APPLIED applications, barrier incomplete.
+        auto const appsAfterTwo =
+            storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId);
+        EXPECT(appsAfterTwo.size() == 2);
+        for (auto const& app : appsAfterTwo) EXPECT(app.state == "APPLIED");
+        auto const barrierAfterTwo = storage.QueryContextBarrier(projId, epoch, planDig);
+        EXPECT(barrierAfterTwo.snapshotFound);
+        EXPECT(!barrierAfterTwo.allApplied);
 
         auto readiness2 = syncService.EvaluateReadinessForTaskLeases(requestId);
         EXPECT(!readiness2.readyForTaskLeases);
@@ -851,10 +873,32 @@ namespace
         EXPECT(fullSyncRes.ok);
         EXPECT(fullSyncRes.value->state == BarrierState::Satisfied || fullSyncRes.value->state == BarrierState::Released);
 
+        // Three verified receipts -> three owning APPLIED applications, barrier satisfied.
+        auto const appsAfterThree =
+            storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId);
+        EXPECT(appsAfterThree.size() == 3);
+        for (auto const& app : appsAfterThree) EXPECT(app.state == "APPLIED");
+        EXPECT(storage.QueryContextBarrier(projId, epoch, planDig).allApplied);
+        // Repeated re-saves of the same request must not create a second snapshot.
+        EXPECT(storage.LoadContextSnapshots(projId).size() == 1);
+
         // Now all 3 CLIs are synchronized on (approvedEpoch, graphRevision, contextDigest) -> Task leases ready!
         auto readinessFinal = syncService.EvaluateReadinessForTaskLeases(requestId);
         EXPECT(readinessFinal.readyForTaskLeases);
         EXPECT(readinessFinal.pendingOrMismatchedClis.empty());
+
+        // Epoch or plan change invalidates the owning context records with the barrier.
+        auto const invalidated = syncService.InvalidateForEpochOrPlanChange(
+            requestId, "Approved epoch changed during test.");
+        EXPECT(invalidated.ok);
+
+        auto const staleSnap = storage.LoadContextSnapshot(barRes.value->contextSnapshotId);
+        EXPECT(staleSnap.has_value());
+        EXPECT(staleSnap->state == "STALE");
+        for (auto const& app : storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId))
+            EXPECT(app.state == "STALE");
+        EXPECT(!storage.QueryContextBarrier(projId, epoch, planDig).allApplied);
+        EXPECT(!syncService.EvaluateReadinessForTaskLeases(requestId).readyForTaskLeases);
     }
 
     // ------------------------------------------------------------------
