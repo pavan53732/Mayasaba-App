@@ -142,11 +142,14 @@ CRITERIA = (
     ("C5", "high_contrast"),
     ("C6", "reduced_motion"),
     ("C7", "dpi_layout"),
+    ("C8", "command_palette"),
 )
 
 VK_TAB = 0x09
 VK_RETURN = 0x0D
 VK_DOWN = 0x28
+VK_CONTROL = 0x11
+VK_K = 0x4B
 
 # ---------------------------------------------------------------------------
 # Run logging
@@ -1749,6 +1752,123 @@ def check_dpi(win, cid, reg):
 
 
 # ---------------------------------------------------------------------------
+# Command palette (C8, UXE-11)
+# ---------------------------------------------------------------------------
+def send_ctrl_key(vk_code):
+    """Presses Ctrl plus one key with real input (SendInput).
+
+    The application reads the modifier state through GetKeyState, which a
+    posted WM_KEYDOWN does not update, so the palette shortcut cannot be
+    exercised with the posted-key helper the Tab walk uses. The target is
+    already foreground, so the input goes to it.
+    """
+    KEYEVENTF_KEYUP = 0x0002
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+    class INPUT(ctypes.Structure):
+        class _Input(ctypes.Union):
+            # The union is as large as the largest INPUT member (MOUSEINPUT on
+            # x64 is 32 bytes). Declaring only the keyboard member would make
+            # sizeof(INPUT) too small and SendInput would read the array at the
+            # wrong stride.
+            _fields_ = [("ki", KEYBDINPUT), ("_padding", ctypes.c_byte * 32)]
+
+        _anonymous_ = ("i",)
+        _fields_ = [("type", wintypes.DWORD), ("i", _Input)]
+
+    def key(vk, up=False):
+        item = INPUT()
+        item.type = 1  # INPUT_KEYBOARD
+        item.ki.wVk = vk
+        item.ki.dwFlags = KEYEVENTF_KEYUP if up else 0
+        return item
+
+    events = (INPUT * 4)(key(VK_CONTROL), key(vk_code), key(vk_code, True), key(VK_CONTROL, True))
+    return user32.SendInput(4, events, ctypes.sizeof(INPUT))
+
+
+def text_by_aid(win, aid):
+    observed = H.observe_by_aid(win, aid)
+    if not observed.is_found:
+        return None
+    return element_name(observed.element)
+
+
+def check_command_palette(win, cid, reg):
+    foreground_ok, foreground_detail = establish_foreground(win)
+    observations = {"foreground": foreground_detail}
+    if not foreground_ok:
+        reg.set(cid, "BLOCKED",
+                f"could not establish the OS foreground window ({foreground_detail}); "
+                f"the palette shortcut cannot be delivered",
+                observations)
+        return
+
+    def panel_visible():
+        panel = H.find_by_aid(win, "CommandPalettePanel")
+        return panel is not None and safe_visible(panel)
+
+    sent = send_ctrl_key(VK_K)
+    observations["send_input_events"] = sent
+    deadline = time.time() + 4.0
+    opened = False
+    while time.time() < deadline:
+        if panel_visible():
+            opened = True
+            break
+        time.sleep(0.05)
+    observations["opened_by_ctrl_k"] = opened
+    if not opened:
+        reg.set(cid, "FAIL", "Ctrl+K did not open the command palette within 4 s", observations)
+        return
+
+    query = H.observe_by_aid(win, "CommandPaletteQueryBox")
+    query_name = element_name(query.element) if query.is_found else ""
+    observations["query_found"] = query.is_found
+    observations["query_name"] = query_name
+
+    hint_initial = text_by_aid(win, "CommandPaletteHint")
+    set_text_value(query.element, "stop")
+    time.sleep(0.4)
+    hint_matched = text_by_aid(win, "CommandPaletteHint")
+    set_text_value(query.element, "zzzz-no-such-command")
+    time.sleep(0.4)
+    hint_unmatched = text_by_aid(win, "CommandPaletteHint")
+    observations.update({"hint_initial": hint_initial, "hint_matched": hint_matched,
+                         "hint_unmatched": hint_unmatched})
+
+    H.send_key_to_window(win.handle, H.VK_ESCAPE)
+    deadline = time.time() + 4.0
+    closed = False
+    while time.time() < deadline:
+        if not panel_visible():
+            closed = True
+            break
+        time.sleep(0.05)
+    observations["closed_by_escape"] = closed
+
+    problems = []
+    if not query.is_found or query_name != "Command palette query":
+        problems.append(f"query name {query_name!r}")
+    if not hint_matched or "No command matches" in hint_matched:
+        problems.append("a matching query produced no listed command")
+    if hint_unmatched != "No command matches the query.":
+        problems.append(f"an unmatched query did not say so ({hint_unmatched!r})")
+    if not closed:
+        problems.append("Escape did not close the palette")
+    if problems:
+        reg.set(cid, "FAIL", "command palette: " + "; ".join(problems), observations)
+    else:
+        reg.set(cid, "PASS",
+                "Ctrl+K opened the palette, its query filtered to a match and to an explicit "
+                "empty result, and Escape closed it", observations)
+
+
+# ---------------------------------------------------------------------------
 # Phase drivers
 # ---------------------------------------------------------------------------
 def run_guarded(reg, cid, function, *args, **kwargs):
@@ -1903,6 +2023,7 @@ def run_selector_and_chat_phase(args, ctx, reg):
         run_guarded(reg, "C5", check_high_contrast, win, "C5", reg, ctx)
         run_guarded(reg, "C6", check_reduced_motion, win, "C6", reg)
         run_guarded(reg, "C7", check_dpi, win, "C7", reg)
+        run_guarded(reg, "C8", check_command_palette, win, "C8", reg)
     finally:
         stop_app(proc, "Main")
 

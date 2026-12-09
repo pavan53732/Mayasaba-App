@@ -6156,8 +6156,22 @@ namespace winrt::Mayasaba::implementation
             OpenSearch();
             return;
         }
+        if (e.Key() == Windows::System::VirtualKey::K && isCtrl && !isShift)
+        {
+            e.Handled(true);
+            OpenCommandPalette();
+            return;
+        }
         if (e.Key() == Windows::System::VirtualKey::Escape)
         {
+            // The palette is a temporary overlay above the conversation, so it
+            // closes before the surfaces beneath it.
+            if (commandPaletteOpen_)
+            {
+                e.Handled(true);
+                CloseCommandPalette();
+                return;
+            }
             // The Action Center detail is the topmost dismissible surface when open, so it
             // is closed first, exactly like the attachment preview.
             if (actionCenterDetailsOpen_)
@@ -6605,6 +6619,154 @@ namespace winrt::Mayasaba::implementation
     void MainWindow::OnCloseSearch(IInspectable const&, RoutedEventArgs const&)
     {
         CloseSearch();
+    }
+
+    // ------------------------------------------------------------------
+    // Command palette (UXE-11)
+    // ------------------------------------------------------------------
+
+    void MainWindow::OpenCommandPalette()
+    {
+        if (commandPaletteOpen_ || windowClosed_) return;
+        commandPaletteOpen_ = true;
+        CommandPaletteQueryBox().Text(L"");
+        SetVisible(CommandPalettePanel(), true);
+        RefreshCommandPalette();
+        CommandPaletteQueryBox().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::CloseCommandPalette()
+    {
+        if (!commandPaletteOpen_) return;
+        commandPaletteOpen_ = false;
+        commandPaletteEntries_.clear();
+        CommandPaletteList().Items().Clear();
+        SetVisible(CommandPalettePanel(), false);
+        ComposerBox().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::OnCloseCommandPalette(IInspectable const&, RoutedEventArgs const&)
+    {
+        CloseCommandPalette();
+    }
+
+    void MainWindow::OnCommandPaletteQueryChanged(IInspectable const&, TextChangedEventArgs const&)
+    {
+        if (commandPaletteOpen_) RefreshCommandPalette();
+    }
+
+    // The catalog is built from the live control state, so the palette can never
+    // offer a command its visible control would refuse. Nothing here decides
+    // authority; it only decides what to list.
+    void MainWindow::RefreshCommandPalette()
+    {
+        mayasaba::ui::CommandPaletteState state;
+        state.projectBound = storage_ != nullptr && !activeProject_.empty();
+        state.projectClosed = projectClosed_;
+        state.busy = busy_;
+        state.pendingSubmission = !pendingAttemptId_.empty();
+        state.searchOpen = searchController_.IsOpen();
+        state.sessionsStarted = state.projectBound && orchestrator_ &&
+                                orchestrator_->IsProjectStarted(activeProject_);
+        state.sessionsPaused = state.sessionsStarted &&
+                               orchestrator_->IsProjectPaused(activeProject_);
+        state.actionCenterDetailsOpen = actionCenterDetailsOpen_;
+
+        auto const catalog = mayasaba::ui::BuildCommandCatalog(state);
+        std::wstring const query = std::wstring{ CommandPaletteQueryBox().Text() };
+        std::string queryUtf8;
+        for (wchar_t c : query)
+        {
+            // The catalog's text is ASCII; a non-ASCII query character simply
+            // cannot match, and is never silently dropped.
+            queryUtf8.push_back(c < 128 ? static_cast<char>(c) : '\x7f');
+        }
+        commandPaletteEntries_ = mayasaba::ui::FilterCommands(catalog, queryUtf8);
+
+        CommandPaletteList().Items().Clear();
+        for (auto const& entry : commandPaletteEntries_)
+        {
+            auto row = StackPanel();
+            row.Spacing(2);
+            row.Margin(Thickness(8, 6, 8, 6));
+            row.Opacity(entry.enabled ? 1.0 : 0.6);
+
+            auto title = TextBlock();
+            title.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            title.TextWrapping(TextWrapping::Wrap);
+            title.Text(Utf16(entry.labelEn) +
+                       (entry.gesture.empty() ? L"" : L"  ·  " + Utf16(entry.gesture)));
+            row.Children().Append(title);
+
+            auto detail = TextBlock();
+            detail.Style(Application::Current().Resources().Lookup(box_value(L"MayasabaMicroText")).as<Style>());
+            detail.TextWrapping(TextWrapping::Wrap);
+            detail.Text(entry.enabled
+                ? Utf16(entry.descriptionEn)
+                : Utf16(entry.descriptionEn + " Not available: " + entry.unavailableReasonEn));
+            row.Children().Append(detail);
+
+            CommandPaletteList().Items().Append(row);
+        }
+
+        CommandPaletteHint().Text(commandPaletteEntries_.empty()
+            ? L"No command matches the query."
+            : L"Enter runs the first enabled command. Unavailable commands state why. Escape closes.");
+    }
+
+    void MainWindow::OnCommandPaletteKeyDown(IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e)
+    {
+        if (e.Key() == Windows::System::VirtualKey::Escape)
+        {
+            e.Handled(true);
+            CloseCommandPalette();
+            return;
+        }
+        if (e.Key() == Windows::System::VirtualKey::Enter)
+        {
+            e.Handled(true);
+            for (auto const& entry : commandPaletteEntries_)
+            {
+                if (entry.enabled)
+                {
+                    InvokePaletteCommand(entry.id);
+                    break;
+                }
+            }
+        }
+    }
+
+    void MainWindow::OnCommandPaletteItemClick(IInspectable const&, ItemClickEventArgs const& e)
+    {
+        uint32_t index = 0;
+        if (!CommandPaletteList().Items().IndexOf(e.ClickedItem(), index)) return;
+        if (index >= commandPaletteEntries_.size()) return;
+        auto const entry = commandPaletteEntries_[index];
+        if (entry.enabled) InvokePaletteCommand(entry.id);
+    }
+
+    // Every branch calls the same handler as the visible control. The palette
+    // adds no authority, no confirmation, and no alternate path.
+    void MainWindow::InvokePaletteCommand(mayasaba::ui::CommandId id)
+    {
+        CloseCommandPalette();
+        switch (id)
+        {
+        case mayasaba::ui::CommandId::FocusComposer:
+            ComposerBox().Focus(FocusState::Programmatic);
+            break;
+        case mayasaba::ui::CommandId::OpenSearch: OnSearchMessagesClick(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::SendMessage: OnSend(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::ReconcileSend: OnSend(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::StartSessions: OnStart(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::PauseSessions: OnPause(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::ResumeSessions: OnResume(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::StopSessions: OnStop(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::ReopenProject: OnReopen(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::ShowActionCenterDetails: OnShowActionCenterDetails(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::SwitchProject: OnSwitchProject(nullptr, nullptr); break;
+        case mayasaba::ui::CommandId::ExitApplication: OnExit(nullptr, nullptr); break;
+        }
     }
 
     void MainWindow::OnSearchLoadMore(IInspectable const&, RoutedEventArgs const&)

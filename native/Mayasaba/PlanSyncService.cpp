@@ -597,6 +597,8 @@ namespace mayasaba::plansync
                << "\"requestId\":" << JsonQuote(b.requestId) << ","
                << "\"approvedEpoch\":" << b.approvedEpoch << ","
                << "\"graphRevision\":" << b.graphRevision << ","
+               << "\"planDigest\":" << JsonQuote(b.planDigest) << ","
+               << "\"snapshotDigest\":" << JsonQuote(b.snapshotDigest) << ","
                << "\"contextSnapshotId\":" << JsonQuote(b.contextSnapshotId) << ","
                << "\"contextDigest\":" << JsonQuote(b.contextDigest) << ","
                << "\"state\":" << static_cast<int>(b.state) << ","
@@ -640,6 +642,8 @@ namespace mayasaba::plansync
                 else if (k == "requestId") b.requestId = cur.ReadString();
                 else if (k == "approvedEpoch") b.approvedEpoch = cur.ReadU64();
                 else if (k == "graphRevision") b.graphRevision = cur.ReadU64();
+                else if (k == "planDigest") b.planDigest = cur.ReadString();
+                else if (k == "snapshotDigest") b.snapshotDigest = cur.ReadString();
                 else if (k == "contextSnapshotId") b.contextSnapshotId = cur.ReadString();
                 else if (k == "contextDigest") b.contextDigest = cur.ReadString();
                 else if (k == "state") b.state = static_cast<BarrierState>(cur.ReadU64());
@@ -1006,6 +1010,172 @@ namespace mayasaba::plansync
         return out;
     }
 
+    bool InMemoryPlanSyncRepository::CreateApplicationNonce(
+        ApplicationNonce const& nonce, std::string& errorEn)
+    {
+        std::lock_guard lock(mutex_);
+        if (nonce.nonce.empty())
+        {
+            errorEn = "An application nonce value is required.";
+            return false;
+        }
+        if (applicationNonces_.count(nonce.nonce) != 0)
+        {
+            errorEn = "An application nonce with this value already exists.";
+            return false;
+        }
+        // Only the newest challenge for one (barrier, CLI, session) stays usable.
+        for (auto& entry : applicationNonces_)
+        {
+            ApplicationNonce& existing = entry.second;
+            if (existing.state == "ISSUED" && existing.barrierId == nonce.barrierId &&
+                existing.cliKey == nonce.cliKey && existing.sessionId == nonce.sessionId)
+            {
+                existing.state = "EXPIRED";
+                existing.consumedAtUtc = UtcTimestampNow();
+            }
+        }
+        applicationNonces_[nonce.nonce] = nonce;
+        return true;
+    }
+
+    std::optional<ApplicationNonce> InMemoryPlanSyncRepository::LoadApplicationNonce(
+        std::string const& nonce) const
+    {
+        std::lock_guard lock(mutex_);
+        auto const it = applicationNonces_.find(nonce);
+        if (it == applicationNonces_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    ApplicationEvidenceStoreResult InMemoryPlanSyncRepository::RecordApplicationEvidence(
+        ApplicationNonce const& expected, ApplicationReceipt const& receipt, std::string& /*errorEn*/)
+    {
+        std::lock_guard lock(mutex_);
+        ApplicationEvidenceStoreResult out;
+        auto it = applicationNonces_.find(expected.nonce);
+        if (it == applicationNonces_.end())
+        {
+            out.errorCode = "NONCE_UNKNOWN";
+            out.reasonEn = "No application nonce with this value exists; the evidence is not accepted.";
+            return out;
+        }
+        ApplicationNonce& nonce = it->second;
+        out.nonce = nonce;
+        if (nonce.state == "EXPIRED")
+        {
+            out.errorCode = "NONCE_EXPIRED";
+            out.reasonEn = "The application nonce has expired; the evidence is not accepted.";
+            return out;
+        }
+        if (nonce.state == "CONSUMED")
+        {
+            out.ok = true;
+            out.replayed = true;
+            auto const original = applicationReceipts_.find(nonce.consumedReceiptId);
+            if (original != applicationReceipts_.end()) out.receipt = original->second;
+            out.reasonEn = "The application nonce was already consumed; the original receipt is linked.";
+            return out;
+        }
+
+        std::string mismatch;
+        if (nonce.barrierId != expected.barrierId) mismatch = "barrierId";
+        else if (nonce.projectId != expected.projectId) mismatch = "projectId";
+        else if (nonce.requestId != expected.requestId) mismatch = "requestId";
+        else if (nonce.cliKey != expected.cliKey) mismatch = "cliKey";
+        else if (nonce.sessionId != expected.sessionId) mismatch = "sessionId";
+        else if (nonce.approvedEpoch != expected.approvedEpoch) mismatch = "approvedEpoch";
+        else if (nonce.graphRevision != expected.graphRevision) mismatch = "graphRevision";
+        else if (nonce.planDigest != expected.planDigest) mismatch = "planDigest";
+        else if (nonce.contextDigest != expected.contextDigest) mismatch = "contextDigest";
+        else if (nonce.snapshotDigest != expected.snapshotDigest) mismatch = "snapshotDigest";
+        if (!mismatch.empty())
+        {
+            // The receipt records the nonce's real identity; the mismatched
+            // presentation is described by the failure reason instead.
+            ApplicationReceipt blocked;
+            blocked.receiptId = receipt.receiptId;
+            blocked.barrierId = nonce.barrierId;
+            blocked.projectId = nonce.projectId;
+            blocked.requestId = nonce.requestId;
+            blocked.cliKey = nonce.cliKey;
+            blocked.sessionId = nonce.sessionId;
+            blocked.approvedEpoch = nonce.approvedEpoch;
+            blocked.graphRevision = nonce.graphRevision;
+            blocked.planDigest = nonce.planDigest;
+            blocked.contextDigest = nonce.contextDigest;
+            blocked.snapshotDigest = nonce.snapshotDigest;
+            blocked.nonce = nonce.nonce;
+            blocked.observationMethod = receipt.observationMethod;
+            blocked.evidenceDigest = receipt.evidenceDigest;
+            blocked.appliedAtUtc = receipt.appliedAtUtc;
+            blocked.createdAtUtc = receipt.createdAtUtc;
+            blocked.receiptState = "BLOCKED";
+            blocked.failureReasonEn =
+                "The application nonce does not match the barrier baseline field '" + mismatch + "'.";
+            applicationReceipts_[blocked.receiptId] = blocked;
+            nonce.state = "CONSUMED";
+            nonce.consumedReceiptId = blocked.receiptId;
+            nonce.consumedAtUtc = UtcTimestampNow();
+            out.errorCode = "NONCE_MISMATCH";
+            out.reasonEn = blocked.failureReasonEn;
+            out.receipt = blocked;
+            return out;
+        }
+
+        // A receipt may not name a different object than the nonce it answers.
+        if (receipt.barrierId != nonce.barrierId || receipt.projectId != nonce.projectId ||
+            receipt.cliKey != nonce.cliKey || receipt.sessionId != nonce.sessionId)
+            throw std::runtime_error(
+                "Plan application receipt identity does not match its nonce; nothing was recorded.");
+
+        for (auto const& entry : applicationReceipts_)
+        {
+            ApplicationReceipt const& existing = entry.second;
+            if (existing.barrierId != receipt.barrierId || existing.cliKey != receipt.cliKey ||
+                existing.sessionId != receipt.sessionId || existing.receiptState != receipt.receiptState)
+                continue;
+            // An APPLIED receipt is unique per (barrier, CLI, session); other
+            // states are idempotent only for identical evidence.
+            if (existing.receiptState == "APPLIED" || existing.evidenceDigest == receipt.evidenceDigest)
+            {
+                nonce.state = "CONSUMED";
+                nonce.consumedReceiptId = existing.receiptId;
+                nonce.consumedAtUtc = UtcTimestampNow();
+                out.ok = true;
+                out.duplicate = true;
+                out.nonceAccepted = true;
+                out.receipt = existing;
+                return out;
+            }
+        }
+
+        applicationReceipts_[receipt.receiptId] = receipt;
+        nonce.state = "CONSUMED";
+        nonce.consumedReceiptId = receipt.receiptId;
+        nonce.consumedAtUtc = UtcTimestampNow();
+        out.ok = true;
+        out.nonceAccepted = true;
+        out.receipt = receipt;
+        return out;
+    }
+
+    std::vector<ApplicationReceipt> InMemoryPlanSyncRepository::LoadApplicationReceipts(
+        std::string const& barrierId) const
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ApplicationReceipt> out;
+        for (auto const& entry : applicationReceipts_)
+        {
+            if (entry.second.barrierId == barrierId) out.push_back(entry.second);
+        }
+        std::sort(out.begin(), out.end(), [](auto const& a, auto const& b) {
+            if (a.createdAtUtc != b.createdAtUtc) return a.createdAtUtc < b.createdAtUtc;
+            return a.receiptId < b.receiptId;
+        });
+        return out;
+    }
+
     // ------------------------------------------------------------------
     // SqlitePlanSyncRepository (delegates all durable state to Storage)
     // ------------------------------------------------------------------
@@ -1092,6 +1262,96 @@ namespace mayasaba::plansync
             application.appliedAtUtc = record.appliedAtUtc;
             application.updatedAtUtc = record.updatedAtUtc;
             return application;
+        }
+
+        PlanApplicationNonceRecord ToStorageNonce(ApplicationNonce const& nonce)
+        {
+            PlanApplicationNonceRecord record;
+            record.nonce = nonce.nonce;
+            record.barrierId = nonce.barrierId;
+            record.projectId = nonce.projectId;
+            record.requestId = nonce.requestId;
+            record.cliKey = nonce.cliKey;
+            record.sessionId = nonce.sessionId;
+            record.approvedEpoch = nonce.approvedEpoch;
+            record.graphRevision = nonce.graphRevision;
+            record.planDigest = nonce.planDigest;
+            record.contextDigest = nonce.contextDigest;
+            record.snapshotDigest = nonce.snapshotDigest;
+            record.state = nonce.state;
+            record.consumedReceiptId = nonce.consumedReceiptId;
+            record.issuedAtUtc = nonce.issuedAtUtc;
+            record.consumedAtUtc = nonce.consumedAtUtc;
+            return record;
+        }
+
+        ApplicationNonce ToApplicationNonce(PlanApplicationNonceRecord const& record)
+        {
+            ApplicationNonce nonce;
+            nonce.nonce = record.nonce;
+            nonce.barrierId = record.barrierId;
+            nonce.projectId = record.projectId;
+            nonce.requestId = record.requestId;
+            nonce.cliKey = record.cliKey;
+            nonce.sessionId = record.sessionId;
+            nonce.approvedEpoch = record.approvedEpoch;
+            nonce.graphRevision = record.graphRevision;
+            nonce.planDigest = record.planDigest;
+            nonce.contextDigest = record.contextDigest;
+            nonce.snapshotDigest = record.snapshotDigest;
+            nonce.state = record.state;
+            nonce.consumedReceiptId = record.consumedReceiptId;
+            nonce.issuedAtUtc = record.issuedAtUtc;
+            nonce.consumedAtUtc = record.consumedAtUtc;
+            return nonce;
+        }
+
+        PlanApplicationReceiptRecord ToStorageReceipt(ApplicationReceipt const& receipt)
+        {
+            PlanApplicationReceiptRecord record;
+            record.receiptId = receipt.receiptId;
+            record.barrierId = receipt.barrierId;
+            record.projectId = receipt.projectId;
+            record.requestId = receipt.requestId;
+            record.cliKey = receipt.cliKey;
+            record.sessionId = receipt.sessionId;
+            record.approvedEpoch = receipt.approvedEpoch;
+            record.graphRevision = receipt.graphRevision;
+            record.planDigest = receipt.planDigest;
+            record.contextDigest = receipt.contextDigest;
+            record.snapshotDigest = receipt.snapshotDigest;
+            record.nonce = receipt.nonce;
+            record.receiptState = receipt.receiptState;
+            record.observationMethod = receipt.observationMethod;
+            record.evidenceDigest = receipt.evidenceDigest;
+            record.failureReasonEn = receipt.failureReasonEn;
+            record.appliedAtUtc = receipt.appliedAtUtc;
+            record.createdAtUtc = receipt.createdAtUtc;
+            return record;
+        }
+
+        ApplicationReceipt ToApplicationReceipt(PlanApplicationReceiptRecord const& record)
+        {
+            ApplicationReceipt receipt;
+            receipt.receiptId = record.receiptId;
+            receipt.barrierId = record.barrierId;
+            receipt.projectId = record.projectId;
+            receipt.requestId = record.requestId;
+            receipt.cliKey = record.cliKey;
+            receipt.sessionId = record.sessionId;
+            receipt.approvedEpoch = record.approvedEpoch;
+            receipt.graphRevision = record.graphRevision;
+            receipt.planDigest = record.planDigest;
+            receipt.contextDigest = record.contextDigest;
+            receipt.snapshotDigest = record.snapshotDigest;
+            receipt.nonce = record.nonce;
+            receipt.receiptState = record.receiptState;
+            receipt.observationMethod = record.observationMethod;
+            receipt.evidenceDigest = record.evidenceDigest;
+            receipt.failureReasonEn = record.failureReasonEn;
+            receipt.appliedAtUtc = record.appliedAtUtc;
+            receipt.createdAtUtc = record.createdAtUtc;
+            return receipt;
         }
     }
 
@@ -1395,6 +1655,66 @@ namespace mayasaba::plansync
             out.ok = false;
             out.errorEn = ex.what();
         }
+        return out;
+    }
+
+    bool SqlitePlanSyncRepository::CreateApplicationNonce(
+        ApplicationNonce const& nonce, std::string& errorEn)
+    {
+        try
+        {
+            impl_->storage.CreateApplicationNonce(ToStorageNonce(nonce));
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
+            return false;
+        }
+    }
+
+    std::optional<ApplicationNonce> SqlitePlanSyncRepository::LoadApplicationNonce(
+        std::string const& nonce) const
+    {
+        auto const record = impl_->storage.LoadApplicationNonce(nonce);
+        if (!record.has_value()) return std::nullopt;
+        return ToApplicationNonce(*record);
+    }
+
+    ApplicationEvidenceStoreResult SqlitePlanSyncRepository::RecordApplicationEvidence(
+        ApplicationNonce const& expected, ApplicationReceipt const& receipt, std::string& errorEn)
+    {
+        try
+        {
+            auto const stored = impl_->storage.RecordPlanApplicationEvidence(
+                ToStorageNonce(expected), ToStorageReceipt(receipt));
+            ApplicationEvidenceStoreResult out;
+            out.ok = stored.ok;
+            out.duplicate = stored.duplicate;
+            out.replayed = stored.replayed;
+            out.nonceAccepted = stored.nonceAccepted;
+            out.errorCode = stored.errorCode;
+            out.reasonEn = stored.reasonEn;
+            if (stored.receipt) out.receipt = ToApplicationReceipt(*stored.receipt);
+            if (stored.nonce) out.nonce = ToApplicationNonce(*stored.nonce);
+            return out;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
+            ApplicationEvidenceStoreResult out;
+            out.errorCode = "INTERNAL_ERROR";
+            out.reasonEn = ex.what();
+            return out;
+        }
+    }
+
+    std::vector<ApplicationReceipt> SqlitePlanSyncRepository::LoadApplicationReceipts(
+        std::string const& barrierId) const
+    {
+        std::vector<ApplicationReceipt> out;
+        for (auto const& record : impl_->storage.LoadPlanApplicationReceipts(barrierId))
+            out.push_back(ToApplicationReceipt(record));
         return out;
     }
 
@@ -2255,6 +2575,11 @@ namespace mayasaba::plansync
         barrier.requestId = rec.requestId;
         barrier.approvedEpoch = rec.approvedEpoch;
         barrier.graphRevision = rec.graphRevision->graphRevision;
+        // The plan digest identifies the authorized GraphRevision; the snapshot
+        // digest identifies the frozen context. Both are bound into every
+        // application nonce, so a receipt from another plan cannot be replayed.
+        barrier.planDigest = rec.graphRevision->graphDigest;
+        barrier.snapshotDigest = registeredSnapshot.contextDigest;
         barrier.contextSnapshotId = registeredSnapshot.snapshotId;
         barrier.contextDigest = registeredSnapshot.contextDigest;
         barrier.state = BarrierState::Waiting;
@@ -2445,6 +2770,196 @@ namespace mayasaba::plansync
         return res;
     }
 
+    ContextResult<ApplicationNonce> PlanSyncService::IssuePlanApplicationNonce(
+        std::string const& barrierId, gateway::Cli cli)
+    {
+        std::lock_guard lock(mutex_);
+        ContextResult<ApplicationNonce> res;
+
+        auto const barrierOpt = repo_.GetBarrier(barrierId);
+        if (!barrierOpt)
+        {
+            res.errorCode = "PRECONDITION_FAILED";
+            res.messageEn = "Synchronization barrier not found.";
+            return res;
+        }
+        SynchronizationBarrierRecord const& barrier = *barrierOpt;
+        if (barrier.state == BarrierState::Invalidated ||
+            barrier.state == BarrierState::Released ||
+            barrier.state == BarrierState::Blocked)
+        {
+            res.errorCode = "BARRIER_NOT_OPEN";
+            res.messageEn = "Synchronization barrier is not open; no application nonce is issued.";
+            return res;
+        }
+        auto const& slot = barrier.participants[CliIndex(cli)];
+        if (slot.sessionId.empty())
+        {
+            res.errorCode = "SESSION_MISMATCH";
+            res.messageEn = "The barrier participant has no session identity; no nonce is issued.";
+            return res;
+        }
+
+        ApplicationNonceRequest request;
+        request.barrierId = barrier.barrierId;
+        request.projectId = barrier.projectId;
+        request.requestId = barrier.requestId;
+        request.cliKey = gateway::CliKey(cli);
+        request.sessionId = slot.sessionId;
+        request.approvedEpoch = barrier.approvedEpoch;
+        request.graphRevision = barrier.graphRevision;
+        request.planDigest = barrier.planDigest;
+        request.contextDigest = barrier.contextDigest;
+        request.snapshotDigest = barrier.snapshotDigest;
+        return contextSynchronizer_.IssueApplicationNonce(request);
+    }
+
+    PlanSyncService::PlanApplicationSubmissionResult PlanSyncService::SubmitPlanApplicationEvidence(
+        std::string const& barrierId,
+        gateway::Cli cli,
+        std::string const& sessionId,
+        bool turnSucceeded,
+        PlanApplicationEcho const& echo,
+        std::string const& expectedNonce,
+        std::string const& appliedAtUtc)
+    {
+        std::lock_guard lock(mutex_);
+        PlanApplicationSubmissionResult out;
+
+        auto const barrierOpt = repo_.GetBarrier(barrierId);
+        if (!barrierOpt)
+        {
+            out.errorCode = "PRECONDITION_FAILED";
+            out.reasonEn = "Synchronization barrier not found.";
+            return out;
+        }
+        SynchronizationBarrierRecord barrier = *barrierOpt;
+        auto& slot = barrier.participants[CliIndex(cli)];
+
+        if (sessionId.empty() || sessionId != slot.sessionId)
+        {
+            out.errorCode = "SESSION_MISMATCH";
+            out.reasonEn = "Plan application session does not match the barrier participant.";
+            return out;
+        }
+        if (barrier.state == BarrierState::Invalidated ||
+            barrier.state == BarrierState::Released ||
+            barrier.state == BarrierState::Blocked)
+        {
+            out.errorCode = "BARRIER_NOT_OPEN";
+            out.reasonEn = "Synchronization barrier is not open; application evidence is not accepted.";
+            return out;
+        }
+
+        PlanApplicationEvidenceSubmission submission;
+        submission.expectedNonce = expectedNonce;
+        submission.barrierId = barrier.barrierId;
+        submission.projectId = barrier.projectId;
+        submission.requestId = barrier.requestId;
+        submission.cliKey = gateway::CliKey(cli);
+        submission.sessionId = sessionId;
+        submission.approvedEpoch = barrier.approvedEpoch;
+        submission.graphRevision = barrier.graphRevision;
+        submission.planDigest = barrier.planDigest;
+        submission.contextDigest = barrier.contextDigest;
+        submission.snapshotDigest = barrier.snapshotDigest;
+        submission.turnSucceeded = turnSucceeded;
+        submission.echo = echo;
+        submission.appliedAtUtc = appliedAtUtc;
+
+        auto const outcome = contextSynchronizer_.VerifyAndConsumeApplicationEvidence(submission);
+        out.ok = outcome.ok;
+        out.applied = outcome.applied;
+        out.duplicate = outcome.duplicate;
+        out.replayed = outcome.replayed;
+        out.ackOnly = outcome.ackOnly;
+        out.errorCode = outcome.errorCode;
+        out.reasonEn = outcome.reasonEn;
+        out.receiptId = outcome.receiptId;
+        out.receiptState = outcome.receiptState;
+        out.evidenceDigest = outcome.evidenceDigest;
+        out.observationMethod = outcome.observationMethod;
+
+        if (outcome.applied)
+        {
+            slot.approvedEpoch = barrier.approvedEpoch;
+            slot.graphRevision = barrier.graphRevision;
+            slot.contextDigest = barrier.contextDigest;
+            slot.receiptId = out.receiptId;
+            slot.verified = true;
+            slot.failureReasonEn.clear();
+            slot.appliedAtUtc = appliedAtUtc.empty() ? UtcTimestampNow() : appliedAtUtc;
+
+            // The Context Synchronizer owns this application record. Its basis is
+            // exactly what the verification observed; it is never restated as more.
+            ContextApplicationRequest contextRequest;
+            contextRequest.barrierId = barrier.barrierId;
+            contextRequest.snapshotId = barrier.contextSnapshotId;
+            contextRequest.projectId = barrier.projectId;
+            contextRequest.approvedEpoch = barrier.approvedEpoch;
+            contextRequest.contextDigest = barrier.contextDigest;
+            contextRequest.cliKey = gateway::CliKey(cli);
+            contextRequest.sessionId = sessionId;
+            contextRequest.envelopeId = out.receiptId;
+            contextRequest.observationMethod = out.observationMethod;
+            contextRequest.appliedAtUtc = slot.appliedAtUtc;
+            auto const contextResult = contextSynchronizer_.RecordApplication(contextRequest);
+            if (!contextResult.ok)
+            {
+                slot.verified = false;
+                out.ok = false;
+                out.applied = false;
+                out.errorCode = "INTERNAL_ERROR";
+                out.reasonEn =
+                    "Verified plan application could not be recorded as a context application: " +
+                    contextResult.messageEn;
+            }
+        }
+        else
+        {
+            slot.verified = false;
+            slot.failureReasonEn = outcome.reasonEn;
+            if (!outcome.ackOnly)
+            {
+                barrier.state = BarrierState::Blocked;
+                barrier.failureReasonEn = outcome.reasonEn;
+            }
+        }
+
+        // Release only for three current controller-issued APPLIED receipts that
+        // match the whole barrier baseline. ACK_ONLY or BLOCKED evidence never does.
+        ApplicationBarrierBaseline baseline;
+        baseline.barrierId = barrier.barrierId;
+        baseline.approvedEpoch = barrier.approvedEpoch;
+        baseline.graphRevision = barrier.graphRevision;
+        baseline.planDigest = barrier.planDigest;
+        baseline.contextDigest = barrier.contextDigest;
+        baseline.snapshotDigest = barrier.snapshotDigest;
+        for (std::size_t i = 0; i < 3; ++i)
+            baseline.sessionIds[i] = barrier.participants[i].sessionId;
+
+        auto const receiptQuery = contextSynchronizer_.QueryApplicationBarrier(baseline);
+        if (receiptQuery.queried && receiptQuery.allApplied)
+        {
+            barrier.state = BarrierState::Released;
+            barrier.failureReasonEn.clear();
+            if (auto reqOpt = repo_.GetRequest(barrier.requestId))
+            {
+                EngineeringRequestRecord req = *reqOpt;
+                req.currentStep = WorkflowStep::BarrierSynchronized;
+                req.updatedAtUtc = UtcTimestampNow();
+                std::string err;
+                repo_.SaveRequest(req, err);
+            }
+        }
+
+        barrier.updatedAtUtc = UtcTimestampNow();
+        std::string err;
+        if (!repo_.SaveBarrier(barrier, err) && out.reasonEn.empty())
+            out.reasonEn = err;
+        return out;
+    }
+
     LeaseReadinessResult PlanSyncService::EvaluateReadinessForTaskLeases(std::string const& requestId) const
     {
         std::lock_guard lock(mutex_);
@@ -2489,10 +3004,11 @@ namespace mayasaba::plansync
 
         if (b.approvedEpoch != req.approvedEpoch ||
             b.graphRevision != req.graphRevision->graphRevision ||
-            b.contextDigest != req.executionPlanSnapshot->contextDigest)
+            b.contextDigest != req.executionPlanSnapshot->contextDigest ||
+            (!b.planDigest.empty() && b.planDigest != req.graphRevision->graphDigest))
         {
             out.errorCode = "STALE_BARRIER";
-            out.reasonEn = "Barrier baseline no longer matches current approved epoch, graph revision, or context digest.";
+            out.reasonEn = "Barrier baseline no longer matches current approved epoch, graph revision, plan digest, or context digest.";
             return out;
         }
 
@@ -2542,6 +3058,34 @@ namespace mayasaba::plansync
         {
             out.errorCode = "BARRIER_NOT_SATISFIED";
             out.reasonEn = "Owning context barrier is not satisfied: " + contextBarrier.reasonEn;
+            return out;
+        }
+
+        // Nonce-bound evidence. Once any application receipt has been recorded for
+        // this barrier, dependent leases require three current controller-issued
+        // APPLIED receipts (one per CLI) matching the whole baseline. A barrier
+        // with no receipts is the legacy projection path used by older callers;
+        // the production workflow always issues a nonce before invoking a CLI.
+        ApplicationBarrierBaseline baseline;
+        baseline.barrierId = b.barrierId;
+        baseline.approvedEpoch = b.approvedEpoch;
+        baseline.graphRevision = b.graphRevision;
+        baseline.planDigest = b.planDigest;
+        baseline.contextDigest = b.contextDigest;
+        baseline.snapshotDigest = b.snapshotDigest;
+        for (std::size_t i = 0; i < 3; ++i) baseline.sessionIds[i] = b.participants[i].sessionId;
+
+        auto const receipts = contextSynchronizer_.QueryApplicationBarrier(baseline);
+        if (!receipts.queried)
+        {
+            out.errorCode = "APPLICATION_RECEIPTS_UNKNOWN";
+            out.reasonEn = "Nonce-bound plan application receipts could not be evaluated: " + receipts.reasonEn;
+            return out;
+        }
+        if (receipts.receiptCount > 0 && !receipts.allApplied)
+        {
+            out.errorCode = "BARRIER_NOT_SATISFIED";
+            out.reasonEn = "Nonce-bound plan application receipts are incomplete: " + receipts.reasonEn;
             return out;
         }
 

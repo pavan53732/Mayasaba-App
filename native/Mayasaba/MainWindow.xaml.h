@@ -10,6 +10,7 @@
 #include "Motion.h"
 #include "Timeline.h"
 #include "SearchController.h"
+#include "CommandPalette.h"
 #include "ActionCenterPresenter.h"
 #include "AgentGateway.h"
 #include "TurnOrchestrator.h"
@@ -72,6 +73,16 @@ namespace winrt::Mayasaba::implementation
         void OnSearchQueryChanged(IInspectable const&, Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
         void OnClearSearchQuery(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnCloseSearch(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Command palette (UXE-11). It lists the native commands and invokes the
+        // SAME handlers as their visible controls; it is not a second authority.
+        void OnCommandPaletteQueryChanged(IInspectable const&, Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
+        void OnCommandPaletteKeyDown(IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
+        void OnCommandPaletteItemClick(IInspectable const&, Microsoft::UI::Xaml::Controls::ItemClickEventArgs const&);
+        void OnCloseCommandPalette(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OpenCommandPalette();
+        void CloseCommandPalette();
+        void RefreshCommandPalette();
+        void InvokePaletteCommand(mayasaba::ui::CommandId id);
         void OnCloseActionCenter(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnShowActionCenterDetails(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnCloseActionCenterDetails(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -456,6 +467,11 @@ namespace winrt::Mayasaba::implementation
         mayasaba::ActionCenterFlightOwner actionCenterFlightOwner_;
         bool actionCenterDismissed_{true};
         uint64_t actionCenterRefreshSeq_{0};
+
+        // Command palette state. The visible entries are the filtered catalog
+        // rendered into the list; each list item carries its catalog index.
+        bool commandPaletteOpen_{false};
+        std::vector<mayasaba::ui::CommandEntry> commandPaletteEntries_;
 
         // Paging identity and guards
         bool actionCenterPaging_{false};

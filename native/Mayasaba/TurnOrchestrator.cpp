@@ -10,6 +10,7 @@
 #include <cctype>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace mayasaba::orchestrator
 {
@@ -67,16 +68,6 @@ namespace mayasaba::orchestrator
             }
             out.push_back('"');
             return out;
-        }
-
-        std::string UtcTimestampMs()
-        {
-            SYSTEMTIME st{};
-            GetSystemTime(&st);
-            char buf[32]{};
-            snprintf(buf, sizeof(buf), "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",
-                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-            return buf;
         }
 
         std::string Sha256Utf8(std::string_view input)
@@ -247,8 +238,9 @@ namespace mayasaba::orchestrator
         return IsControlOnlyContribution(contribution.body, !contribution.attachments.empty());
     }
 
-    TurnOrchestrator::TurnOrchestrator(Storage& storage)
+    TurnOrchestrator::TurnOrchestrator(Storage& storage, mcf::DispatcherPolicy dispatcherPolicy)
         : storage_(storage)
+        , dispatcherPolicy_(std::move(dispatcherPolicy))
     {
     }
 
@@ -979,6 +971,7 @@ namespace mayasaba::orchestrator
 
         // Helper to run one headless CLI prompt under Start/Pause/Stop/confinement gates
         auto invokeOneCli = [&](std::string const& cliKey, std::string const& promptText,
+                                std::string const& payloadType, std::string const& stageLabel,
                                 std::string& outError, std::string& outBody) -> bool
         {
             if (IsStopRequestedOrRevoked(projectId))
@@ -1016,38 +1009,89 @@ namespace mayasaba::orchestrator
                 return false;
             }
 
+            // MCF identifies the project by its canonical domain UUID, never by
+            // the storage key: legacy project keys remain immutable and are not
+            // necessarily UUIDs, while the envelope contract requires one.
+            if (!canonical::IsCanonicalUuid(project->domainId))
+            {
+                outError = "The project has no canonical domain identity; MCF delivery cannot be identified.";
+                return false;
+            }
+
             sess.state = "BUSY";
             storage_.UpsertAgentSession(sess);
 
-            adapters::InvocationRequest req;
-            req.cli = cli;
-            req.operationProfile = adapters::OperationProfile::ChatReadOnly;
-            req.executablePath = det->pinned->canonicalPath;
-            req.expectedSha256 = det->pinned->sha256;
-            req.projectRoot = projectRootW;
-            req.executionDirectory = projectRootW;
-            req.projectId = projectId;
-            req.sessionRef = sess.cliSessionRef;
-            req.prompt = promptText;
-            req.wallClock = perInvocationBudget;
-            req.onProcessLaunched = [&](std::shared_ptr<kernel::Process> const& p)
-            {
-                RegisterActiveProcess(projectId, p);
-            };
+            std::string promptPayload = "{\"prompt\":" + JsonEscape(promptText) + "}";
+            if (auto const canon = canonical::Canonicalize(promptPayload); canon.ok()) promptPayload = canon.bytes;
 
-            adapters::InvocationOutcome res = adapters::InvokeHeadlessTurn(req);
-            // Clear tracked pointer (best effort: Wait already finished, so clear all non-active for project)
-            {
-                std::lock_guard lock(mutex_);
-                activeProcesses_.erase(
-                    std::remove_if(activeProcesses_.begin(), activeProcesses_.end(),
-                        [&](auto const& item) {
-                            return item.first == projectId && (!item.second || item.second->activeProcessCount() == 0);
-                        }),
-                    activeProcesses_.end());
-            }
+            // Every prompt goes through MCF-v2: it is persisted and its attempt
+            // recorded before the adapter runs, and its reply is admitted before
+            // it is returned. The adapter remains the transport.
+            mcf::DispatchRequest dispatch;
+            dispatch.projectId = project->domainId;
+            dispatch.approvedEpoch = std::to_string(project->version);
+            dispatch.sessionId = sess.sessionId;
+            dispatch.contributionId = contribution.submissionId;
+            dispatch.contextDigest = turn.contextDigest;
+            dispatch.operationKey = turn.turnId + ":" + cliKey + ":" + stageLabel;
+            dispatch.orderingScope = "turn:" + turn.turnId + ":" + cliKey + ":" + stageLabel;
+            dispatch.recipient = cliKey;
+            dispatch.payloadType = payloadType;
+            dispatch.payload = promptPayload;
 
-            if (res.cancelled || IsStopRequestedOrRevoked(projectId))
+            mcf::McfDispatcher dispatcher(storage_, dispatcherPolicy_);
+            mcf::DispatchOutcome const dispatchOutcome = dispatcher.Deliver(dispatch,
+                [&](McfOutboxRecord const& outbound) -> mcf::DeliveryAttempt
+                {
+                    (void)outbound; // durable identity; the adapter is the transport
+                    mcf::DeliveryAttempt attempt;
+                    adapters::InvocationRequest req;
+                    req.cli = cli;
+                    req.operationProfile = adapters::OperationProfile::ChatReadOnly;
+                    req.executablePath = det->pinned->canonicalPath;
+                    req.expectedSha256 = det->pinned->sha256;
+                    req.projectRoot = projectRootW;
+                    req.executionDirectory = projectRootW;
+                    req.projectId = projectId;
+                    req.sessionRef = sess.cliSessionRef;
+                    req.prompt = promptText;
+                    req.wallClock = perInvocationBudget;
+                    req.onProcessLaunched = [&](std::shared_ptr<kernel::Process> const& p)
+                    {
+                        RegisterActiveProcess(projectId, p);
+                    };
+
+                    adapters::InvocationOutcome res = adapters::InvokeHeadlessTurn(req);
+                    // Clear tracked pointer (best effort: Wait already finished, so clear all non-active for project)
+                    {
+                        std::lock_guard lock(mutex_);
+                        activeProcesses_.erase(
+                            std::remove_if(activeProcesses_.begin(), activeProcesses_.end(),
+                                [&](auto const& item) {
+                                    return item.first == projectId && (!item.second || item.second->activeProcessCount() == 0);
+                                }),
+                            activeProcesses_.end());
+                    }
+
+                    attempt.observedSessionRef = res.observedSessionRef;
+                    if (res.cancelled || IsStopRequestedOrRevoked(projectId))
+                    {
+                        attempt.cancelled = true;
+                        attempt.errorMessage = "Cancelled by explicit Stop.";
+                        return attempt;
+                    }
+                    if (!res.ok)
+                    {
+                        attempt.timedOut = res.timedOut;
+                        attempt.errorMessage = res.errorMessage;
+                        return attempt;
+                    }
+                    attempt.ok = true;
+                    attempt.responseText = res.responseText;
+                    return attempt;
+                });
+
+            if (dispatchOutcome.cancelled || IsStopRequestedOrRevoked(projectId))
             {
                 out.stopped = true;
                 sess.state = "STOPPED";
@@ -1058,13 +1102,13 @@ namespace mayasaba::orchestrator
                 return false;
             }
 
-            if (!res.observedSessionRef.empty()) sess.cliSessionRef = res.observedSessionRef;
-            if (!res.ok)
+            if (!dispatchOutcome.observedSessionRef.empty()) sess.cliSessionRef = dispatchOutcome.observedSessionRef;
+            if (!dispatchOutcome.delivered)
             {
                 sess.state = "FAILED";
-                sess.lastError = res.errorMessage;
+                sess.lastError = dispatchOutcome.errorEn;
                 storage_.UpsertAgentSession(sess);
-                outError = DisplayNameUtf8(cli) + " failed: " + res.errorMessage;
+                outError = DisplayNameUtf8(cli) + " failed: " + dispatchOutcome.errorEn;
                 return false;
             }
 
@@ -1081,7 +1125,7 @@ namespace mayasaba::orchestrator
             storage_.UpsertAgentSession(sess);
             // Refresh local copy
             for (auto& s : sessions) if (s.cliKey == cliKey) s = sess;
-            outBody = res.responseText;
+            outBody = dispatchOutcome.responseText;
             return true;
         };
 
@@ -1110,45 +1154,8 @@ namespace mayasaba::orchestrator
         {
             if (hasAcceptedResponse(cliKey)) continue;
 
-            // Record causal MCF-v2 outbox dispatch for auditability
-            {
-                delivery::OutboxEnvelope env;
-                env.envelopeId = NewUuid();
-                env.messageClass = "TASK_CONTROL";
-                env.sender = "ORCHESTRATOR";
-                env.recipients = { std::string(cliKey) };
-                env.projectId = IsUuid(projectId) ? projectId : NewUuid();
-                env.approvedEpoch = std::to_string(project->version);
-                env.operationId = IsUuid(turn.turnId) ? turn.turnId : NewUuid();
-                env.effectId = NewUuid();
-                env.orderingScope = "turn:" + turn.turnId + ":" + cliKey;
-                env.sequence = storage_.LastDeliveredSequence(env.orderingScope) + 1;
-                env.correlationId = env.operationId;
-                env.payloadType = "IsolatedChatPrompt";
-                env.payload = "{\"prompt\":" + JsonEscape(contribution.body) + "}";
-                auto const canon = canonical::Canonicalize(env.payload);
-                if (canon.ok()) env.payload = canon.bytes;
-                env.payloadDigest = Sha256Utf8(env.payload);
-                env.createdAtUtc = UtcTimestampMs();
-
-                CommandCommit cmd;
-                cmd.operationId = env.effectId;
-                cmd.commandId = NewUuid();
-                cmd.canonicalRequestBytes = env.payload;
-                cmd.owner = "ORCHESTRATOR";
-                cmd.recordedAtUtc = env.createdAtUtc;
-                cmd.envelopes.push_back(env);
-                cmd.eventIds.push_back(NewUuid());
-                cmd.applyMutation = [opId = env.operationId](std::string& resultRecordId, std::string& resultRecordVersion)
-                {
-                    resultRecordId = opId;
-                    resultRecordVersion = "1";
-                };
-                storage_.CommitCommand(cmd);
-            }
-
             std::string err, body;
-            bool const ok = invokeOneCli(cliKey, isolatedPrompt, err, body);
+            bool const ok = invokeOneCli(cliKey, isolatedPrompt, "IsolatedChatPrompt", "response", err, body);
             if (out.stopped)
             {
                 storage_.UpdateChatTurnState(turn.turnId, "STOPPED", err);
@@ -1262,7 +1269,8 @@ namespace mayasaba::orchestrator
                 }
 
                 std::string err, draftBody;
-                if (!invokeOneCli(turn.writerCli, wp.str(), err, draftBody))
+                if (!invokeOneCli(turn.writerCli, wp.str(), "WriterDraft", "draft-rev" + std::to_string(rev),
+                                  err, draftBody))
                 {
                     if (out.stopped)
                     {
@@ -1332,7 +1340,8 @@ namespace mayasaba::orchestrator
                    << "Draft to review (sha256: " << currentDraft->bodyDigest << "):\n" << currentDraft->body;
 
                 std::string err, revOutput;
-                if (!invokeOneCli(revKey, rp.str(), err, revOutput))
+                if (!invokeOneCli(revKey, rp.str(), "PeerReview",
+                                  "review-rev" + std::to_string(rev) + "-" + revKey, err, revOutput))
                 {
                     if (out.stopped)
                     {

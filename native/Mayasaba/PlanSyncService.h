@@ -226,6 +226,11 @@ namespace mayasaba::plansync
         std::string requestId;
         std::uint64_t approvedEpoch{ 0 };
         std::uint64_t graphRevision{ 0 };
+        // Digest of the authorized GraphRevision (the approved plan) and digest
+        // of the frozen context snapshot. Both are bound into every application
+        // nonce so a receipt cannot be reused against a different plan.
+        std::string planDigest;
+        std::string snapshotDigest;
         std::string contextSnapshotId;
         std::string contextDigest;
         BarrierState state{ BarrierState::Created };
@@ -343,6 +348,16 @@ namespace mayasaba::plansync
             std::string const& projectId, std::optional<std::uint64_t> approvedEpoch,
             std::string const& reason) override;
 
+        bool CreateApplicationNonce(
+            ApplicationNonce const& nonce, std::string& errorEn) override;
+        std::optional<ApplicationNonce> LoadApplicationNonce(
+            std::string const& nonce) const override;
+        ApplicationEvidenceStoreResult RecordApplicationEvidence(
+            ApplicationNonce const& expected, ApplicationReceipt const& receipt,
+            std::string& errorEn) override;
+        std::vector<ApplicationReceipt> LoadApplicationReceipts(
+            std::string const& barrierId) const override;
+
     private:
         mutable std::mutex mutex_;
         std::unordered_map<std::string, EngineeringRequestRecord> requests_;
@@ -351,6 +366,8 @@ namespace mayasaba::plansync
         std::unordered_map<std::string, PlanContextSnapshot> contextSnapshots_;
         std::unordered_map<std::string, PlanContextApplication> contextApplications_;
         std::unordered_set<std::string> invalidatedContexts_;
+        std::unordered_map<std::string, ApplicationNonce> applicationNonces_;
+        std::unordered_map<std::string, ApplicationReceipt> applicationReceipts_;
     };
 
     class SqlitePlanSyncRepository final : public IPlanSyncRepository
@@ -390,6 +407,16 @@ namespace mayasaba::plansync
         ContextInvalidationResult InvalidateProjectContexts(
             std::string const& projectId, std::optional<std::uint64_t> approvedEpoch,
             std::string const& reason) override;
+
+        bool CreateApplicationNonce(
+            ApplicationNonce const& nonce, std::string& errorEn) override;
+        std::optional<ApplicationNonce> LoadApplicationNonce(
+            std::string const& nonce) const override;
+        ApplicationEvidenceStoreResult RecordApplicationEvidence(
+            ApplicationNonce const& expected, ApplicationReceipt const& receipt,
+            std::string& errorEn) override;
+        std::vector<ApplicationReceipt> LoadApplicationReceipts(
+            std::string const& barrierId) const override;
 
     private:
         struct Impl;
@@ -471,11 +498,48 @@ namespace mayasaba::plansync
             std::string const& requestId,
             std::array<std::string, 3> const& sessionIds);
 
-        // Step 6b: Processes one CLI's PlanApplicationReceipt.
+        // Step 6b (legacy projection): Processes one CLI's PlanApplicationReceipt.
         // Rejects transport ACK-only, prose "understood", missing references,
         // wrong session, or stale/mismatched epoch/graphRevision/contextDigest.
+        // This path trusts the receipt's own flags and is retained only for
+        // existing callers; the production workflow uses the nonce-bound path
+        // below (`IssuePlanApplicationNonce` + `SubmitPlanApplicationEvidence`).
         PlanSyncResult<SynchronizationBarrierRecord> RecordPlanApplication(
             PlanApplicationReceipt const& receipt);
+
+        // Step 6b (nonce-bound evidence): Issues one single-use nonce for this
+        // barrier, CLI and session before the CLI is invoked.
+        ContextResult<ApplicationNonce> IssuePlanApplicationNonce(
+            std::string const& barrierId, gateway::Cli cli);
+
+        // Step 6b (nonce-bound evidence): Controller-verifies the CLI's echo
+        // against the issued nonce and the barrier's current baseline, consumes
+        // the nonce at most once, records an APPLIED / ACK_ONLY / BLOCKED
+        // receipt, and updates the barrier participant. Only APPLIED marks the
+        // participant verified.
+        struct PlanApplicationSubmissionResult
+        {
+            bool ok{ false };
+            bool applied{ false };
+            bool duplicate{ false };
+            bool replayed{ false };
+            bool ackOnly{ false };
+            std::string errorCode;
+            std::string reasonEn;
+            std::string receiptId;
+            std::string receiptState;
+            std::string evidenceDigest;
+            std::string observationMethod;
+        };
+
+        PlanApplicationSubmissionResult SubmitPlanApplicationEvidence(
+            std::string const& barrierId,
+            gateway::Cli cli,
+            std::string const& sessionId,
+            bool turnSucceeded,
+            PlanApplicationEcho const& echo,
+            std::string const& expectedNonce,
+            std::string const& appliedAtUtc);
 
         // Step 6c: Evaluates whether barrier is satisfied/released and all 3 CLIs
         // match current epoch, graphRevision, and contextDigest before allowing task leases.

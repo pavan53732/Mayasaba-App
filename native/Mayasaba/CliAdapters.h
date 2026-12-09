@@ -111,6 +111,35 @@ namespace mayasaba::adapters
         std::string const& stderrBytes,
         std::uint32_t exitCode);
 
+    // The one machine-readable plan-application line a CLI may emit:
+    //   MAYASABA_PLAN_APPLICATION {"nonce":"...","barrierId":"...","epoch":0,
+    //     "graphRevision":0,"planDigest":"...","contextDigest":"...",
+    //     "missing":[],"rejected":[]}
+    //
+    // Parsing is strict and never guesses. `sentinelPresent` is true only when
+    // exactly one sentinel line is present, its payload is a JSON object with
+    // exactly the eight registered keys, each has the registered type, no key is
+    // repeated and nothing follows the object. Zero lines, several lines,
+    // malformed or non-JSON payloads leave `sentinelPresent` false; several lines
+    // also set `sentinelAmbiguous`. A caller must treat every such result as
+    // ACK-only.
+    struct PlanApplicationSentinel
+    {
+        bool sentinelPresent{ false };
+        bool sentinelAmbiguous{ false };
+        std::string nonce;
+        std::string barrierId;
+        std::string epoch;         // canonical decimal text of the echoed number
+        std::string graphRevision; // canonical decimal text of the echoed number
+        std::string planDigest;
+        std::string contextDigest;
+        std::vector<std::string> missing;
+        std::vector<std::string> rejected;
+        std::string parseErrorEn;
+    };
+
+    PlanApplicationSentinel ParsePlanApplicationSentinel(std::string const& responseText);
+
     // Launches the CLI through Local Execution Kernel under bounded limits and
     // parses its native JSON output. Never fabricates a reply on failure.
     InvocationOutcome InvokeHeadlessTurn(InvocationRequest const& request);

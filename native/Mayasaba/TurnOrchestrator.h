@@ -15,6 +15,7 @@
 
 #include "AgentGateway.h"
 #include "CliAdapters.h"
+#include "McfDispatcher.h"
 #include "ProjectService.h"
 #include "Storage.h"
 
@@ -101,7 +102,9 @@ namespace mayasaba::orchestrator
     class TurnOrchestrator final
     {
     public:
-        explicit TurnOrchestrator(Storage& storage);
+        // `dispatcherPolicy` bounds and paces the MCF-v2 delivery of every CLI
+        // prompt this orchestrator sends; the default is the C06 schedule.
+        explicit TurnOrchestrator(Storage& storage, mcf::DispatcherPolicy dispatcherPolicy = {});
         ~TurnOrchestrator();
 
         TurnOrchestrator(TurnOrchestrator const&) = delete;
@@ -183,6 +186,7 @@ namespace mayasaba::orchestrator
 
     private:
         Storage& storage_;
+        mcf::DispatcherPolicy dispatcherPolicy_;
         mutable std::mutex mutex_;
         std::set<std::string> startedProjects_;
         std::set<std::string> pausedProjects_;

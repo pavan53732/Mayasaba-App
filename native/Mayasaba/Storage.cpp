@@ -4322,6 +4322,47 @@ namespace mayasaba
                  "UNIQUE(snapshot_id, cli_key, session_id));");
             Exec("CREATE INDEX IF NOT EXISTS context_applications_barrier ON context_applications(project_id, approved_epoch, context_digest, cli_key, state);");
 
+            // Nonce-bound plan application evidence. These are additive tables:
+            // they are created idempotently on open and do not change the
+            // compatibility version, so an older build simply ignores them.
+            Exec("CREATE TABLE IF NOT EXISTS plan_application_nonces("
+                 "nonce TEXT PRIMARY KEY,"
+                 "barrier_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "request_id TEXT NOT NULL DEFAULT '',"
+                 "cli_key TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "plan_digest TEXT NOT NULL DEFAULT '',"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "snapshot_digest TEXT NOT NULL DEFAULT '',"
+                 "state TEXT NOT NULL CHECK(state IN ('ISSUED','CONSUMED','EXPIRED')),"
+                 "consumed_receipt_id TEXT NOT NULL DEFAULT '',"
+                 "issued_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "consumed_at_utc TEXT NOT NULL DEFAULT '');");
+            Exec("CREATE INDEX IF NOT EXISTS plan_application_nonces_lookup ON plan_application_nonces(barrier_id, cli_key, session_id, state);");
+            Exec("CREATE TABLE IF NOT EXISTS plan_application_receipts("
+                 "receipt_id TEXT PRIMARY KEY,"
+                 "barrier_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "request_id TEXT NOT NULL DEFAULT '',"
+                 "cli_key TEXT NOT NULL,"
+                 "session_id TEXT NOT NULL,"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "graph_revision INTEGER NOT NULL DEFAULT 0,"
+                 "plan_digest TEXT NOT NULL DEFAULT '',"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "snapshot_digest TEXT NOT NULL DEFAULT '',"
+                 "nonce TEXT NOT NULL DEFAULT '',"
+                 "receipt_state TEXT NOT NULL CHECK(receipt_state IN ('APPLIED','ACK_ONLY','BLOCKED')),"
+                 "observation_method TEXT NOT NULL DEFAULT '',"
+                 "evidence_digest TEXT NOT NULL,"
+                 "failure_reason_en TEXT NOT NULL DEFAULT '',"
+                 "applied_at_utc TEXT NOT NULL DEFAULT '',"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS plan_application_receipts_barrier ON plan_application_receipts(barrier_id, cli_key, receipt_state);");
+
             Exec("CREATE TABLE IF NOT EXISTS project_closures("
                  "closure_id TEXT PRIMARY KEY,"
                  "project_id TEXT NOT NULL REFERENCES projects(id),"
@@ -12918,6 +12959,61 @@ namespace mayasaba
             "application_id, snapshot_id, project_id, approved_epoch, context_digest, cli_key, "
             "session_id, state, envelope_id, observation_method, error_message, applied_at_utc, updated_at_utc";
 
+        PlanApplicationNonceRecord ReadApplicationNonceRow(sqlite3_stmt* s)
+        {
+            PlanApplicationNonceRecord r;
+            r.nonce = ContextColumnText(s, 0);
+            r.barrierId = ContextColumnText(s, 1);
+            r.projectId = ContextColumnText(s, 2);
+            r.requestId = ContextColumnText(s, 3);
+            r.cliKey = ContextColumnText(s, 4);
+            r.sessionId = ContextColumnText(s, 5);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 6));
+            r.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(s, 7));
+            r.planDigest = ContextColumnText(s, 8);
+            r.contextDigest = ContextColumnText(s, 9);
+            r.snapshotDigest = ContextColumnText(s, 10);
+            r.state = ContextColumnText(s, 11);
+            r.consumedReceiptId = ContextColumnText(s, 12);
+            r.issuedAtUtc = ContextColumnText(s, 13);
+            r.consumedAtUtc = ContextColumnText(s, 14);
+            return r;
+        }
+
+        PlanApplicationReceiptRecord ReadApplicationReceiptRow(sqlite3_stmt* s)
+        {
+            PlanApplicationReceiptRecord r;
+            r.receiptId = ContextColumnText(s, 0);
+            r.barrierId = ContextColumnText(s, 1);
+            r.projectId = ContextColumnText(s, 2);
+            r.requestId = ContextColumnText(s, 3);
+            r.cliKey = ContextColumnText(s, 4);
+            r.sessionId = ContextColumnText(s, 5);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 6));
+            r.graphRevision = static_cast<std::uint64_t>(sqlite3_column_int64(s, 7));
+            r.planDigest = ContextColumnText(s, 8);
+            r.contextDigest = ContextColumnText(s, 9);
+            r.snapshotDigest = ContextColumnText(s, 10);
+            r.nonce = ContextColumnText(s, 11);
+            r.receiptState = ContextColumnText(s, 12);
+            r.observationMethod = ContextColumnText(s, 13);
+            r.evidenceDigest = ContextColumnText(s, 14);
+            r.failureReasonEn = ContextColumnText(s, 15);
+            r.appliedAtUtc = ContextColumnText(s, 16);
+            r.createdAtUtc = ContextColumnText(s, 17);
+            return r;
+        }
+
+        constexpr char const* kApplicationNonceColumns =
+            "nonce, barrier_id, project_id, request_id, cli_key, session_id, approved_epoch, "
+            "graph_revision, plan_digest, context_digest, snapshot_digest, state, consumed_receipt_id, "
+            "issued_at_utc, consumed_at_utc";
+
+        constexpr char const* kApplicationReceiptColumns =
+            "receipt_id, barrier_id, project_id, request_id, cli_key, session_id, approved_epoch, "
+            "graph_revision, plan_digest, context_digest, snapshot_digest, nonce, receipt_state, "
+            "observation_method, evidence_digest, failure_reason_en, applied_at_utc, created_at_utc";
+
         // The pinned winsqlite3 shim does not declare SQLITE_CONSTRAINT or the extended
         // result-code API, so the base result code is used and the conflicting identity is
         // established by querying the rows that could conflict.
@@ -13350,5 +13446,325 @@ namespace mayasaba
         std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest)
     {
         return QueryContextBarrier(projectId, approvedEpoch, contextDigest).allApplied;
+    }
+
+    // ------------------------------------------------------------------
+    // Nonce-bound plan application evidence
+    // ------------------------------------------------------------------
+
+    PlanApplicationNonceRecord Storage::CreateApplicationNonce(
+        PlanApplicationNonceRecord const& nonce)
+    {
+        if (nonce.nonce.empty() || nonce.barrierId.empty() || nonce.projectId.empty() ||
+            nonce.cliKey.empty() || nonce.sessionId.empty() || nonce.state.empty())
+            throw std::runtime_error(
+                "Invalid PlanApplicationNonceRecord: nonce, barrier, project, CLI, session and state are required");
+
+        std::lock_guard lock(mutex_);
+        // Admission before any statement is prepared (AGENTS.md §11).
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // Only the newest challenge for one (barrier, CLI, session) stays usable.
+            {
+                Statement expire(db_,
+                    "UPDATE plan_application_nonces SET state='EXPIRED', "
+                    "consumed_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE barrier_id=?1 AND cli_key=?2 AND session_id=?3 AND state='ISSUED';");
+                Bind(expire.value, 1, nonce.barrierId);
+                Bind(expire.value, 2, nonce.cliKey);
+                Bind(expire.value, 3, nonce.sessionId);
+                Check(sqlite3_step(expire.value), db_);
+            }
+
+            Statement q(db_,
+                "INSERT INTO plan_application_nonces(nonce, barrier_id, project_id, request_id, cli_key, "
+                "session_id, approved_epoch, graph_revision, plan_digest, context_digest, snapshot_digest, "
+                "state, consumed_receipt_id, issued_at_utc, consumed_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,"
+                "CASE WHEN ?14='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?14 END,?15);");
+            Bind(q.value, 1, nonce.nonce);
+            Bind(q.value, 2, nonce.barrierId);
+            Bind(q.value, 3, nonce.projectId);
+            Bind(q.value, 4, nonce.requestId);
+            Bind(q.value, 5, nonce.cliKey);
+            Bind(q.value, 6, nonce.sessionId);
+            sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(nonce.approvedEpoch));
+            sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(nonce.graphRevision));
+            Bind(q.value, 9, nonce.planDigest);
+            Bind(q.value, 10, nonce.contextDigest);
+            Bind(q.value, 11, nonce.snapshotDigest);
+            Bind(q.value, 12, nonce.state);
+            Bind(q.value, 13, nonce.consumedReceiptId);
+            Bind(q.value, 14, nonce.issuedAtUtc);
+            Bind(q.value, 15, nonce.consumedAtUtc);
+
+            int const rc = sqlite3_step(q.value);
+            if (rc == kSqliteConstraint)
+            {
+                bool nonceExists = false;
+                {
+                    Statement probe(db_, "SELECT 1 FROM plan_application_nonces WHERE nonce=?1;");
+                    Bind(probe.value, 1, nonce.nonce);
+                    nonceExists = sqlite3_step(probe.value) == SQLITE_ROW;
+                }
+                if (nonceExists)
+                    throw std::runtime_error(
+                        "An application nonce with value '" + nonce.nonce + "' already exists; nothing was recorded.");
+                bool projectExists = false;
+                {
+                    Statement probe(db_, "SELECT 1 FROM projects WHERE id=?1;");
+                    Bind(probe.value, 1, nonce.projectId);
+                    projectExists = sqlite3_step(probe.value) == SQLITE_ROW;
+                }
+                if (!projectExists)
+                    throw std::runtime_error(
+                        "Application nonce project '" + nonce.projectId +
+                        "' does not exist, so the nonce was not recorded.");
+                throw std::runtime_error(
+                    "The application nonce conflicted with an existing record; nothing was recorded.");
+            }
+            Check(rc, db_);
+
+            Statement read(db_, (std::string("SELECT ") + kApplicationNonceColumns +
+                                 " FROM plan_application_nonces WHERE nonce=?1;").c_str());
+            Bind(read.value, 1, nonce.nonce);
+            if (sqlite3_step(read.value) != SQLITE_ROW)
+                throw std::runtime_error("The application nonce could not be read back after it was recorded.");
+            PlanApplicationNonceRecord const stored = ReadApplicationNonceRow(read.value);
+            Exec("COMMIT;");
+            return stored;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<PlanApplicationNonceRecord> Storage::LoadApplicationNonce(
+        std::string const& nonce)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kApplicationNonceColumns +
+                          " FROM plan_application_nonces WHERE nonce=?1;").c_str());
+        Bind(q.value, 1, nonce);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadApplicationNonceRow(q.value);
+    }
+
+    PlanApplicationEvidenceResult Storage::RecordPlanApplicationEvidence(
+        PlanApplicationNonceRecord const& expected,
+        PlanApplicationReceiptRecord const& receipt)
+    {
+        if (expected.nonce.empty() || receipt.receiptId.empty() ||
+            receipt.receiptState.empty() || receipt.evidenceDigest.empty())
+            throw std::runtime_error(
+                "Invalid plan application evidence: nonce, receipt id, state and evidence digest are required");
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            PlanApplicationEvidenceResult out;
+
+            PlanApplicationNonceRecord nonce;
+            {
+                Statement q(db_, (std::string("SELECT ") + kApplicationNonceColumns +
+                                  " FROM plan_application_nonces WHERE nonce=?1;").c_str());
+                Bind(q.value, 1, expected.nonce);
+                if (sqlite3_step(q.value) != SQLITE_ROW)
+                {
+                    Exec("COMMIT;");
+                    out.errorCode = "NONCE_UNKNOWN";
+                    out.reasonEn = "No application nonce with this value exists; the evidence is not accepted.";
+                    return out;
+                }
+                nonce = ReadApplicationNonceRow(q.value);
+            }
+            out.nonce = nonce;
+
+            if (nonce.state == "EXPIRED")
+            {
+                Exec("COMMIT;");
+                out.errorCode = "NONCE_EXPIRED";
+                out.reasonEn = "The application nonce has expired; the evidence is not accepted.";
+                return out;
+            }
+            if (nonce.state == "CONSUMED")
+            {
+                out.ok = true;
+                out.replayed = true;
+                if (!nonce.consumedReceiptId.empty())
+                {
+                    Statement q(db_, (std::string("SELECT ") + kApplicationReceiptColumns +
+                                      " FROM plan_application_receipts WHERE receipt_id=?1;").c_str());
+                    Bind(q.value, 1, nonce.consumedReceiptId);
+                    if (sqlite3_step(q.value) == SQLITE_ROW)
+                        out.receipt = ReadApplicationReceiptRow(q.value);
+                }
+                out.reasonEn = "The application nonce was already consumed; the original receipt is linked.";
+                Exec("COMMIT;");
+                return out;
+            }
+
+            // ISSUED: every bound field must match the barrier baseline the
+            // caller holds. A mismatch is recorded and burns the nonce so it
+            // cannot be retried across fields.
+            std::string mismatch;
+            if (nonce.barrierId != expected.barrierId) mismatch = "barrierId";
+            else if (nonce.projectId != expected.projectId) mismatch = "projectId";
+            else if (nonce.requestId != expected.requestId) mismatch = "requestId";
+            else if (nonce.cliKey != expected.cliKey) mismatch = "cliKey";
+            else if (nonce.sessionId != expected.sessionId) mismatch = "sessionId";
+            else if (nonce.approvedEpoch != expected.approvedEpoch) mismatch = "approvedEpoch";
+            else if (nonce.graphRevision != expected.graphRevision) mismatch = "graphRevision";
+            else if (nonce.planDigest != expected.planDigest) mismatch = "planDigest";
+            else if (nonce.contextDigest != expected.contextDigest) mismatch = "contextDigest";
+            else if (nonce.snapshotDigest != expected.snapshotDigest) mismatch = "snapshotDigest";
+
+            auto insertReceipt = [&](PlanApplicationReceiptRecord const& r) {
+                Statement q(db_,
+                    "INSERT INTO plan_application_receipts(receipt_id, barrier_id, project_id, request_id, "
+                    "cli_key, session_id, approved_epoch, graph_revision, plan_digest, context_digest, "
+                    "snapshot_digest, nonce, receipt_state, observation_method, evidence_digest, "
+                    "failure_reason_en, applied_at_utc, created_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,"
+                    "CASE WHEN ?18='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?18 END);");
+                Bind(q.value, 1, r.receiptId);
+                Bind(q.value, 2, r.barrierId);
+                Bind(q.value, 3, r.projectId);
+                Bind(q.value, 4, r.requestId);
+                Bind(q.value, 5, r.cliKey);
+                Bind(q.value, 6, r.sessionId);
+                sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(r.approvedEpoch));
+                sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(r.graphRevision));
+                Bind(q.value, 9, r.planDigest);
+                Bind(q.value, 10, r.contextDigest);
+                Bind(q.value, 11, r.snapshotDigest);
+                Bind(q.value, 12, r.nonce);
+                Bind(q.value, 13, r.receiptState);
+                Bind(q.value, 14, r.observationMethod);
+                Bind(q.value, 15, r.evidenceDigest);
+                Bind(q.value, 16, r.failureReasonEn);
+                Bind(q.value, 17, r.appliedAtUtc);
+                Bind(q.value, 18, r.createdAtUtc);
+                Check(sqlite3_step(q.value), db_);
+            };
+
+            auto consumeNonce = [&](std::string const& receiptId) {
+                Statement q(db_,
+                    "UPDATE plan_application_nonces SET state='CONSUMED', consumed_receipt_id=?2, "
+                    "consumed_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE nonce=?1 AND state='ISSUED';");
+                Bind(q.value, 1, nonce.nonce);
+                Bind(q.value, 2, receiptId);
+                Check(sqlite3_step(q.value), db_);
+                if (sqlite3_changes(db_) != 1)
+                    throw std::runtime_error(
+                        "The application nonce was not consumed exactly once; the transaction is refused.");
+            };
+
+            if (!mismatch.empty())
+            {
+                // The receipt is an owning record of the nonce's real identity.
+                // The mismatched presentation is described in the failure
+                // reason; it does not get to define the recorded identity.
+                PlanApplicationReceiptRecord blocked;
+                blocked.receiptId = receipt.receiptId;
+                blocked.barrierId = nonce.barrierId;
+                blocked.projectId = nonce.projectId;
+                blocked.requestId = nonce.requestId;
+                blocked.cliKey = nonce.cliKey;
+                blocked.sessionId = nonce.sessionId;
+                blocked.approvedEpoch = nonce.approvedEpoch;
+                blocked.graphRevision = nonce.graphRevision;
+                blocked.planDigest = nonce.planDigest;
+                blocked.contextDigest = nonce.contextDigest;
+                blocked.snapshotDigest = nonce.snapshotDigest;
+                blocked.nonce = nonce.nonce;
+                blocked.observationMethod = receipt.observationMethod;
+                blocked.evidenceDigest = receipt.evidenceDigest;
+                blocked.appliedAtUtc = receipt.appliedAtUtc;
+                blocked.createdAtUtc = receipt.createdAtUtc;
+                blocked.receiptState = "BLOCKED";
+                blocked.failureReasonEn =
+                    "The application nonce does not match the barrier baseline field '" + mismatch + "'.";
+                insertReceipt(blocked);
+                consumeNonce(blocked.receiptId);
+                out.errorCode = "NONCE_MISMATCH";
+                out.reasonEn = blocked.failureReasonEn;
+                out.receipt = blocked;
+                Exec("COMMIT;");
+                return out;
+            }
+
+            // A receipt may not name a different object than the nonce it answers:
+            // that is the cross-project / cross-session write this path refuses.
+            if (receipt.barrierId != nonce.barrierId || receipt.projectId != nonce.projectId ||
+                receipt.cliKey != nonce.cliKey || receipt.sessionId != nonce.sessionId)
+                throw std::runtime_error(
+                    "Plan application receipt identity does not match its nonce; nothing was recorded.");
+
+            // Idempotency: an APPLIED receipt is unique per (barrier, CLI, session);
+            // other states are idempotent only for identical evidence.
+            std::optional<PlanApplicationReceiptRecord> existing;
+            {
+                Statement q(db_, (std::string("SELECT ") + kApplicationReceiptColumns +
+                    " FROM plan_application_receipts WHERE barrier_id=?1 AND cli_key=?2 AND session_id=?3 "
+                    "AND receipt_state=?4 AND (?4='APPLIED' OR evidence_digest=?5) "
+                    "ORDER BY created_at_utc ASC, receipt_id ASC LIMIT 1;").c_str());
+                Bind(q.value, 1, receipt.barrierId);
+                Bind(q.value, 2, receipt.cliKey);
+                Bind(q.value, 3, receipt.sessionId);
+                Bind(q.value, 4, receipt.receiptState);
+                Bind(q.value, 5, receipt.evidenceDigest);
+                if (sqlite3_step(q.value) == SQLITE_ROW)
+                    existing = ReadApplicationReceiptRow(q.value);
+            }
+            if (existing)
+            {
+                consumeNonce(existing->receiptId);
+                out.ok = true;
+                out.duplicate = true;
+                out.nonceAccepted = true;
+                out.receipt = existing;
+                Exec("COMMIT;");
+                return out;
+            }
+
+            insertReceipt(receipt);
+            consumeNonce(receipt.receiptId);
+            out.ok = true;
+            out.nonceAccepted = true;
+            out.receipt = receipt;
+            Exec("COMMIT;");
+            return out;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::vector<PlanApplicationReceiptRecord> Storage::LoadPlanApplicationReceipts(
+        std::string const& barrierId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<PlanApplicationReceiptRecord> out;
+        Statement q(db_, (std::string("SELECT ") + kApplicationReceiptColumns +
+                          " FROM plan_application_receipts WHERE barrier_id=?1 "
+                          "ORDER BY created_at_utc ASC, receipt_id ASC;").c_str());
+        Bind(q.value, 1, barrierId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadApplicationReceiptRow(q.value));
+        Check(rc, db_);
+        return out;
     }
 }

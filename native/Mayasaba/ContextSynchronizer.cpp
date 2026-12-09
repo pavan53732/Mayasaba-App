@@ -4,6 +4,8 @@
 #include "NativeIds.h"
 #include "Sha256Hex.h"
 
+#include <bcrypt.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -164,6 +166,56 @@ namespace mayasaba::plansync
             return !request.barrierId.empty() && !request.snapshotId.empty() &&
                    !request.projectId.empty() && !request.contextDigest.empty() &&
                    IsRequiredCliKey(request.cliKey) && !request.sessionId.empty();
+        }
+
+        std::string HexEncode(unsigned char const* bytes, std::size_t count)
+        {
+            static char const kHex[] = "0123456789abcdef";
+            std::string out;
+            out.reserve(count * 2);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                out.push_back(kHex[bytes[i] >> 4]);
+                out.push_back(kHex[bytes[i] & 0x0F]);
+            }
+            return out;
+        }
+
+        // The exact record hashed as the evidence digest. It contains only what
+        // was observed: the baseline the controller held, the CLI's echo (or the
+        // absence of one) and the resulting state. Nothing is inferred into it.
+        std::string SerializeEvidenceForDigest(
+            PlanApplicationEvidenceSubmission const& s, std::string const& state)
+        {
+            std::ostringstream os;
+            os << "{"
+               << "\"approvedEpoch\":" << s.approvedEpoch << ","
+               << "\"barrierId\":" << JsonQuote(s.barrierId) << ","
+               << "\"cliKey\":" << JsonQuote(s.cliKey) << ","
+               << "\"contextDigest\":" << JsonQuote(s.contextDigest) << ","
+               << "\"echo\":{"
+               << "\"barrierId\":" << JsonQuote(s.echo.barrierId) << ","
+               << "\"contextDigest\":" << JsonQuote(s.echo.contextDigest) << ","
+               << "\"epoch\":" << JsonQuote(s.echo.epoch) << ","
+               << "\"graphRevision\":" << JsonQuote(s.echo.graphRevision) << ","
+               << "\"missing\":" << SerializeStringArray(s.echo.missing) << ","
+               << "\"nonce\":" << JsonQuote(s.echo.nonce) << ","
+               << "\"planDigest\":" << JsonQuote(s.echo.planDigest) << ","
+               << "\"rejected\":" << SerializeStringArray(s.echo.rejected) << ","
+               << "\"sentinelAmbiguous\":" << (s.echo.sentinelAmbiguous ? "true" : "false") << ","
+               << "\"sentinelPresent\":" << (s.echo.sentinelPresent ? "true" : "false")
+               << "},"
+               << "\"expectedNonce\":" << JsonQuote(s.expectedNonce) << ","
+               << "\"graphRevision\":" << s.graphRevision << ","
+               << "\"planDigest\":" << JsonQuote(s.planDigest) << ","
+               << "\"projectId\":" << JsonQuote(s.projectId) << ","
+               << "\"receiptState\":" << JsonQuote(state) << ","
+               << "\"requestId\":" << JsonQuote(s.requestId) << ","
+               << "\"sessionId\":" << JsonQuote(s.sessionId) << ","
+               << "\"snapshotDigest\":" << JsonQuote(s.snapshotDigest) << ","
+               << "\"turnSucceeded\":" << (s.turnSucceeded ? "true" : "false")
+               << "}";
+            return os.str();
         }
     }
 
@@ -458,5 +510,300 @@ namespace mayasaba::plansync
         std::string const& snapshotId) const
     {
         return store_.LoadContextApplicationsForSnapshot(snapshotId);
+    }
+
+    // ----------------------------------------------------------------------
+    // Nonce-bound plan application evidence
+    // ----------------------------------------------------------------------
+
+    std::string ContextSynchronizer::GenerateApplicationNonce()
+    {
+        unsigned char bytes[32]{};
+        if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+            return {};
+        return HexEncode(bytes, sizeof(bytes));
+    }
+
+    ApplicationNonceResult ContextSynchronizer::IssueApplicationNonce(
+        ApplicationNonceRequest const& request)
+    {
+        ApplicationNonceResult res;
+        if (request.barrierId.empty() || request.projectId.empty() ||
+            !IsRequiredCliKey(request.cliKey) || request.sessionId.empty() ||
+            request.planDigest.empty() || request.contextDigest.empty() ||
+            request.snapshotDigest.empty())
+        {
+            res.errorCode = "SCHEMA_INVALID";
+            res.messageEn =
+                "Application nonce requires barrier, project, CLI, session, plan, context and snapshot identity.";
+            return res;
+        }
+
+        ApplicationNonce nonce;
+        nonce.nonce = GenerateApplicationNonce();
+        if (nonce.nonce.empty())
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn =
+                "The controller could not obtain cryptographic randomness for the application nonce.";
+            return res;
+        }
+        nonce.barrierId = request.barrierId;
+        nonce.projectId = request.projectId;
+        nonce.requestId = request.requestId;
+        nonce.cliKey = request.cliKey;
+        nonce.sessionId = request.sessionId;
+        nonce.approvedEpoch = request.approvedEpoch;
+        nonce.graphRevision = request.graphRevision;
+        nonce.planDigest = request.planDigest;
+        nonce.contextDigest = request.contextDigest;
+        nonce.snapshotDigest = request.snapshotDigest;
+        nonce.state = "ISSUED";
+        nonce.issuedAtUtc = UtcTimestampNow();
+
+        try
+        {
+            std::string err;
+            if (!store_.CreateApplicationNonce(nonce, err))
+            {
+                res.errorCode = "INTERNAL_ERROR";
+                res.messageEn = err.empty()
+                    ? "The application nonce could not be persisted; the CLI was not challenged."
+                    : err;
+                return res;
+            }
+        }
+        catch (std::exception const& ex)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = ex.what();
+            return res;
+        }
+
+        res.ok = true;
+        res.value = std::move(nonce);
+        res.messageEn = "Single-use plan application nonce issued and durably persisted.";
+        return res;
+    }
+
+    PlanApplicationEvidenceOutcome ContextSynchronizer::VerifyAndConsumeApplicationEvidence(
+        PlanApplicationEvidenceSubmission const& submission)
+    {
+        PlanApplicationEvidenceOutcome out;
+        if (submission.expectedNonce.empty() || submission.barrierId.empty() ||
+            submission.projectId.empty() || !IsRequiredCliKey(submission.cliKey) ||
+            submission.sessionId.empty() || submission.planDigest.empty() ||
+            submission.contextDigest.empty() || submission.snapshotDigest.empty())
+        {
+            out.errorCode = "SCHEMA_INVALID";
+            out.reasonEn = "Plan application evidence is missing required identity fields.";
+            return out;
+        }
+
+        // The state is decided only from what was observed. Every shortfall keeps
+        // the nonce from satisfying the barrier.
+        std::string state;
+        std::string reason;
+        std::string basis;
+        if (!submission.turnSucceeded)
+        {
+            state = "BLOCKED";
+            reason = "The CLI turn did not complete successfully; no plan application is claimed.";
+            basis = "controller-invoked headless turn did not report success";
+        }
+        else if (!submission.echo.sentinelPresent)
+        {
+            state = "ACK_ONLY";
+            reason = submission.echo.sentinelAmbiguous
+                ? "More than one plan-application sentinel line was present; the result is ambiguous and ACK-only."
+                : "No machine-readable plan-application sentinel was present; the result is ACK-only.";
+            basis = submission.echo.sentinelAmbiguous
+                ? "controller-invoked headless turn succeeded; multiple sentinel lines; ambiguous; ACK-only"
+                : "controller-invoked headless turn succeeded; no sentinel line; ACK-only";
+        }
+        else if (submission.echo.nonce != submission.expectedNonce)
+        {
+            state = "BLOCKED";
+            reason = "The sentinel nonce does not match the issued nonce; the evidence is not for this challenge.";
+            basis = "controller-invoked headless turn succeeded; sentinel nonce mismatch";
+        }
+        else if (submission.echo.barrierId != submission.barrierId)
+        {
+            state = "BLOCKED";
+            reason = "The sentinel barrier id does not match the current barrier.";
+            basis = "controller-invoked headless turn succeeded; sentinel barrierId mismatch";
+        }
+        else if (submission.echo.epoch != std::to_string(submission.approvedEpoch))
+        {
+            state = "BLOCKED";
+            reason = "The sentinel epoch does not match the current approved epoch.";
+            basis = "controller-invoked headless turn succeeded; sentinel epoch mismatch";
+        }
+        else if (submission.echo.graphRevision != std::to_string(submission.graphRevision))
+        {
+            state = "BLOCKED";
+            reason = "The sentinel graph revision does not match the current graph revision.";
+            basis = "controller-invoked headless turn succeeded; sentinel graphRevision mismatch";
+        }
+        else if (submission.echo.planDigest != submission.planDigest)
+        {
+            state = "BLOCKED";
+            reason = "The sentinel plan digest does not match the authorized plan.";
+            basis = "controller-invoked headless turn succeeded; sentinel planDigest mismatch";
+        }
+        else if (submission.echo.contextDigest != submission.contextDigest)
+        {
+            state = "BLOCKED";
+            reason = "The sentinel context digest does not match the synchronized context.";
+            basis = "controller-invoked headless turn succeeded; sentinel contextDigest mismatch";
+        }
+        else if (!submission.echo.missing.empty() || !submission.echo.rejected.empty())
+        {
+            state = "BLOCKED";
+            reason = "The CLI reported missing or rejected plan references.";
+            basis = "controller-invoked headless turn succeeded; sentinel reported missing/rejected references";
+        }
+        else
+        {
+            state = "APPLIED";
+            reason.clear();
+            basis =
+                "controller-invoked headless turn succeeded; exactly one sentinel line parsed; "
+                "nonce ISSUED and matched every bound identifier; echoed identifiers matched the barrier; "
+                "missing=[] rejected=[]; the echo is verified against the challenge, not an "
+                "independently observed filesystem effect";
+        }
+
+        auto const digest = ComputeJcsSha256(SerializeEvidenceForDigest(submission, state));
+        if (!digest)
+        {
+            out.errorCode = "INTERNAL_ERROR";
+            out.reasonEn = "The evidence could not be canonicalized, so no receipt was recorded.";
+            return out;
+        }
+
+        ApplicationReceipt receipt;
+        receipt.receiptId = NewUuid();
+        receipt.barrierId = submission.barrierId;
+        receipt.projectId = submission.projectId;
+        receipt.requestId = submission.requestId;
+        receipt.cliKey = submission.cliKey;
+        receipt.sessionId = submission.sessionId;
+        receipt.approvedEpoch = submission.approvedEpoch;
+        receipt.graphRevision = submission.graphRevision;
+        receipt.planDigest = submission.planDigest;
+        receipt.contextDigest = submission.contextDigest;
+        receipt.snapshotDigest = submission.snapshotDigest;
+        receipt.nonce = submission.expectedNonce;
+        receipt.receiptState = state;
+        receipt.observationMethod = basis;
+        receipt.evidenceDigest = *digest;
+        receipt.failureReasonEn = state == "APPLIED" ? std::string{} : reason;
+        receipt.appliedAtUtc =
+            submission.appliedAtUtc.empty() ? UtcTimestampNow() : submission.appliedAtUtc;
+
+        ApplicationNonce expected;
+        expected.nonce = submission.expectedNonce;
+        expected.barrierId = submission.barrierId;
+        expected.projectId = submission.projectId;
+        expected.requestId = submission.requestId;
+        expected.cliKey = submission.cliKey;
+        expected.sessionId = submission.sessionId;
+        expected.approvedEpoch = submission.approvedEpoch;
+        expected.graphRevision = submission.graphRevision;
+        expected.planDigest = submission.planDigest;
+        expected.contextDigest = submission.contextDigest;
+        expected.snapshotDigest = submission.snapshotDigest;
+
+        ApplicationEvidenceStoreResult stored;
+        try
+        {
+            std::string err;
+            stored = store_.RecordApplicationEvidence(expected, receipt, err);
+            if (!stored.ok && stored.reasonEn.empty())
+                stored.reasonEn = err.empty() ? "The application evidence was not recorded." : err;
+        }
+        catch (std::exception const& ex)
+        {
+            out.errorCode = "INTERNAL_ERROR";
+            out.reasonEn = ex.what();
+            return out;
+        }
+
+        out.ok = stored.ok;
+        out.duplicate = stored.duplicate;
+        out.replayed = stored.replayed;
+        out.errorCode = stored.errorCode;
+        out.receiptId = stored.receipt ? stored.receipt->receiptId : receipt.receiptId;
+        out.receiptState = stored.receipt ? stored.receipt->receiptState
+                                         : (stored.ok ? state : "BLOCKED");
+        out.evidenceDigest = stored.receipt ? stored.receipt->evidenceDigest : *digest;
+        out.observationMethod = stored.receipt ? stored.receipt->observationMethod : basis;
+        out.applied = stored.ok && out.receiptState == "APPLIED";
+        out.ackOnly = stored.ok && out.receiptState == "ACK_ONLY";
+        out.reasonEn = stored.ok
+            ? (out.ackOnly && stored.receipt ? stored.receipt->failureReasonEn : reason)
+            : stored.reasonEn;
+        if (out.replayed)
+            out.reasonEn = "The nonce was already consumed; the original receipt is linked and no second application is created.";
+        return out;
+    }
+
+    ApplicationBarrierQuery ContextSynchronizer::QueryApplicationBarrier(
+        ApplicationBarrierBaseline const& baseline) const
+    {
+        ApplicationBarrierQuery out;
+        if (baseline.barrierId.empty())
+        {
+            out.queried = false;
+            out.reasonEn = "A barrier id is required to evaluate plan application receipts.";
+            return out;
+        }
+
+        std::vector<ApplicationReceipt> receipts;
+        try
+        {
+            receipts = store_.LoadApplicationReceipts(baseline.barrierId);
+            out.receiptCount = receipts.size();
+        }
+        catch (std::exception const& ex)
+        {
+            out.queried = false;
+            out.reasonEn = ex.what();
+            return out;
+        }
+
+        for (std::size_t i = 0; i < baseline.cliKeys.size(); ++i)
+        {
+            bool matched = false;
+            for (auto const& r : receipts)
+            {
+                if (r.receiptState != "APPLIED") continue;
+                if (r.cliKey != baseline.cliKeys[i]) continue;
+                if (r.barrierId != baseline.barrierId) continue;
+                if (r.approvedEpoch != baseline.approvedEpoch) continue;
+                if (r.graphRevision != baseline.graphRevision) continue;
+                if (r.planDigest != baseline.planDigest) continue;
+                if (r.contextDigest != baseline.contextDigest) continue;
+                if (r.snapshotDigest != baseline.snapshotDigest) continue;
+                if (!baseline.sessionIds[i].empty() && r.sessionId != baseline.sessionIds[i]) continue;
+                matched = true;
+                break;
+            }
+            if (!matched) out.missingOrStaleClis.push_back(baseline.cliKeys[i]);
+        }
+
+        out.allApplied = out.missingOrStaleClis.empty();
+        if (out.allApplied)
+        {
+            out.reasonEn = "All three CLIs hold current controller-issued APPLIED receipts for this barrier.";
+        }
+        else
+        {
+            out.reasonEn = "No current APPLIED receipt for:";
+            for (auto const& cli : out.missingOrStaleClis) out.reasonEn += " " + cli;
+            out.reasonEn += ".";
+        }
+        return out;
     }
 }

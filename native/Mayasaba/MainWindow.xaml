@@ -866,6 +866,61 @@
                                     AutomationProperties.Name="Load more matching messages"/>
                         </Grid>
                     </Border>
+
+                <!-- Command palette (UXE-11). A contextual overlay like the search panel:
+                     it adds no route and invokes exactly the same handlers as the visible
+                     controls. Collapsed until Ctrl+K. -->
+                <Border x:Name="CommandPalettePanel" Grid.Row="0" Grid.RowSpan="2"
+                        VerticalAlignment="Top" HorizontalAlignment="Center"
+                        MaxWidth="640" Margin="18,10,18,0"
+                        Visibility="Collapsed" Canvas.ZIndex="21"
+                        Style="{StaticResource MayasabaCardSurface}"
+                        Padding="16"
+                        BorderBrush="{ThemeResource MayasabaBrandBrush}" BorderThickness="1.5"
+                        AutomationProperties.AutomationId="CommandPalettePanel"
+                        AutomationProperties.Name="Command palette overlay">
+                    <Grid RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0" ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE756;" FontFamily="Segoe Fluent Icons" FontSize="15"
+                                          Foreground="{ThemeResource MayasabaBrandBrush}"/>
+                                <TextBlock Text="Command palette" Style="{StaticResource MayasabaSectionText}"
+                                           AutomationProperties.HeadingLevel="Level2"/>
+                            </StackPanel>
+                            <Button x:Name="CloseCommandPaletteButton" Grid.Column="1" Click="OnCloseCommandPalette"
+                                    Padding="10,6" CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                    AutomationProperties.Name="Close command palette (Escape)">
+                                <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
+                            </Button>
+                        </Grid>
+                        <TextBox x:Name="CommandPaletteQueryBox" Grid.Row="1"
+                                 PlaceholderText="Type a command name..."
+                                 TextChanged="OnCommandPaletteQueryChanged"
+                                 PreviewKeyDown="OnCommandPaletteKeyDown"
+                                 AutomationProperties.Name="Command palette query"/>
+                        <ListView x:Name="CommandPaletteList" Grid.Row="2" VerticalAlignment="Stretch"
+                                  SelectionMode="None" IsItemClickEnabled="True"
+                                  ItemClick="OnCommandPaletteItemClick"
+                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                  AutomationProperties.Name="Available commands"/>
+                        <TextBlock x:Name="CommandPaletteHint" Grid.Row="3"
+                                   Text="Enter runs the first enabled command. Unavailable commands state why. Escape closes."
+                                   Style="{StaticResource MayasabaMicroText}" TextWrapping="Wrap"/>
+                    </Grid>
+                </Border>
                 <!-- The conversation area and the ONE composer.
                      Four auto/star rows replace the previous independent 190/135 fixed offsets:
                        empty state  -> [*] [hero] [composer] [*]   (hero + composer are one centred group)

@@ -7694,3 +7694,51 @@ Every run below used an isolated store copy or a private temporary directory. Th
 - Criteria 11/12 (OLE drag-drop) remain INCONCLUSIVE: the synthetic stimulus cannot be driven in this session (see section 24.4).
 - Live three-CLI evidence remains unavailable on this machine (D-11 tie / missing pin).
 - As always, a green suite is a statement about the harness: none of these criteria cover the whole product.
+
+## 41. MCF dispatcher, nonce-bound plan evidence, UXE projections and palette (2026-12-10)
+
+Artifact identity for this section:
+
+- `Mayasaba.exe` SHA-256 `2699142C4F1B2A96D0AE93F66CE501957566C88F7FA283033C1B88C639FD407B`
+- `MainWindow.xbf` SHA-256 `590418B57AB6D59289362956ED0D1552732F9B3B4A814D54BA4D8FB750E679BE`
+- Source commit: the commit this section is published with. The harness records `git rev-parse HEAD`, which is the last commit, not the working tree; rely on the executable and XBF hashes.
+
+All runs used isolated store copies or private temporary directories; the production store was not opened.
+
+### 41.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `evidence_grammar_tests.exe` (new) | exit 0, **7/7**: nonce single use and replay linkage, bound-field mismatch, strict sentinel grammar and ACK-only, missing/rejected references, three-APPLIED release with one ACK-only block, duplicate-evidence idempotency, restart preserves ISSUED and never reopens CONSUMED |
+| `mcf_tests.exe` | exit 0, **15/15** |
+| `command_palette_tests.exe` (new) | exit 0, **108 checks**: availability per state, enabled XOR reason, determinism, case-insensitive subsequence filtering, bounded results, order preservation |
+| `council_comparison_tests.exe` (new) | exit 0, **83 checks**: three proposal slots with the chair marked, six directed critiques, stated absences, blocking and unresolved preservation, bounded prose, no inferred field |
+| `turn_orchestration_tests.exe` | exit 0; `T-1`..`T-7` and the new `T-5b` dispatcher cases pass |
+| `workflow_integration_tests.exe` | exit 0, `W-1` and `W-2` PASSED with the mock CLI echoing the nonce challenge |
+| `council_tests`, `storage_tests`, `mcf_tests`, `task_workspace_tests`, `validation_pub_tests`, `execution_tests`, `gateway_tests`, `layout_budget_tests`, `root_isolation_tests`, `canonical_vectors`, `perf_benchmarks`, `verify_ac_ai` | all exit 0 |
+| `validate_contract_registry.py` / `test_harness_oracles.py` | 124 checks PASS / 0 failures |
+| `test_accessibility_native.py` | **12 PASS, 2 INCONCLUSIVE, 0 FAIL** (C8 command palette newly PASS; C6/C7 unchanged environment limits) |
+| `test_full_ui_acceptance.py` | **19 PASS, 4 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (exit 0). Criteria 11/12 (OLE drag-drop) and 20 (reduced-motion setting not observed by the window) as before; criterion 23 was INCONCLUSIVE because at wheel batch 12 the aim point's topmost element was a browser window (`RootWebArea`), so no verified aim existed and the harness stopped rather than send input to an unverified target. It was not a product failure and the same criterion passed on the previous artifact. |
+| `probe_ui_responsiveness.py` (new) | exit 0: baseline pump p95 0.43 ms; with a 2 s external write lock held the pump answered every sample (max 1.59 ms) and the save completed 0.056 s after release; with a 7.5 s lock the pump answered (max 3.52 ms) and the app surfaced "Draft not confirmed saved: database is locked" after 6.06 s, then a later save succeeded. The discrimination control suspended the window's owning thread and the probe timed out (1512 ms) and recovered. |
+
+### 41.2 Implemented layers
+
+- **Layer 3 (MCF-v2):** `McfDispatcher` persists each prompt as an outbox envelope with its receipt before the adapter runs, records the attempt, admits the reply into the inbox before the turn uses it, acknowledges, and retries or dead-letters within the C06 bound. `TurnOrchestrator` invokes CLIs through it.
+- **Layer 6 (Context Synchronizer):** the plan-application evidence path is nonce-bound. A single-use 32-byte nonce is persisted `ISSUED` before invocation; a CLI must return exactly one `MAYASABA_PLAN_APPLICATION` line with the eight bound keys; the controller verifies session, terminal result, nonce, identifiers, absence of missing/rejected references and current barrier state, then records an idempotent durable receipt. The barrier releases only on three current controller-issued `APPLIED` receipts. A replay links the original receipt and never creates a second one; a mismatch records `BLOCKED` and burns the nonce.
+
+### 41.3 UXE capabilities
+
+- **UXE-11 Command Palette:** `CommandPalette.h` (pure catalog) and a Chat overlay. `Ctrl+K` opens it, Enter runs the first enabled command, Escape closes it. Each entry invokes the same handler as its visible control. Natively verified by accessibility criterion C8.
+- **UXE-05 Council Comparison:** `CouncilComparisonProjection.h` projects a round to bounded, source-linked rows. The UI wiring is not yet added.
+
+### 41.4 Oracle corrections (test code only)
+
+- `evidence_grammar_tests`: a replayed nonce's outcome reports `applied` for the original stored receipt; the discriminating assertions are `replayed`, the shared receipt id and one durable APPLIED row.
+- `test_accessibility_native.py`: `SendInput`'s INPUT union is declared at full native size (a keyboard-only union made the stride wrong and delivered nothing); the criterion id is registered in `CRITERIA`; the palette check polls every postcondition.
+
+### 41.5 Remaining limitations
+
+- UXE-03, 06, 07, 08, 10, 12 are not implemented; UXE-05 has no UI wiring yet.
+- Live three-CLI evidence is unavailable on this machine (D-11 tie / missing pin).
+- A signed MSI and a live per-machine install lifecycle need administrator elevation and a trusted code-signing certificate.
+- Real per-CLI containment proof and the Windows release matrix (I8) remain open.

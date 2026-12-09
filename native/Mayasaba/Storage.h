@@ -335,6 +335,66 @@ namespace mayasaba
         std::string updatedAtUtc;
     };
 
+    // A single-use challenge for one CLI's plan-application claim. It is bound
+    // to the whole barrier identity and is consumed at most once. `state` is
+    // ISSUED | CONSUMED | EXPIRED; a CONSUMED nonce is never returned to ISSUED.
+    struct PlanApplicationNonceRecord
+    {
+        std::string nonce;   // 32 CSPRNG bytes, lowercase hex
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey;  // "hermes" | "kilo-code" | "claude-code"
+        std::string sessionId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+        std::string state;   // ISSUED | CONSUMED | EXPIRED
+        std::string consumedReceiptId;
+        std::string issuedAtUtc;
+        std::string consumedAtUtc;
+    };
+
+    // A controller-issued receipt. `receiptState` is APPLIED | ACK_ONLY | BLOCKED
+    // and only APPLIED can count toward the all-three barrier. `observationMethod`
+    // records the exact basis of the verdict and `evidenceDigest` binds it to the
+    // observed bytes.
+    struct PlanApplicationReceiptRecord
+    {
+        std::string receiptId;
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey;
+        std::string sessionId;
+        std::uint64_t approvedEpoch{0};
+        std::uint64_t graphRevision{0};
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+        std::string nonce;
+        std::string receiptState;
+        std::string observationMethod;
+        std::string evidenceDigest;
+        std::string failureReasonEn;
+        std::string appliedAtUtc;
+        std::string createdAtUtc;
+    };
+
+    struct PlanApplicationEvidenceResult
+    {
+        bool ok{false};
+        bool duplicate{false};
+        bool replayed{false};
+        bool nonceAccepted{false};
+        std::string errorCode;
+        std::string reasonEn;
+        std::optional<PlanApplicationReceiptRecord> receipt;
+        std::optional<PlanApplicationNonceRecord> nonce;
+    };
+
     struct SynchronizationBarrierStatus
     {
         bool allApplied{false};
@@ -1505,6 +1565,22 @@ namespace mayasaba
             std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
         bool AllThreeContextApplied(
             std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
+
+        // Nonce-bound plan application evidence. Additive tables within the
+        // current compatibility version: created idempotently on open, and an
+        // older build ignores them.
+        PlanApplicationNonceRecord CreateApplicationNonce(
+            PlanApplicationNonceRecord const& nonce);
+        std::optional<PlanApplicationNonceRecord> LoadApplicationNonce(
+            std::string const& nonce);
+        // Verifies the stored nonce still matches every bound field of
+        // `expected`, records `receipt` at most once, and consumes the nonce in
+        // the same transaction. A replayed nonce links to the original receipt.
+        PlanApplicationEvidenceResult RecordPlanApplicationEvidence(
+            PlanApplicationNonceRecord const& expected,
+            PlanApplicationReceiptRecord const& receipt);
+        std::vector<PlanApplicationReceiptRecord> LoadPlanApplicationReceipts(
+            std::string const& barrierId);
 
         // ------------------------------------------------------------------
         // Schema v6/v7: Tasks/Leases, Quiescent Closure, Epoch & Backup Verification

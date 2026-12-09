@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <variant>
@@ -784,6 +786,268 @@ namespace mayasaba::adapters
             outcome.errorMessage = fallbackError();
             return outcome;
         }
+    }
+
+    namespace
+    {
+        constexpr std::string_view kPlanApplicationSentinel = "MAYASABA_PLAN_APPLICATION";
+
+        bool IsSentinelLine(std::string_view line)
+        {
+            if (line.size() < kPlanApplicationSentinel.size()) return false;
+            if (line.substr(0, kPlanApplicationSentinel.size()) != kPlanApplicationSentinel) return false;
+            return line.size() == kPlanApplicationSentinel.size() ||
+                   line[kPlanApplicationSentinel.size()] == ' ' ||
+                   line[kPlanApplicationSentinel.size()] == '\t';
+        }
+
+        // Strict parser for exactly the registered sentinel object. It is
+        // deliberately self-contained rather than built on a general JSON
+        // library: it rejects duplicate keys, unknown keys, wrong types,
+        // non-canonical integers and trailing content, and it never coerces a
+        // value it did not read.
+        class SentinelPayloadParser
+        {
+        public:
+            explicit SentinelPayloadParser(std::string_view text) : text_(text) {}
+
+            bool Parse(PlanApplicationSentinel& out, std::string& error)
+            {
+                SkipWs();
+                if (!Consume('{')) return Fail(error, "the payload is not a JSON object");
+                std::set<std::string> seen;
+                SkipWs();
+                if (Peek() == '}') return Fail(error, "the payload is empty");
+                for (;;)
+                {
+                    SkipWs();
+                    std::string key;
+                    if (!ReadString(key)) return Fail(error, "a key is not a valid JSON string");
+                    if (!seen.insert(key).second) return Fail(error, "duplicate key '" + key + "'");
+                    SkipWs();
+                    if (!Consume(':')) return Fail(error, "missing ':' after key '" + key + "'");
+                    SkipWs();
+
+                    bool fieldOk = false;
+                    if (key == "nonce") fieldOk = ReadString(out.nonce);
+                    else if (key == "barrierId") fieldOk = ReadString(out.barrierId);
+                    else if (key == "epoch") fieldOk = ReadUnsigned(out.epoch);
+                    else if (key == "graphRevision") fieldOk = ReadUnsigned(out.graphRevision);
+                    else if (key == "planDigest") fieldOk = ReadString(out.planDigest);
+                    else if (key == "contextDigest") fieldOk = ReadString(out.contextDigest);
+                    else if (key == "missing") fieldOk = ReadStringArray(out.missing);
+                    else if (key == "rejected") fieldOk = ReadStringArray(out.rejected);
+                    else return Fail(error, "unexpected key '" + key + "'");
+                    if (!fieldOk) return Fail(error, "field '" + key + "' has the wrong type");
+
+                    SkipWs();
+                    if (Consume(',')) continue;
+                    if (Consume('}')) break;
+                    return Fail(error, "expected ',' or '}'");
+                }
+                SkipWs();
+                if (pos_ != text_.size()) return Fail(error, "trailing content after the object");
+                for (char const* required : {
+                    "nonce", "barrierId", "epoch", "graphRevision",
+                    "planDigest", "contextDigest", "missing", "rejected" })
+                {
+                    if (seen.count(required) == 0)
+                        return Fail(error, std::string("missing '") + required + "'");
+                }
+                return true;
+            }
+
+        private:
+            std::string_view text_;
+            std::size_t pos_{ 0 };
+
+            char Peek() const { return pos_ < text_.size() ? text_[pos_] : '\0'; }
+            void SkipWs()
+            {
+                while (pos_ < text_.size() &&
+                       (text_[pos_] == ' ' || text_[pos_] == '\t' ||
+                        text_[pos_] == '\r' || text_[pos_] == '\n'))
+                    ++pos_;
+            }
+            bool Consume(char expected)
+            {
+                if (Peek() != expected) return false;
+                ++pos_;
+                return true;
+            }
+            static bool Fail(std::string& error, std::string const& message)
+            {
+                error = "The sentinel payload is invalid: " + message + ".";
+                return false;
+            }
+            static void AppendUtf8(std::string& out, unsigned int cp)
+            {
+                if (cp < 0x80)
+                {
+                    out.push_back(static_cast<char>(cp));
+                }
+                else if (cp < 0x800)
+                {
+                    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+                else if (cp < 0x10000)
+                {
+                    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+            }
+            bool ReadHex4(unsigned int& value)
+            {
+                if (pos_ + 4 > text_.size()) return false;
+                value = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    char const h = text_[pos_++];
+                    value <<= 4;
+                    if (h >= '0' && h <= '9') value |= static_cast<unsigned int>(h - '0');
+                    else if (h >= 'a' && h <= 'f') value |= static_cast<unsigned int>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') value |= static_cast<unsigned int>(h - 'A' + 10);
+                    else return false;
+                }
+                return true;
+            }
+            bool ReadString(std::string& out)
+            {
+                if (!Consume('"')) return false;
+                out.clear();
+                while (pos_ < text_.size())
+                {
+                    char const c = text_[pos_++];
+                    if (c == '"') return true;
+                    if (static_cast<unsigned char>(c) < 0x20) return false;
+                    if (c != '\\')
+                    {
+                        out.push_back(c);
+                        continue;
+                    }
+                    if (pos_ >= text_.size()) return false;
+                    char const esc = text_[pos_++];
+                    switch (esc)
+                    {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u':
+                    {
+                        unsigned int cp = 0;
+                        if (!ReadHex4(cp)) return false;
+                        if (cp >= 0xD800 && cp <= 0xDBFF)
+                        {
+                            if (pos_ + 2 > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1] != 'u')
+                                return false;
+                            pos_ += 2;
+                            unsigned int low = 0;
+                            if (!ReadHex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                        }
+                        else if (cp >= 0xDC00 && cp <= 0xDFFF)
+                        {
+                            return false;
+                        }
+                        AppendUtf8(out, cp);
+                        break;
+                    }
+                    default: return false;
+                    }
+                }
+                return false;
+            }
+            // Canonical unsigned integer text only: no sign, no leading zero.
+            bool ReadUnsigned(std::string& out)
+            {
+                std::size_t const start = pos_;
+                while (pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9') ++pos_;
+                if (pos_ == start) return false;
+                std::string_view const digits = text_.substr(start, pos_ - start);
+                if (digits.size() > 1 && digits.front() == '0') return false;
+                if (digits.size() > 20) return false;
+                out.assign(digits);
+                return true;
+            }
+            bool ReadStringArray(std::vector<std::string>& out)
+            {
+                out.clear();
+                if (!Consume('[')) return false;
+                SkipWs();
+                if (Consume(']')) return true;
+                for (;;)
+                {
+                    SkipWs();
+                    std::string item;
+                    if (!ReadString(item)) return false;
+                    out.push_back(std::move(item));
+                    SkipWs();
+                    if (Consume(',')) continue;
+                    if (Consume(']')) return true;
+                    return false;
+                }
+            }
+        };
+    }
+
+    PlanApplicationSentinel ParsePlanApplicationSentinel(std::string const& responseText)
+    {
+        PlanApplicationSentinel out;
+
+        // Collect every sentinel-prefixed line first. Exactly one is required:
+        // zero carries no machine-readable evidence and more than one is
+        // ambiguous, and neither may be resolved by picking one.
+        std::vector<std::string> payloads;
+        std::istringstream lines(responseText);
+        std::string line;
+        while (std::getline(lines, line))
+        {
+            std::string const trimmed = TrimUtf8(line);
+            if (!IsSentinelLine(trimmed)) continue;
+            std::size_t pos = kPlanApplicationSentinel.size();
+            while (pos < trimmed.size() && (trimmed[pos] == ' ' || trimmed[pos] == '\t')) ++pos;
+            payloads.push_back(trimmed.substr(pos));
+        }
+
+        if (payloads.empty())
+        {
+            out.parseErrorEn = "No MAYASABA_PLAN_APPLICATION sentinel line was present.";
+            return out;
+        }
+        if (payloads.size() > 1)
+        {
+            out.sentinelAmbiguous = true;
+            out.parseErrorEn = "More than one MAYASABA_PLAN_APPLICATION sentinel line was present.";
+            return out;
+        }
+
+        // Strict, self-contained grammar validation. A rejected payload leaves
+        // no partially read fields behind for a caller to mistake as evidence.
+        SentinelPayloadParser parser(payloads.front());
+        std::string error;
+        if (!parser.Parse(out, error))
+        {
+            out = PlanApplicationSentinel{};
+            out.parseErrorEn = error;
+            return out;
+        }
+
+        out.sentinelPresent = true;
+        return out;
     }
 
     InvocationOutcome InvokeHeadlessTurn(InvocationRequest const& request)

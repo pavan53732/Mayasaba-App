@@ -178,7 +178,31 @@ int main(int argc, char** argv)
     }
     else if (prompt.find("[MAYASABA_STAGE:PLAN_SYNC]") != std::string::npos)
     {
-        text = "{\"applied\":true,\"notesEn\":\"Plan revision and context digest applied.\"}";
+        // Echo the controller's challenge exactly as a cooperating CLI would:
+        // one machine-readable line carrying the nonce and every bound identity.
+        // The controller still verifies it; this only supplies the evidence.
+        auto field = [&prompt](char const* key) {
+            std::string const marker = std::string(key) + ": ";
+            auto pos = prompt.find(marker);
+            if (pos == std::string::npos) return std::string{};
+            pos += marker.size();
+            auto end = prompt.find_first_of("\r\n", pos);
+            return prompt.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        };
+        std::string const nonce = field("Nonce");
+        std::string const barrierId = field("BarrierId");
+        std::string const epoch = field("Epoch");
+        std::string const graphRevision = field("GraphRevision");
+        std::string const planDigest = field("PlanDigest");
+        std::string const contextDigest = field("ContextDigest");
+        text = "Plan revision and context digest applied.\n"
+               "MAYASABA_PLAN_APPLICATION {\"nonce\":\"" + nonce +
+               "\",\"barrierId\":\"" + barrierId +
+               "\",\"epoch\":" + (epoch.empty() ? "0" : epoch) +
+               ",\"graphRevision\":" + (graphRevision.empty() ? "0" : graphRevision) +
+               ",\"planDigest\":\"" + planDigest +
+               "\",\"contextDigest\":\"" + contextDigest +
+               "\",\"missing\":[],\"rejected\":[]}";
     }
     else if (prompt.find("[MAYASABA_STAGE:TASK_EXECUTION]") != std::string::npos)
     {

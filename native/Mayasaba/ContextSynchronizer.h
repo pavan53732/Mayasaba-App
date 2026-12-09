@@ -15,6 +15,7 @@
 // QueryContextBarrier, AllThreeContextApplied, InvalidateProjectContexts, ...).
 // This class executes no SQL and performs no filesystem work.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -107,6 +108,163 @@ namespace mayasaba::plansync
         std::string appliedAtUtc;
     };
 
+    // ------------------------------------------------------------------
+    // Nonce-bound plan application evidence
+    //
+    // A CLI's claim that it applied the approved plan is only evidence when it
+    // answers a challenge this controller issued for that exact barrier, CLI and
+    // session. The Context Synchronizer issues one single-use ApplicationNonce
+    // (32 CSPRNG bytes, lowercase hex) bound to every identity the barrier is
+    // made of. The nonce is durably persisted as ISSUED before the CLI runs and
+    // is consumed at most once (ISSUED -> CONSUMED or EXPIRED). Presenting a
+    // consumed nonce again is a replay that links to the original receipt and
+    // never produces a second APPLIED receipt.
+    // ------------------------------------------------------------------
+
+    struct ApplicationNonceRequest
+    {
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey; // "hermes" | "kilo-code" | "claude-code"
+        std::string sessionId;
+        std::uint64_t approvedEpoch{ 0 };
+        std::uint64_t graphRevision{ 0 };
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+    };
+
+    struct ApplicationNonce
+    {
+        std::string nonce;
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey;
+        std::string sessionId;
+        std::uint64_t approvedEpoch{ 0 };
+        std::uint64_t graphRevision{ 0 };
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+        std::string state; // ISSUED | CONSUMED | EXPIRED
+        std::string consumedReceiptId;
+        std::string issuedAtUtc;
+        std::string consumedAtUtc;
+    };
+
+    // Exactly what a CLI's response contained on the machine-readable line. A
+    // caller fills this from the adapter's strict parse; it carries no authority
+    // of its own and is verified field by field below.
+    struct PlanApplicationEcho
+    {
+        bool sentinelPresent{ false };
+        bool sentinelAmbiguous{ false };
+        std::string nonce;
+        std::string barrierId;
+        std::string epoch;
+        std::string graphRevision;
+        std::string planDigest;
+        std::string contextDigest;
+        std::vector<std::string> missing;
+        std::vector<std::string> rejected;
+        std::string parseErrorEn;
+    };
+
+    struct PlanApplicationEvidenceSubmission
+    {
+        std::string expectedNonce; // the nonce this controller issued
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey;
+        std::string sessionId;
+        std::uint64_t approvedEpoch{ 0 };
+        std::uint64_t graphRevision{ 0 };
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+        bool turnSucceeded{ false };
+        PlanApplicationEcho echo;
+        std::string appliedAtUtc;
+    };
+
+    struct ApplicationReceipt
+    {
+        std::string receiptId;
+        std::string barrierId;
+        std::string projectId;
+        std::string requestId;
+        std::string cliKey;
+        std::string sessionId;
+        std::uint64_t approvedEpoch{ 0 };
+        std::uint64_t graphRevision{ 0 };
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+        std::string nonce;
+        std::string receiptState; // APPLIED | ACK_ONLY | BLOCKED
+        std::string observationMethod;
+        std::string evidenceDigest;
+        std::string failureReasonEn;
+        std::string appliedAtUtc;
+        std::string createdAtUtc;
+    };
+
+    struct ApplicationEvidenceStoreResult
+    {
+        bool ok{ false };
+        bool duplicate{ false };
+        bool replayed{ false };
+        bool nonceAccepted{ false };
+        std::string errorCode;
+        std::string reasonEn;
+        std::optional<ApplicationReceipt> receipt;
+        std::optional<ApplicationNonce> nonce;
+    };
+
+    struct PlanApplicationEvidenceOutcome
+    {
+        bool ok{ false };
+        bool applied{ false };
+        bool duplicate{ false };
+        bool replayed{ false };
+        bool ackOnly{ false };
+        std::string errorCode;
+        std::string reasonEn;
+        std::string receiptId;
+        std::string receiptState;
+        std::string evidenceDigest;
+        std::string observationMethod;
+    };
+
+    // The exact baseline a receipt must still match to count toward the
+    // all-three barrier. A receipt for an older epoch, graph, plan or context is
+    // stale even though it is a genuine APPLIED record.
+    struct ApplicationBarrierBaseline
+    {
+        std::string barrierId;
+        std::uint64_t approvedEpoch{ 0 };
+        std::uint64_t graphRevision{ 0 };
+        std::string planDigest;
+        std::string contextDigest;
+        std::string snapshotDigest;
+        std::array<std::string, 3> cliKeys{ "hermes", "kilo-code", "claude-code" };
+        std::array<std::string, 3> sessionIds;
+    };
+
+    struct ApplicationBarrierQuery
+    {
+        bool queried{ true };
+        bool allApplied{ false };
+        // How many receipts exist for the barrier. Zero means no nonce-bound
+        // evidence was ever recorded, so it cannot satisfy the barrier either.
+        std::size_t receiptCount{ 0 };
+        std::vector<std::string> missingOrStaleClis;
+        std::string reasonEn;
+    };
+
     template <typename T>
     struct ContextResult
     {
@@ -119,6 +277,7 @@ namespace mayasaba::plansync
 
     using ContextSnapshotRegistration = ContextResult<PlanContextSnapshot>;
     using ContextApplicationResult = ContextResult<PlanContextApplication>;
+    using ApplicationNonceResult = ContextResult<ApplicationNonce>;
 
     // Persistence port for the Context Synchronizer's owning records. It is
     // implemented by the plan-sync repositories; the SQLite implementation is a
@@ -152,6 +311,21 @@ namespace mayasaba::plansync
         virtual ContextInvalidationResult InvalidateProjectContexts(
             std::string const& projectId, std::optional<std::uint64_t> approvedEpoch,
             std::string const& reason) = 0;
+
+        // Nonce-bound plan application evidence. The durable implementation owns
+        // the single-use transition; a store must never let an ISSUED nonce be
+        // consumed twice or a CONSUMED nonce return to ISSUED.
+        virtual bool CreateApplicationNonce(
+            ApplicationNonce const& nonce, std::string& errorEn) = 0;
+        virtual std::optional<ApplicationNonce> LoadApplicationNonce(
+            std::string const& nonce) const = 0;
+        // Atomically verifies the nonce still matches `expected`, records the
+        // receipt at most once, and consumes the nonce.
+        virtual ApplicationEvidenceStoreResult RecordApplicationEvidence(
+            ApplicationNonce const& expected, ApplicationReceipt const& receipt,
+            std::string& errorEn) = 0;
+        virtual std::vector<ApplicationReceipt> LoadApplicationReceipts(
+            std::string const& barrierId) const = 0;
     };
 
     class ContextSynchronizer final
@@ -198,6 +372,32 @@ namespace mayasaba::plansync
             std::string const& projectId) const;
         std::vector<PlanContextApplication> LoadApplications(
             std::string const& snapshotId) const;
+
+        // ------------------------------------------------------------------
+        // Nonce-bound plan application evidence
+        // ------------------------------------------------------------------
+
+        // 32 CSPRNG bytes from BCryptGenRandom, lowercase hex. Empty on failure,
+        // which callers must treat as a refusal rather than a weak nonce.
+        static std::string GenerateApplicationNonce();
+
+        // Issues and durably persists a fresh ISSUED nonce. Any earlier ISSUED
+        // nonce for the same (barrier, CLI, session) is expired by the store, so
+        // only the newest challenge can be consumed.
+        ApplicationNonceResult IssueApplicationNonce(ApplicationNonceRequest const& request);
+
+        // The controller-side verification. It requires a successful terminal
+        // turn, exactly one parsed sentinel, a nonce that is still ISSUED and
+        // matches every bound field, echoed identifiers equal to the barrier
+        // baseline, and empty missing/rejected lists. Any shortfall is recorded
+        // as ACK_ONLY or BLOCKED with the exact reason and never as APPLIED.
+        PlanApplicationEvidenceOutcome VerifyAndConsumeApplicationEvidence(
+            PlanApplicationEvidenceSubmission const& submission);
+
+        // Read-only: true only when each required CLI has a current APPLIED
+        // receipt matching the whole baseline (including its session).
+        ApplicationBarrierQuery QueryApplicationBarrier(
+            ApplicationBarrierBaseline const& baseline) const;
 
     private:
         IContextSynchronizerStore& store_;

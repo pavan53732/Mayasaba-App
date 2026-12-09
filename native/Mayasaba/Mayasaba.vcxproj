@@ -127,6 +127,7 @@
     <ClInclude Include="RetentionPolicy.h" />
     <ClInclude Include="CanonicalJson.h" />
     <ClInclude Include="DeliveryContract.h" />
+    <ClInclude Include="McfDispatcher.h" />
     <ClInclude Include="Sha256Hex.h" />
     <ClInclude Include="ExecutionKernel.h" />
     <ClInclude Include="AgentGateway.h" />
@@ -160,6 +161,7 @@
     <ClCompile Include="AttachmentService.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="CanonicalJson.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="DeliveryContract.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="McfDispatcher.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="Sha256Hex.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="RetentionPolicy.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <!-- The Local Execution Kernel (layer 9) and the Agent Gateway (layer 4) are

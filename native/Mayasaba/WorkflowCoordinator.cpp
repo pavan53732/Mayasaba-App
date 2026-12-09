@@ -1273,47 +1273,105 @@ namespace mayasaba::orchestrator
         plansync::SynchronizationBarrierRecord barrier = *barRes.value;
         std::wstring const projectRootW = Utf8ToWide(project.canonicalPath);
 
+        // The barrier was opened against these session identities. Re-resolving
+        // them before evidence is collected keeps a changed session from being
+        // credited against a barrier that no longer describes it.
+        auto const currentSessionIds = ResolveSessionIds(storage_, project.id);
+
         for (int i = 0; i < gateway::kCliCount; ++i)
         {
             auto const cli = static_cast<gateway::Cli>(i);
+            std::size_t const slotIndex = static_cast<std::size_t>(i);
+            std::string const sessionId = barrier.participants[slotIndex].sessionId;
+
+            if (currentSessionIds[slotIndex] != sessionId)
+            {
+                run.phase = "BLOCKED";
+                run.blockedReasonEn =
+                    "The current CLI session identity changed after the barrier opened; "
+                    "reopen the barrier before collecting plan application evidence.";
+                run.updatedAtUtc = decisions::UtcTimestampNow();
+                storage_.UpsertWorkflowRun(run);
+                out.errorEn = run.blockedReasonEn;
+                out.run = run;
+                return out;
+            }
+
+            // Fresh single-use challenge for this barrier, CLI and session. It is
+            // persisted as ISSUED before the CLI is invoked, so evidence is tied
+            // to an identity the controller chose, not one the CLI supplies.
+            auto const nonceRes = planSyncService_.IssuePlanApplicationNonce(barrier.barrierId, cli);
+            if (!nonceRes.ok || !nonceRes.value)
+            {
+                run.phase = "BLOCKED";
+                run.blockedReasonEn = nonceRes.messageEn;
+                run.updatedAtUtc = decisions::UtcTimestampNow();
+                storage_.UpsertWorkflowRun(run);
+                out.errorEn = nonceRes.messageEn;
+                out.run = run;
+                return out;
+            }
+            std::string const& nonce = nonceRes.value->nonce;
+
             std::ostringstream prompt;
             prompt << "[MAYASABA_STAGE:PLAN_SYNC]\n"
                    << "BarrierId: " << barrier.barrierId << "\n"
                    << "Epoch: " << barrier.approvedEpoch << "\n"
                    << "GraphRevision: " << barrier.graphRevision << "\n"
-                   << "ContextDigest: " << barrier.contextDigest;
+                   << "PlanDigest: " << barrier.planDigest << "\n"
+                   << "ContextDigest: " << barrier.contextDigest << "\n"
+                   << "SnapshotDigest: " << barrier.snapshotDigest << "\n"
+                   << "SessionId: " << sessionId << "\n"
+                   << "Nonce: " << nonce << "\n"
+                   << "Apply the approved plan and the synchronized context, then reply with exactly one\n"
+                   << "machine-readable line and no other MAYASABA_PLAN_APPLICATION line:\n"
+                   << "MAYASABA_PLAN_APPLICATION {\"nonce\":\"" << nonce
+                   << "\",\"barrierId\":\"" << barrier.barrierId
+                   << "\",\"epoch\":" << barrier.approvedEpoch
+                   << ",\"graphRevision\":" << barrier.graphRevision
+                   << ",\"planDigest\":\"" << barrier.planDigest
+                   << "\",\"contextDigest\":\"" << barrier.contextDigest
+                   << "\",\"missing\":[],\"rejected\":[]}\n"
+                   << "List every missing or rejected reference in the missing and rejected arrays.\n"
+                   << "A prose acknowledgement alone is not accepted as plan application.";
 
             auto const inv = InvokeCliStage(
                 storage_, cli, detections, project, projectRootW,
                 adapters::OperationProfile::ChatReadOnly, false,
                 prompt.str(), perInvocationBudget);
-            if (!inv.ok)
+
+            // Parse strictly: absent, duplicated, malformed, non-JSON or ambiguous
+            // sentinels all mean ACK-only and are never resolved by guessing.
+            auto const sentinel = adapters::ParsePlanApplicationSentinel(inv.responseText);
+            plansync::PlanApplicationEcho echo;
+            echo.sentinelPresent = sentinel.sentinelPresent;
+            echo.sentinelAmbiguous = sentinel.sentinelAmbiguous;
+            echo.nonce = sentinel.nonce;
+            echo.barrierId = sentinel.barrierId;
+            echo.epoch = sentinel.epoch;
+            echo.graphRevision = sentinel.graphRevision;
+            echo.planDigest = sentinel.planDigest;
+            echo.contextDigest = sentinel.contextDigest;
+            echo.missing = sentinel.missing;
+            echo.rejected = sentinel.rejected;
+            echo.parseErrorEn = sentinel.parseErrorEn;
+
+            auto const submission = planSyncService_.SubmitPlanApplicationEvidence(
+                barrier.barrierId, cli, sessionId, inv.ok, echo, nonce,
+                decisions::UtcTimestampNow());
+            if (!submission.applied)
             {
+                std::string reason = submission.reasonEn;
+                if (!inv.ok && !inv.errorMessage.empty())
+                    reason = inv.errorMessage + (reason.empty() ? "" : " (" + reason + ")");
+                if (reason.empty())
+                    reason = "Plan application evidence was not verifiable.";
                 run.phase = "BLOCKED";
-                run.blockedReasonEn = inv.errorMessage;
+                run.blockedReasonEn = reason;
                 run.updatedAtUtc = decisions::UtcTimestampNow();
                 storage_.UpsertWorkflowRun(run);
-                out.errorEn = inv.errorMessage;
+                out.errorEn = reason;
                 out.run = run;
-                return out;
-            }
-
-            plansync::PlanApplicationReceipt receipt;
-            receipt.receiptId = "rcpt-" + NewUuid();
-            receipt.barrierId = barrier.barrierId;
-            receipt.cli = cli;
-            receipt.sessionId = sessionIds[static_cast<std::size_t>(i)];
-            receipt.approvedEpoch = barrier.approvedEpoch;
-            receipt.graphRevision = barrier.graphRevision;
-            receipt.contextDigest = barrier.contextDigest;
-            receipt.isTransportAckOnly = false;
-            receipt.proseOnlyUnderstood = false;
-            receipt.appliedAtUtc = decisions::UtcTimestampNow();
-
-            auto const appRes = planSyncService_.RecordPlanApplication(receipt);
-            if (!appRes.ok)
-            {
-                out.errorEn = appRes.messageEn;
                 return out;
             }
         }

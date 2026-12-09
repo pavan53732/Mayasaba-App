@@ -633,4 +633,13 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A focused element inside a scroll region can report a 0x0 rect before BringIntoView runs.** Poll the focused element's geometry before recording a zero-size focus defect; a single read after Tab is not evidence.
 - **Subagent runs with worktree isolation stalled repeatedly on this machine** (three of four hit the 600 s no-progress watchdog and their worktrees were auto-cleaned unchanged). The same assignments run to completion in the main checkout with strictly disjoint file ownership and no agent-performed builds. Prefer that shape when batching agents here.
 
+### 17.18 Durable rules from the MCF dispatcher, plan-evidence and UXE batch (2026-12-10)
+
+- **The CLI invocation is the MCF transport.** A prompt is persisted as an outbox envelope (with its command receipt, in one transaction) before the adapter runs; the reply is admitted into the inbox before the turn uses it. MCF identity is derived from the project's canonical `domainId` UUID, never from a possibly-legacy storage key.
+- **A CLI echo is not an application receipt.** The plan-application sentinel (`MAYASABA_PLAN_APPLICATION`, exactly one line, exactly the eight bound keys) is evidence the controller verifies against a single-use nonce and the current barrier baseline; only the controller-issued durable receipt satisfies the barrier. Absent, duplicated, malformed or mismatched evidence is ACK-only or BLOCKED, never guessed.
+- **In an evidence outcome, `applied` describes the stored receipt, and `replayed` says this call created nothing.** A replay links the original receipt; assert the durable APPLIED row count, not the outcome flag, to prove no second application.
+- **Changing the plan-sync challenge prompt requires updating `native/tests/mock_cli.cpp`.** Its PLAN_SYNC branch parses the prompt's bound fields and must emit one valid sentinel line; a stale mock reply is correctly ACK-only and blocks the workflow integration test at the barrier.
+- **A `SendInput` INPUT union must be declared at its full native size.** Declaring only `KEYBDINPUT` makes `sizeof(INPUT)` too small on x64 and SendInput delivers nothing; pad the union to the largest member and record the call's return value. Posted `WM_KEYDOWN` also does not update modifier state, so shortcut probes with Ctrl need real input.
+- **Adding a criterion to a verdict harness means registering its id in the harness's criteria list as well as writing the check.** An unregistered id raises `KeyError` inside `run_guarded` and silently reports nothing.
+
 

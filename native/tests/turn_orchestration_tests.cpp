@@ -2,6 +2,7 @@
 #include "TurnOrchestrator.h"
 #include "AgentGateway.h"
 #include "ExecutionKernel.h"
+#include "McfDispatcher.h"
 #include "Sha256Hex.h"
 #include "Storage.h"
 
@@ -116,6 +117,33 @@ namespace
         pin.updatedAt      = Utf8(id.observedUtc);
         store.SaveCliPin(pin);
         return gateway::Detect(cli, id.canonicalPath);
+    }
+
+    std::string OutboxState(Storage& store, std::string const& envelopeId)
+    {
+        auto const record = store.LoadMcfOutboxEnvelope(envelopeId);
+        Require(record.has_value(), "The outbox envelope must exist");
+        return record->ackState;
+    }
+
+    mcf::DispatchRequest MakeDispatchRequest(Storage& store, std::string const& projectId,
+                                             std::string const& operationKey,
+                                             std::string const& recipient = "hermes")
+    {
+        auto const project = store.Project(projectId);
+        Require(project.has_value(), "A dispatch request requires an existing project");
+        mcf::DispatchRequest request;
+        request.projectId = projectId;
+        request.approvedEpoch = std::to_string(project->version);
+        request.sessionId = "dispatch-session";
+        request.contributionId = "dispatch-contribution";
+        request.contextDigest = "dispatch-context";
+        request.operationKey = operationKey;
+        request.orderingScope = "test-dispatch:" + operationKey;
+        request.recipient = recipient;
+        request.payloadType = "TestPrompt";
+        request.payload = "{\"prompt\":\"hello\"}";
+        return request;
     }
 }
 
@@ -376,6 +404,145 @@ try
         "Foreign and mixed-language prose must remain rejected");
 
     std::cout << "  T-5 Fail-closed English language gate without fallback ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-5b: MCF-v2 dispatcher durability, idempotency, retry, Stop & ACK
+    // ------------------------------------------------------------------
+    {
+        mcf::DispatcherPolicy policy;
+        policy.waitFor = [](std::chrono::milliseconds) {};
+
+        // The outbox is persisted and its attempt recorded before the transport
+        // runs, and the reply is admitted before it is returned.
+        {
+            mcf::McfDispatcher dispatcher(store, policy);
+            auto const request = MakeDispatchRequest(store, projectId, "dispatch-success");
+            bool sawDurableAttempt = false;
+            auto const out = dispatcher.Deliver(request,
+                [&](McfOutboxRecord const& outbound) -> mcf::DeliveryAttempt
+                {
+                    auto const durable = store.LoadMcfOutboxEnvelope(outbound.envelope.envelopeId);
+                    Require(durable.has_value(), "The outbox envelope must exist before delivery");
+                    Require(durable->ackState == "SENDING", "The outbox attempt must be recorded before delivery");
+                    Require(durable->envelope.sequence >= 1, "The outbox envelope must carry a durable sequence");
+                    sawDurableAttempt = true;
+                    mcf::DeliveryAttempt attempt;
+                    attempt.ok = true;
+                    attempt.responseText = "An English reply.";
+                    attempt.observedSessionRef = "session-observed";
+                    return attempt;
+                });
+            Require(sawDurableAttempt, "Delivery must run after the durable attempt");
+            Require(canonical::IsCanonicalUuid(out.operationId),
+                "The idempotency identity must be a canonical UUID");
+            Require(out.delivered && out.responseText == "An English reply.",
+                "Successful delivery must return the admitted reply");
+            Require(OutboxState(store, out.envelopeId) == "ACKNOWLEDGED",
+                "A delivered outbox envelope must be acknowledged");
+            Require(store.LoadMcfInboxReceipt(out.responseEnvelopeId).has_value(),
+                "The CLI reply must be admitted to the inbox before it is used");
+        }
+
+        // A repeated operation never invokes the transport twice.
+        {
+            mcf::McfDispatcher dispatcher(store, policy);
+            auto const request = MakeDispatchRequest(store, projectId, "dispatch-duplicate");
+            int invocations = 0;
+            auto const first = dispatcher.Deliver(request,
+                [&](McfOutboxRecord const&)
+                {
+                    ++invocations;
+                    mcf::DeliveryAttempt a;
+                    a.ok = true;
+                    a.responseText = "first";
+                    return a;
+                });
+            auto const second = dispatcher.Deliver(request,
+                [&](McfOutboxRecord const&)
+                {
+                    ++invocations;
+                    mcf::DeliveryAttempt a;
+                    a.ok = true;
+                    a.responseText = "second";
+                    return a;
+                });
+            Require(first.delivered, "The first dispatch must deliver");
+            Require(second.duplicate && !second.delivered, "A repeated dispatch must be a duplicate");
+            Require(invocations == 1, "A duplicate operation must not invoke the transport again");
+        }
+
+        // A failing transport is retried and then dead-lettered.
+        {
+            mcf::DispatcherPolicy retryPolicy;
+            retryPolicy.maxAttempts = 3;
+            retryPolicy.backoffMs = { std::chrono::milliseconds(0),
+                                      std::chrono::milliseconds(0),
+                                      std::chrono::milliseconds(0) };
+            retryPolicy.waitFor = [](std::chrono::milliseconds) {};
+            mcf::McfDispatcher dispatcher(store, retryPolicy);
+            auto const request = MakeDispatchRequest(store, projectId, "dispatch-retry");
+            int invocations = 0;
+            auto const out = dispatcher.Deliver(request,
+                [&](McfOutboxRecord const&)
+                {
+                    ++invocations;
+                    mcf::DeliveryAttempt a;
+                    a.errorMessage = "transport refused";
+                    return a;
+                });
+            Require(!out.delivered && out.deadLettered, "An exhausted delivery must be dead-lettered");
+            Require(invocations == 3, "The dispatcher must stop at its attempt bound");
+            Require(OutboxState(store, out.envelopeId) == "DEAD_LETTERED",
+                "The outbox row must record the dead-letter disposition");
+            Require(store.LoadMcfOutboxAttempts(out.envelopeId).size() == 3,
+                "Every attempt must be recorded");
+            bool deadLettered = false;
+            for (auto const& dead : store.LoadMcfDeadLetters(projectId))
+                if (dead.envelopeId == out.envelopeId) deadLettered = true;
+            Require(deadLettered, "The dead letter must name the envelope");
+        }
+
+        // Explicit Stop during delivery is truthful: no reply, no retry, and a
+        // terminal recorded state rather than a silent delivery.
+        {
+            mcf::McfDispatcher dispatcher(store, policy);
+            auto const request = MakeDispatchRequest(store, projectId, "dispatch-stop");
+            auto const out = dispatcher.Deliver(request,
+                [&](McfOutboxRecord const&)
+                {
+                    mcf::DeliveryAttempt a;
+                    a.cancelled = true;
+                    a.errorMessage = "Cancelled by explicit Stop.";
+                    return a;
+                });
+            Require(out.cancelled && !out.delivered, "A stopped delivery must not report success");
+            Require(out.responseText.empty() && out.responseEnvelopeId.empty(),
+                "A stopped delivery must produce no reply");
+            Require(OutboxState(store, out.envelopeId) == "DEAD_LETTERED",
+                "A stopped delivery must leave a terminal recorded state");
+        }
+
+        // No reply is produced from a message that was not acknowledged.
+        {
+            mcf::McfDispatcher dispatcher(store, policy);
+            auto const request = MakeDispatchRequest(store, projectId, "dispatch-unacked");
+            auto const out = dispatcher.Deliver(request,
+                [&](McfOutboxRecord const& outbound)
+                {
+                    Require(store.AcknowledgeMcfOutboxEnvelope(outbound.envelope.envelopeId, ""),
+                        "The test must be able to acknowledge the envelope independently");
+                    mcf::DeliveryAttempt a;
+                    a.ok = true;
+                    a.responseText = "This reply must not be used.";
+                    return a;
+                });
+            Require(!out.delivered, "A reply from an unacknowledged message must not be reported");
+            Require(out.responseText.empty() && out.responseEnvelopeId.empty(),
+                "An unacknowledged message must produce no reply");
+        }
+
+        std::cout << "  T-5b MCF-v2 dispatcher durability, idempotency, retry, Stop & acknowledgement ... PASS\n";
+    }
 
     // ------------------------------------------------------------------
     // T-6: Explicit Stop immediate tree cancellation & Restart recovery
