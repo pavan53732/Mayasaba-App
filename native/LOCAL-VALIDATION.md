@@ -7649,3 +7649,48 @@ Before this change the Context Synchronizer's owning records were never written.
 ### 39.3 Remaining limitation
 
 The plan-application receipt is still assembled from the barrier's own epoch, graph revision and digest after a successful controller-invoked headless turn; `isTransportAckOnly` and `proseOnlyUnderstood` are set without parsing CLI output. The persisted `observationMethod` states exactly that basis, so the record does not claim more than was observed, but the evidence-grammar gap (what a CLI must return to prove it applied the plan) remains open and requires a product decision. Live three-CLI evidence remains unavailable on this machine (D-11 tie / missing pin).
+
+## 40. MCF-v2 extended storage, Context Synchronizer ownership, root locking and accessibility acceptance (2026-12-10)
+
+Artifact identity for this section:
+
+- `Mayasaba.exe` SHA-256 `1DE186888380DCE6C7445DB53D5E256BBDFBAD13FA01237FB703DFEE6A471EBD` (Release x64, v145)
+- `MainWindow.xbf` SHA-256 `7D7695D3B1345F034971F24A7DB960F2D23F0F76CC3F9E0D419534F4BDA22DEF`
+- Source commit: the commit this section is published with. The harness records `git rev-parse HEAD`, which is the last commit, not the working tree; rely on the executable and XBF hashes for artifact identity.
+
+Every run below used an isolated store copy or a private temporary directory. The production store at `%LOCALAPPDATA%\Mayasaba` was not opened.
+
+### 40.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `native/tests/bin/mcf_tests.exe` (new) | **15/15 cases PASS**: enqueue with receipt atomicity, enqueue idempotency (duplicate and conflict), commit failure leaves no rows, inbox duplicate, inbox conflicting identity, gap hold then release, scope and identity checks, acknowledge, retry/backoff then dead letter, disposable expiry, replay linkage and epoch check, supersede without deletion, per-scope sequence monotonicity (8 concurrent threads), quarantine refusal, additive tables on an existing store |
+| `native/tests/bin/root_isolation_tests.exe` (new) | **25/25 checks PASS**: relative/UNC/missing/empty/file/dot-segment refusals, identity format, short-name alias agreement, junction as root and as ancestor, creation under a junction refused, Locate through a junction refused despite matching identity, identity mismatch refused, creation identity, and the observation's lock lifetime (remove and rename refused with `ERROR_SHARING_VIOLATION` while held, permitted after release) |
+| `native/tests/bin/council_tests.exe` | exit 0, **7 passed / 0 failed** (new `M3-7` Context Synchronizer ownership, idempotency and all-three barrier; `M3-5` now asserts the owning snapshot/application rows at each stage) |
+| `native/tests/bin/storage_tests.exe` | exit 0, **124 groups PASS** (including groups 122-124 for the retention policy and its agreement with Storage's own gating) |
+| `native/tests/bin/workflow_integration_tests.exe` | exit 0, `W-1` and `W-2` PASSED |
+| `native/tests/test_accessibility_native.py` (new) | **11 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 BLOCKED**: W1-W3, S1-S3, C1-C5 PASS; C6 (reduced motion) and C7 (DPI) INCONCLUSIVE with the exact reasons below |
+| `native/tests/test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (exit 0). Criteria 11 and 12 (synthetic OLE drag-drop) remain INCONCLUSIVE; criterion 20 (reduced-motion change) is INCONCLUSIVE because the window still reports `animations=on` after the system setting changed - the same unobserved notification as C6, not a product regression |
+| Other native executables (`canonical_vectors`, `execution_tests`, `gateway_tests`, `layout_budget_tests`, `task_workspace_tests`, `turn_orchestration_tests`, `validation_pub_tests`, `perf_benchmarks`, `verify_ac_ai`) | all exit 0 |
+| `validate_contract_registry.py` / `test_harness_oracles.py` | 124 contract checks PASS / 0 harness-oracle failures |
+
+### 40.2 Product corrections in this section
+
+1. **The project-root observation did not lock the path, although `ProjectRoot.h` said it did.** Measured: with the previous `FILE_READ_ATTRIBUTES`-only handles open, `RemoveDirectoryW` and `MoveFileW` both succeeded on the validated directory (the same operations both fail with `ERROR_SHARING_VIOLATION` when a `FILE_LIST_DIRECTORY` handle is open). The path locks - and the parent lock used during folder creation - now request `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES` with `FILE_SHARE_READ | FILE_SHARE_WRITE` and no `FILE_SHARE_DELETE`, so the components cannot be replaced before the owner commits. `root_isolation_tests` is the regression.
+2. **Chat CLI readiness entries hid their live state from the accessible name.** `HermesStatus`, `KiloStatus` and `ClaudeStatus` set a static `AutomationProperties.Name` ("... readiness") while the state lived only in the text. The static names were removed so the UIA name is derived from the text and tracks `CHECKING`/`READY`/`MISSING`/`UNSUPPORTED`/`PROBE_FAILED`, as on Welcome and Screen 2.
+
+### 40.3 Oracle corrections (test code only)
+
+- `test_accessibility_native.py` read `window_text()` first; for an `Edit` peer that is the text content, which is empty for an empty input even when `AutomationProperties.Name` is published (measured: `window_text()=''`, `element_info.name='Filter recent projects'`). It now reads the UIA name first.
+- The same harness sampled focus geometry once per Tab. Focus inside a scroll region can report a 0x0 rect before `BringIntoView` runs, so it now polls the focused element until visible. The two previously reported zero-size focus defects were harness artifacts, not product defects.
+- The same harness required `Send` in the tab order while the composer was empty. `Send` is correctly disabled and therefore not focusable in that state; the check now enters the enabled state, walks, and restores.
+- `mcf_tests.cpp` used readable operation seeds (`"enqueue.op"`) as `CommandCommit.operationId`; a receipt requires a canonical UUID, so the seed is hashed into one. The product's validation was correct and was not weakened.
+
+### 40.4 Limitations of this section
+
+- MCF extended storage now has definitions and tests, but no dispatcher or transport caller; adapters are still invoked directly. The turn-orchestrator wiring is a separate milestone.
+- The plan-application receipt remains assembled from the barrier's own fields; the nonce-bound evidence grammar is a separate milestone.
+- C6/C7 INCONCLUSIVE: the animation setting did not read back as disabled after `SPI_SETCLIENTAREAANIMATION` (the harness does not guess a second marshalling), and the display is at 120 DPI (125 %), so 100 % layout was not measurable.
+- Criteria 11/12 (OLE drag-drop) remain INCONCLUSIVE: the synthetic stimulus cannot be driven in this session (see section 24.4).
+- Live three-CLI evidence remains unavailable on this machine (D-11 tie / missing pin).
+- As always, a green suite is a statement about the harness: none of these criteria cover the whole product.
