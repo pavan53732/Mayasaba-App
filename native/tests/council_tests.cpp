@@ -833,6 +833,15 @@ namespace
         EXPECT(persistedSnap->contextVersion > 0);
         EXPECT(persistedSnap->contextDigest == barRes.value->contextDigest);
         EXPECT(persistedSnap->state == "FROZEN");
+        EXPECT(persistedSnap->coverageResult == "COMPLETE");
+        auto const owningAtOpen =
+            storage.QueryContextBarrier(projId, epoch, barRes.value->contextDigest);
+        EXPECT(owningAtOpen.snapshotFound);
+        EXPECT(owningAtOpen.snapshotValid);
+        EXPECT(owningAtOpen.completeCoverage);
+        EXPECT(!owningAtOpen.allApplied);
+        EXPECT(owningAtOpen.missingOrStaleClis.size() == 3);
+        EXPECT(storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId).empty());
 
         // Task leases must be blocked while barrier is waiting
         auto readiness1 = syncService.EvaluateReadinessForTaskLeases(requestId);
@@ -853,9 +862,15 @@ namespace
             storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId);
         EXPECT(appsAfterTwo.size() == 2);
         for (auto const& app : appsAfterTwo) EXPECT(app.state == "APPLIED");
+        EXPECT(appsAfterTwo[0].cliKey == "hermes");
+        EXPECT(appsAfterTwo[1].cliKey == "kilo-code");
         auto const barrierAfterTwo = storage.QueryContextBarrier(projId, epoch, planDig);
         EXPECT(barrierAfterTwo.snapshotFound);
+        EXPECT(barrierAfterTwo.snapshotValid);
+        EXPECT(barrierAfterTwo.completeCoverage);
         EXPECT(!barrierAfterTwo.allApplied);
+        EXPECT(barrierAfterTwo.missingOrStaleClis.size() == 1);
+        EXPECT(barrierAfterTwo.missingOrStaleClis[0] == "claude-code");
 
         auto readiness2 = syncService.EvaluateReadinessForTaskLeases(requestId);
         EXPECT(!readiness2.readyForTaskLeases);
@@ -866,6 +881,9 @@ namespace
         PlanApplicationReceipt ackOnly{ "ack-c", barrierId, Cli::ClaudeCode, "sess-c", epoch, gRev, planDig, true, false, {}, UtcTimestampNow() };
         auto ackRes = syncService.RecordPlanApplication(ackOnly);
         EXPECT(!ackRes.ok); // Transport ACK is refused!
+        // A refused receipt creates no owning application record.
+        EXPECT(storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId).size() == 2);
+        EXPECT(!storage.QueryContextBarrier(projId, epoch, planDig).allApplied);
 
         // 3rd participant submits verified plan application receipt
         PlanApplicationReceipt rcpt3{ "rcpt-c", barrierId, Cli::ClaudeCode, "sess-c", epoch, gRev, planDig, false, false, {}, UtcTimestampNow() };
@@ -878,8 +896,12 @@ namespace
             storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId);
         EXPECT(appsAfterThree.size() == 3);
         for (auto const& app : appsAfterThree) EXPECT(app.state == "APPLIED");
-        EXPECT(storage.QueryContextBarrier(projId, epoch, planDig).allApplied);
-        // Repeated re-saves of the same request must not create a second snapshot.
+        EXPECT(appsAfterThree[0].cliKey == "claude-code");
+        auto const owningAfterThree = storage.QueryContextBarrier(projId, epoch, planDig);
+        EXPECT(owningAfterThree.snapshotValid);
+        EXPECT(owningAfterThree.completeCoverage);
+        EXPECT(owningAfterThree.allApplied);
+        // The owning context snapshot remains singular after later request saves.
         EXPECT(storage.LoadContextSnapshots(projId).size() == 1);
 
         // Now all 3 CLIs are synchronized on (approvedEpoch, graphRevision, contextDigest) -> Task leases ready!
@@ -895,10 +917,186 @@ namespace
         auto const staleSnap = storage.LoadContextSnapshot(barRes.value->contextSnapshotId);
         EXPECT(staleSnap.has_value());
         EXPECT(staleSnap->state == "STALE");
+        EXPECT(staleSnap->errorMessage == "Approved epoch changed during test.");
         for (auto const& app : storage.LoadContextApplicationsForSnapshot(barRes.value->contextSnapshotId))
+        {
             EXPECT(app.state == "STALE");
-        EXPECT(!storage.QueryContextBarrier(projId, epoch, planDig).allApplied);
+            EXPECT(app.errorMessage == "Approved epoch changed during test.");
+        }
+        auto const staleBarrier = storage.QueryContextBarrier(projId, epoch, planDig);
+        EXPECT(staleBarrier.snapshotFound);
+        EXPECT(!staleBarrier.snapshotValid);
+        EXPECT(!staleBarrier.allApplied);
+        EXPECT(staleBarrier.missingOrStaleClis.size() == 3);
         EXPECT(!syncService.EvaluateReadinessForTaskLeases(requestId).readyForTaskLeases);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 5b: Context Synchronizer ownership, idempotency and barrier
+    // ------------------------------------------------------------------
+    void TestContextSynchronizerOwnershipAndBarrier()
+    {
+        InMemoryPlanSyncRepository repo;
+        ContextSynchronizer context(repo);
+        std::string const projId = "proj-context-1";
+
+        auto makeSnapshot = [&](std::string id, std::uint64_t epoch,
+                                std::string graphDigest, std::string coverage) {
+            PlanContextSnapshot snapshot;
+            snapshot.snapshotId = std::move(id);
+            snapshot.projectId = projId;
+            snapshot.requestId = "req-" + snapshot.snapshotId;
+            snapshot.approvedEpoch = epoch;
+            snapshot.graphRevision = 1;
+            snapshot.graphDigest = std::move(graphDigest);
+            snapshot.coverageResult = std::move(coverage);
+            snapshot.requirementIds = { "REQ-C1" };
+            snapshot.decisionIds = { "DEC-C1" };
+            snapshot.taskContractDigests = { "tc-C1" };
+            return snapshot;
+        };
+        auto recordApplication = [&](PlanContextSnapshot const& snapshot, Cli cli,
+                                     std::string sessionId, std::string envelopeId) {
+            ContextApplicationRequest request;
+            request.barrierId = "barrier-" + snapshot.snapshotId;
+            request.snapshotId = snapshot.snapshotId;
+            request.projectId = snapshot.projectId;
+            request.approvedEpoch = snapshot.approvedEpoch;
+            request.contextDigest = snapshot.contextDigest;
+            request.cliKey = gateway::CliKey(cli);
+            request.sessionId = std::move(sessionId);
+            request.envelopeId = std::move(envelopeId);
+            request.observationMethod = "controller-verified test receipt";
+            request.appliedAtUtc = "2026-12-09T00:00:00.000Z";
+            return context.RecordApplication(request);
+        };
+
+        // Snapshot registration is immutable and idempotent by digest.
+        PlanContextSnapshot const requested =
+            makeSnapshot("snap-ctx-1", 1, "graph-1", "COMPLETE");
+        auto const registered = context.RegisterSnapshot(requested);
+        EXPECT(registered.ok);
+        EXPECT(!registered.duplicate);
+        EXPECT(registered.value.has_value());
+        EXPECT(registered.value->contextVersion == 1);
+        EXPECT(registered.value->state == "FROZEN");
+        EXPECT(registered.value->coverageResult == "COMPLETE");
+        EXPECT(registered.value->contextDigest.size() == 64);
+        EXPECT(registered.value->canonicalPayload.find("snap-ctx-1") != std::string::npos);
+        std::string const digest1 = registered.value->contextDigest;
+
+        auto const registeredAgain = context.RegisterSnapshot(requested);
+        EXPECT(registeredAgain.ok);
+        EXPECT(registeredAgain.duplicate);
+        EXPECT(registeredAgain.value->snapshotId == registered.value->snapshotId);
+        EXPECT(registeredAgain.value->contextDigest == digest1);
+        EXPECT(registeredAgain.value->contextVersion == 1);
+        EXPECT(context.LoadSnapshots(projId).size() == 1);
+
+        // Application receipts are keyed per CLI and session. Repeating the same
+        // identity updates its mutable fields; a distinct session is a distinct row.
+        auto const hermes1 =
+            recordApplication(*registered.value, Cli::Hermes, "sess-h", "rcpt-h1");
+        EXPECT(hermes1.ok);
+        auto const hermesRetry =
+            recordApplication(*registered.value, Cli::Hermes, "sess-h", "rcpt-h2");
+        EXPECT(hermesRetry.ok);
+        auto apps = context.LoadApplications(registered.value->snapshotId);
+        EXPECT(apps.size() == 1);
+        EXPECT(apps[0].applicationId == "barrier-snap-ctx-1:hermes:sess-h");
+        EXPECT(apps[0].envelopeId == "rcpt-h2");
+        EXPECT(apps[0].state == "APPLIED");
+        EXPECT(recordApplication(*registered.value, Cli::Hermes, "sess-h-alt", "rcpt-h3").ok);
+        EXPECT(context.LoadApplications(registered.value->snapshotId).size() == 2);
+
+        // Barrier requires all three CLIs; partial coverage never reads ready.
+        auto barrier1 = context.EvaluateBarrier(projId, 1, digest1);
+        EXPECT(barrier1.queried);
+        EXPECT(barrier1.snapshotFound);
+        EXPECT(barrier1.snapshotValid);
+        EXPECT(barrier1.completeCoverage);
+        EXPECT(!barrier1.allApplied);
+        EXPECT(barrier1.missingOrStaleClis.size() == 2);
+        EXPECT(!context.AllThreeApplied(projId, 1, digest1));
+
+        EXPECT(recordApplication(*registered.value, Cli::KiloCode, "sess-k", "rcpt-k").ok);
+        auto barrier2 = context.EvaluateBarrier(projId, 1, digest1);
+        EXPECT(!barrier2.allApplied);
+        EXPECT(barrier2.missingOrStaleClis.size() == 1);
+        EXPECT(barrier2.missingOrStaleClis[0] == "claude-code");
+
+        EXPECT(recordApplication(*registered.value, Cli::ClaudeCode, "sess-c", "rcpt-c").ok);
+        auto const barrier3 = context.EvaluateBarrier(projId, 1, digest1);
+        EXPECT(barrier3.allApplied);
+        EXPECT(barrier3.missingOrStaleClis.empty());
+        EXPECT(context.AllThreeApplied(projId, 1, digest1));
+
+        // A PARTIAL snapshot cannot satisfy a complete-context gate even when
+        // every CLI has an APPLIED receipt.
+        auto const partial = context.RegisterSnapshot(
+            makeSnapshot("snap-ctx-2", 2, "graph-2", "PARTIAL"));
+        EXPECT(partial.ok);
+        std::string const partialDigest = partial.value->contextDigest;
+        EXPECT(recordApplication(*partial.value, Cli::Hermes, "p-h", "p-rcpt-h").ok);
+        EXPECT(recordApplication(*partial.value, Cli::KiloCode, "p-k", "p-rcpt-k").ok);
+        EXPECT(recordApplication(*partial.value, Cli::ClaudeCode, "p-c", "p-rcpt-c").ok);
+        auto const partialBarrier = context.EvaluateBarrier(projId, 2, partialDigest);
+        EXPECT(partialBarrier.snapshotFound);
+        EXPECT(partialBarrier.snapshotValid);
+        EXPECT(!partialBarrier.completeCoverage);
+        EXPECT(partialBarrier.missingOrStaleClis.empty());
+        EXPECT(!partialBarrier.allApplied);
+        EXPECT(!context.AllThreeApplied(projId, 2, partialDigest));
+
+        // Epoch or plan change invalidates the owning records for that epoch only.
+        auto const invalidated =
+            context.InvalidateForEpochOrPlanChange(projId, 1, "approved epoch changed");
+        EXPECT(invalidated.ok);
+        EXPECT(invalidated.snapshotsInvalidated == 1);
+        auto const staleSnapshot = context.LoadSnapshot(registered.value->snapshotId);
+        EXPECT(staleSnapshot.has_value());
+        EXPECT(staleSnapshot->state == "STALE");
+        EXPECT(staleSnapshot->errorMessage == "approved epoch changed");
+        for (auto const& app : context.LoadApplications(registered.value->snapshotId))
+        {
+            EXPECT(app.state == "STALE");
+            EXPECT(app.errorMessage == "approved epoch changed");
+        }
+        EXPECT(!context.EvaluateBarrier(projId, 1, digest1).allApplied);
+        // The other epoch's snapshot is unaffected, but it is still PARTIAL.
+        auto const otherEpoch = context.EvaluateBarrier(projId, 2, partialDigest);
+        EXPECT(otherEpoch.snapshotFound);
+        EXPECT(!otherEpoch.allApplied);
+
+        // A stale context is rejected rather than reused.
+        auto const staleApplication =
+            recordApplication(*registered.value, Cli::Hermes, "sess-h-new", "rcpt-stale");
+        EXPECT(!staleApplication.ok);
+        EXPECT(staleApplication.errorCode == "STALE_CONTEXT");
+
+        // A successor plan in the same epoch gets its own version, and a plan
+        // change invalidates it without reviving the stale predecessor.
+        auto const successor = context.RegisterSnapshot(
+            makeSnapshot("snap-ctx-1b", 1, "graph-1b", "COMPLETE"));
+        EXPECT(successor.ok);
+        EXPECT(successor.value->contextVersion == 2);
+        EXPECT(recordApplication(*successor.value, Cli::Hermes, "succ-h", "succ-rcpt").ok);
+        auto const planInvalidated =
+            context.InvalidateForEpochOrPlanChange(projId, 1, "authorized plan changed");
+        EXPECT(planInvalidated.ok);
+        EXPECT(planInvalidated.snapshotsInvalidated == 1);
+        auto const successorStored = context.LoadSnapshot(successor.value->snapshotId);
+        EXPECT(successorStored.has_value());
+        EXPECT(successorStored->state == "STALE");
+        EXPECT(!context.EvaluateBarrier(projId, 1, successor.value->contextDigest).allApplied);
+
+        // Unknown context state fails closed: not found, not ready.
+        auto const unknown = context.EvaluateBarrier(projId, 99, "no-such-digest");
+        EXPECT(unknown.queried);
+        EXPECT(!unknown.snapshotFound);
+        EXPECT(!unknown.allApplied);
+        EXPECT(!unknown.reasonEn.empty());
+        EXPECT(!context.AllThreeApplied(projId, 99, "no-such-digest"));
     }
 
     // ------------------------------------------------------------------
@@ -1051,6 +1249,7 @@ int main()
     Run("M3-4", "Requirement & Binding Decision authority invariants", TestRequirementDecisionAuthority);
     Run("M3-5", "Six-step PlanSyncService & Synchronization Barrier (#8)", TestSixStepPlanSyncWorkflowAndBarrier);
     Run("M3-6", "Unified Storage reopen persistence & quarantine admission refusal", TestUnifiedStorageReopenAndQuarantine);
+    Run("M3-7", "Context Synchronizer ownership, idempotency and all-three barrier", TestContextSynchronizerOwnershipAndBarrier);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

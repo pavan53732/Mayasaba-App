@@ -32,8 +32,15 @@ namespace mayasaba
                     if (part == L"." || part == L"..") throw std::runtime_error("Relative path components are not admitted");
                     current /= part;
                     auto h = std::make_unique<UniqueHandle>();
-                    h->value = CreateFileW(current.c_str(), FILE_READ_ATTRIBUTES,
-                        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    // FILE_LIST_DIRECTORY is required for the share mode to
+                    // block deletion or renaming of this component: a handle
+                    // opened for attributes alone is not checked by
+                    // RemoveDirectoryW/MoveFileW (measured: both succeed with
+                    // an attributes-only handle open, both fail with
+                    // ERROR_SHARING_VIOLATION with a list-directory handle).
+                    // FILE_SHARE_DELETE is deliberately not granted.
+                    h->value = CreateFileW(current.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
                     BY_HANDLE_FILE_INFORMATION info{};
                     if (h->value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h->value, &info) ||
@@ -153,7 +160,7 @@ namespace mayasaba
         ValidateProjectRoot(parentPath); // fixed-volume and original ancestor checks before any effect
         // Open parent directory with FILE_SHARE_READ | FILE_SHARE_WRITE (WITHOUT FILE_SHARE_DELETE)
         // to prevent parent directory deletion, renaming, or replacement races while creating child.
-        UniqueHandle parentLock{CreateFileW(parentPath.c_str(), FILE_READ_ATTRIBUTES,
+        UniqueHandle parentLock{CreateFileW(parentPath.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
         if (parentLock.value == INVALID_HANDLE_VALUE)

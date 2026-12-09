@@ -623,4 +623,14 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A receipt assembled from the request's own fields is not application evidence.** After a successful controller-invoked turn, the plan-application receipt copied epoch/graph/digest from the barrier and set the ACK-only flags by hand. Persist the actual basis in `observationMethod`, keep the gap visible, and do not invent a CLI evidence grammar in passing: that is a product decision.
 - **Verify a subagent's PASS yourself before integrating it.** Rebuild and run the affected suite after its final edit; a subagent's build in a shared checkout is not your own observation.
 
+### 17.17 Durable rules from the MCF, Context Synchronizer and accessibility batch (2026-12-10)
+
+- **An observation handle blocks deletion or renaming only when it requests directory listing access.** A directory handle opened with `FILE_READ_ATTRIBUTES` alone does not stop `RemoveDirectoryW` or `MoveFileW` (measured: both succeed); the same handle opened with `FILE_LIST_DIRECTORY` makes both fail with `ERROR_SHARING_VIOLATION`. `ProjectRoot`'s path locks now request listing access, and `root_isolation_tests` proves the held path cannot be removed or renamed until the observation is released. A comment claiming a lock is not a lock; assert it.
+- **The MCF record types are namespace-level (`mayasaba::McfOutboxRecord`, `McfInboxReceiptRecord`, ...), not nested in `Storage`.** Inside free helpers in `Storage.cpp` they are unqualified; `Storage::McfOutboxRecord` does not compile.
+- **A receipt's identities must be canonical UUIDs.** `CommandCommit.operationId` is validated as a UUID for a `COMMITTED` receipt; a readable test seed such as `"enqueue.op"` is refused with `SCHEMA_INVALID`. Hash the seed into a UUID in the test rather than weakening the product's check.
+- **`pywinauto`'s `window_text()` is not the accessible name for every peer class.** For an `Edit` it returns the text content, which is empty for an empty input even when the element publishes `AutomationProperties.Name`. Read `element_info.name` first and fall back to `window_text()`.
+- **A disabled control is correctly not in the tab order.** A keyboard-reachability criterion for `Send` must establish the enabled state (put text in the draft), walk, and restore - not report the disabled state as a traversal failure.
+- **A focused element inside a scroll region can report a 0x0 rect before BringIntoView runs.** Poll the focused element's geometry before recording a zero-size focus defect; a single read after Tab is not evidence.
+- **Subagent runs with worktree isolation stalled repeatedly on this machine** (three of four hit the 600 s no-progress watchdog and their worktrees were auto-cleaned unchanged). The same assignments run to completion in the main checkout with strictly disjoint file ownership and no agent-performed builds. Prefer that shape when batching agents here.
+
 

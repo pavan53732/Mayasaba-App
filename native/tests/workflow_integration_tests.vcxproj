@@ -40,6 +40,7 @@
     <ClCompile Include="..\Mayasaba\WorkflowCoordinator.cpp" />
     <ClCompile Include="..\Mayasaba\TurnOrchestrator.cpp" />
     <ClCompile Include="..\Mayasaba\PlanSyncService.cpp" />
+    <ClCompile Include="..\Mayasaba\ContextSynchronizer.cpp" />
     <ClCompile Include="..\Mayasaba\CouncilEngine.cpp" />
     <ClCompile Include="..\Mayasaba\RequirementDecisionService.cpp" />
     <ClCompile Include="..\Mayasaba\TaskDagEngine.cpp" />

@@ -1,4 +1,6 @@
 .workbuddy-ai/
+# Harness/agent worktrees and session state; never repository content.
+/.claude/
 /native/Mayasaba/bin/
 /native/Mayasaba/obj/
 /native/Mayasaba/Generated Files/

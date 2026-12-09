@@ -140,6 +140,7 @@
     <ClInclude Include="ValidationRepairEngine.h" />
     <ClInclude Include="PublicationJournal.h" />
     <ClInclude Include="CouncilEngine.h" />
+    <ClInclude Include="ContextSynchronizer.h" />
     <ClInclude Include="PlanSyncService.h" />
     <ClInclude Include="RequirementDecisionService.h" />
   </ItemGroup>
@@ -175,6 +176,7 @@
     <ClCompile Include="ValidationRepairEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="PublicationJournal.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="CouncilEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="ContextSynchronizer.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="PlanSyncService.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="RequirementDecisionService.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />

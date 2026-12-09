@@ -723,21 +723,18 @@
                                                                     <Ellipse x:Name="HermesDot" Width="7" Height="7" VerticalAlignment="Center"
                                                                              Fill="{ThemeResource MayasabaAmberBrush}"/>
                                                                     <TextBlock x:Name="HermesStatus" FontSize="11.5"
-                                                                               AutomationProperties.Name="Hermes Agent CLI readiness"
                                                                                Text="Hermes Agent CLI · CHECKING"/>
                                                                 </StackPanel>
                                                                 <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                                                     <Ellipse x:Name="KiloDot" Width="7" Height="7" VerticalAlignment="Center"
                                                                              Fill="{ThemeResource MayasabaAmberBrush}"/>
                                                                     <TextBlock x:Name="KiloStatus" FontSize="11.5"
-                                                                               AutomationProperties.Name="Kilo Code CLI readiness"
                                                                                Text="Kilo Code CLI · CHECKING"/>
                                                                 </StackPanel>
                                                                 <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                                                     <Ellipse x:Name="ClaudeDot" Width="7" Height="7" VerticalAlignment="Center"
                                                                              Fill="{ThemeResource MayasabaAmberBrush}"/>
                                                                     <TextBlock x:Name="ClaudeStatus" FontSize="11.5"
-                                                                               AutomationProperties.Name="Claude Code CLI readiness"
                                                                                Text="Claude Code CLI · CHECKING"/>
                                                                 </StackPanel>
                                                             </StackPanel>

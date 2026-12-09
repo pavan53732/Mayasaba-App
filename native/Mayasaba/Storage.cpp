@@ -4201,6 +4201,11 @@ namespace mayasaba
                 Exec("ALTER TABLE inbox_envelopes ADD COLUMN ack_state TEXT NOT NULL DEFAULT 'RECEIVED';");
             if (!hasColumn("inbox_envelopes", "rejected_reason"))
                 Exec("ALTER TABLE inbox_envelopes ADD COLUMN rejected_reason TEXT NOT NULL DEFAULT '';");
+            // An envelope may carry its bytes as a managed artifact instead of an
+            // inline payload. Without this column the durable inbox row would
+            // keep the digest but lose the identity of the bytes it describes.
+            if (!hasColumn("inbox_envelopes", "managed_artifact_id"))
+                Exec("ALTER TABLE inbox_envelopes ADD COLUMN managed_artifact_id TEXT NOT NULL DEFAULT '';");
 
             Exec("CREATE TABLE IF NOT EXISTS inbox_receipts("
                  "receipt_id TEXT PRIMARY KEY,"
@@ -4245,6 +4250,31 @@ namespace mayasaba
                  "superseded INTEGER NOT NULL DEFAULT 0,"
                  "dead_lettered_at_utc TEXT NOT NULL);");
             Exec("CREATE INDEX IF NOT EXISTS dead_letters_project ON dead_letters(project_id, dead_lettered_at_utc);");
+
+            // Monotonic per-ordering-scope sequence allocation. `outbox_envelopes`
+            // already carries UNIQUE(ordering_scope, sequence), but a maximum read
+            // followed by a later insert is not monotonic under concurrency: two
+            // callers can read the same maximum before either inserts. Persisting
+            // the allocation makes it a durable fact. Additive and empty on first
+            // open, so the always-run schema block creates it for an existing store
+            // without a data migration.
+            Exec("CREATE TABLE IF NOT EXISTS mcf_ordering_sequences("
+                 "ordering_scope TEXT PRIMARY KEY,"
+                 "last_allocated INTEGER NOT NULL DEFAULT 0);");
+
+            // Refused inbound traffic is recorded here rather than in
+            // inbox_envelopes: that table's UNIQUE(ordering_scope, sequence) is the
+            // ordering key, and a rejected envelope must never occupy a sequence
+            // slot that a valid one needs.
+            Exec("CREATE TABLE IF NOT EXISTS mcf_inbox_rejections("
+                 "rejection_id TEXT PRIMARY KEY,"
+                 "envelope_id TEXT NOT NULL DEFAULT '',"
+                 "project_id TEXT NOT NULL DEFAULT '',"
+                 "approved_epoch TEXT NOT NULL DEFAULT '',"
+                 "code TEXT NOT NULL,"
+                 "reason_en TEXT NOT NULL,"
+                 "rejected_at_utc TEXT NOT NULL);");
+            Exec("CREATE INDEX IF NOT EXISTS mcf_inbox_rejections_envelope ON mcf_inbox_rejections(envelope_id);");
 
             Exec("CREATE TABLE IF NOT EXISTS context_snapshots("
                  "snapshot_id TEXT PRIMARY KEY,"
@@ -5508,6 +5538,1130 @@ namespace mayasaba
         int const rc = sqlite3_step(q.value);
         if (rc != SQLITE_ROW) { Check(rc, db_); return 0; }
         return static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+    }
+
+    // ----------------------------------------------------------------------
+    // Schema v6: MCF-v2 extended envelope, retry, ACK, dead-letter & replay
+    //
+    // Every rule about what an envelope or receipt may contain lives in
+    // DeliveryContract; these methods store and sequence the durable facts. Each
+    // mutation follows the storage protocol in AGENTS.md section 11: admission
+    // before the first statement, BEGIN IMMEDIATE, a checked rollback that
+    // quarantines an unproven transaction, and the quarantine explanation
+    // translated at prepare, step and exec alike (Statement/Exec/Check do that).
+    // ----------------------------------------------------------------------
+    namespace
+    {
+        // One column list for every MCF outbox read, so the row mapping below is
+        // the only place the order is written down.
+        char const* const kMcfOutboxColumns =
+            "envelope_id,original_envelope_id,message_class,sender,recipients,project_id,approved_epoch,"
+            "operation_id,effect_id,ordering_scope,sequence,correlation_id,payload_type,payload_digest,payload,"
+            "managed_artifact_id,created_at_utc,ack_required,retry_count,ack_state,superseded,next_retry_at_utc,"
+            "last_error,updated_at_utc,session_id,contribution_id,context_digest";
+
+        // A free helper cannot call Storage's private static Text(), so it reads
+        // through the SQLite C API directly.
+        std::string ColumnText(sqlite3_stmt* statement, int column)
+        {
+            auto const* ptr = sqlite3_column_text(statement, column);
+            auto const length = sqlite3_column_bytes(statement, column);
+            if (!ptr || length <= 0) return {};
+            return { reinterpret_cast<char const*>(ptr), static_cast<std::size_t>(length) };
+        }
+
+        McfOutboxRecord ReadMcfOutboxRecord(sqlite3_stmt* q)
+        {
+            McfOutboxRecord record;
+            auto& e = record.envelope;
+            e.envelopeId = ColumnText(q, 0);
+            e.originalEnvelopeId = ColumnText(q, 1);
+            e.messageClass = ColumnText(q, 2);
+            e.sender = ColumnText(q, 3);
+            e.recipients = SplitValues(ColumnText(q, 4));
+            e.projectId = ColumnText(q, 5);
+            e.approvedEpoch = ColumnText(q, 6);
+            e.operationId = ColumnText(q, 7);
+            e.effectId = ColumnText(q, 8);
+            e.orderingScope = ColumnText(q, 9);
+            e.sequence = static_cast<std::uint64_t>(sqlite3_column_int64(q, 10));
+            e.correlationId = ColumnText(q, 11);
+            e.payloadType = ColumnText(q, 12);
+            e.payloadDigest = ColumnText(q, 13);
+            e.payload = ColumnText(q, 14);
+            e.managedArtifactId = ColumnText(q, 15);
+            e.createdAtUtc = ColumnText(q, 16);
+            e.ackRequired = sqlite3_column_int(q, 17) != 0;
+            record.retryCount = sqlite3_column_int(q, 18);
+            record.ackState = ColumnText(q, 19);
+            record.superseded = sqlite3_column_int(q, 20) != 0;
+            record.nextRetryAtUtc = ColumnText(q, 21);
+            record.lastError = ColumnText(q, 22);
+            record.updatedAtUtc = ColumnText(q, 23);
+            record.sessionId = ColumnText(q, 24);
+            record.contributionId = ColumnText(q, 25);
+            record.contextDigest = ColumnText(q, 26);
+            return record;
+        }
+
+        McfInboxReceiptRecord ReadMcfInboxReceipt(sqlite3_stmt* q)
+        {
+            McfInboxReceiptRecord receipt;
+            receipt.receiptId = ColumnText(q, 0);
+            receipt.envelopeId = ColumnText(q, 1);
+            receipt.projectId = ColumnText(q, 2);
+            receipt.approvedEpoch = ColumnText(q, 3);
+            receipt.sessionId = ColumnText(q, 4);
+            receipt.contributionId = ColumnText(q, 5);
+            receipt.contextDigest = ColumnText(q, 6);
+            receipt.orderingScope = ColumnText(q, 7);
+            receipt.sequence = static_cast<std::uint64_t>(sqlite3_column_int64(q, 8));
+            receipt.payloadDigest = ColumnText(q, 9);
+            receipt.ackState = ColumnText(q, 10);
+            receipt.receivedAtUtc = ColumnText(q, 11);
+            receipt.acknowledgedAtUtc = ColumnText(q, 12);
+            return receipt;
+        }
+
+        McfDeadLetterRecord ReadMcfDeadLetter(sqlite3_stmt* q)
+        {
+            McfDeadLetterRecord dead;
+            dead.deadLetterId = ColumnText(q, 0);
+            dead.envelopeId = ColumnText(q, 1);
+            dead.projectId = ColumnText(q, 2);
+            dead.approvedEpoch = ColumnText(q, 3);
+            dead.messageClass = ColumnText(q, 4);
+            dead.operationId = ColumnText(q, 5);
+            dead.effectId = ColumnText(q, 6);
+            dead.sessionId = ColumnText(q, 7);
+            dead.contributionId = ColumnText(q, 8);
+            dead.contextDigest = ColumnText(q, 9);
+            dead.retryCount = sqlite3_column_int(q, 10);
+            dead.reason = ColumnText(q, 11);
+            dead.replayedEnvelopeId = ColumnText(q, 12);
+            dead.superseded = sqlite3_column_int(q, 13) != 0;
+            dead.deadLetteredAtUtc = ColumnText(q, 14);
+            return dead;
+        }
+
+        // SQLite's own clock, used only when a caller supplies no timestamp. A
+        // caller-supplied time is recorded verbatim so a replay records the
+        // original moment rather than the moment of the replay.
+        std::string CurrentUtcNow(sqlite3* db)
+        {
+            Statement clock(db, "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            if (sqlite3_step(clock.value) != SQLITE_ROW) return {};
+            return ColumnText(clock.value, 0);
+        }
+
+        // Retry ordering compares timestamps as text, which is only chronological
+        // for the fixed-width canonical form. A supplied value that is not
+        // canonical is refused rather than compared lexically and mis-ordered.
+        std::string RequireTimestampOrNow(sqlite3* db, std::string const& supplied)
+        {
+            if (supplied.empty()) return CurrentUtcNow(db);
+            if (!canonical::IsCanonicalUtcTimestamp(supplied))
+                throw std::runtime_error("A UTC timestamp must be canonical (YYYY-MM-DDTHH:MM:SS.mmmZ)");
+            return supplied;
+        }
+
+        bool IsRegisteredOutboxAckState(std::string_view state)
+        {
+            return state == "QUEUED" || state == "SENDING" || state == "RECEIVED" ||
+                   state == "ACKNOWLEDGED" || state == "RETRY_WAIT" || state == "DEAD_LETTERED" ||
+                   state == "EXPIRED_DISPOSABLE" || state == "BLOCKED";
+        }
+
+        // A terminal state is never overwritten: a late failure or acknowledgement
+        // must not rewrite the recorded outcome of an envelope that already ended.
+        bool IsTerminalOutboxAckState(std::string_view state)
+        {
+            return state == "ACKNOWLEDGED" || state == "DEAD_LETTERED" || state == "EXPIRED_DISPOSABLE";
+        }
+
+        // Records an outcome against the most recent attempt, or adds one when a
+        // failure is reported without a preceding Begin. Free function: raw C API
+        // only, because Check/Text are Storage members.
+        void RecordOutboxAttemptOutcome(sqlite3* db, std::string const& envelopeId,
+                                        std::string const& outcome, std::string const& errorMessage,
+                                        std::string const& attemptedAtUtc)
+        {
+            {
+                Statement update(db, "UPDATE outbox_attempts SET outcome=?2, error_message=?3 "
+                                     "WHERE envelope_id=?1 AND attempt_number=(SELECT max(attempt_number) "
+                                     "FROM outbox_attempts WHERE envelope_id=?1);");
+                sqlite3_bind_text(update.value, 1, envelopeId.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(update.value, 2, outcome.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(update.value, 3, errorMessage.c_str(), -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(update.value) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+                if (sqlite3_changes(db) != 0) return;
+            }
+            Statement next(db, "SELECT coalesce(max(attempt_number),0)+1 FROM outbox_attempts WHERE envelope_id=?1;");
+            sqlite3_bind_text(next.value, 1, envelopeId.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(next.value) != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(db));
+            int const attemptNumber = sqlite3_column_int(next.value, 0);
+
+            std::string const attemptId = NewUuid();
+            Statement insert(db, "INSERT INTO outbox_attempts(attempt_id,envelope_id,attempt_number,outcome,"
+                                 "error_message,attempted_at_utc) VALUES(?1,?2,?3,?4,?5,?6);");
+            sqlite3_bind_text(insert.value, 1, attemptId.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(insert.value, 2, envelopeId.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(insert.value, 3, attemptNumber);
+            sqlite3_bind_text(insert.value, 4, outcome.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(insert.value, 5, errorMessage.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(insert.value, 6, attemptedAtUtc.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(insert.value) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+        }
+
+        // Bounds an untrusted value before it is written to the rejection log.
+        std::string BoundedForAudit(std::string const& value, std::size_t limit = 256)
+        {
+            return value.size() <= limit ? value : value.substr(0, limit);
+        }
+    }
+
+    delivery::CommandReceipt Storage::EnqueueMcfEnvelope(CommandCommit const& command, McfOutboxRecord const& record)
+    {
+        using namespace mayasaba::delivery;
+
+        auto const envelopeError = Validate(record.envelope);
+        if (envelopeError != EnvelopeError::None)
+            throw std::runtime_error(std::string("MCF outbox envelope refused: ") + EnvelopeErrorText(envelopeError));
+        if (record.retryCount < 0)
+            throw std::runtime_error("MCF outbox retry count cannot be negative");
+        // The retry time is compared as text when the queue is read, which is
+        // only chronological for the canonical form.
+        if (!record.nextRetryAtUtc.empty() && !canonical::IsCanonicalUtcTimestamp(record.nextRetryAtUtc))
+            throw std::runtime_error("A UTC timestamp must be canonical (YYYY-MM-DDTHH:MM:SS.mmmZ)");
+        std::string const ackState = record.ackState.empty() ? std::string("QUEUED") : record.ackState;
+        if (!IsRegisteredOutboxAckState(ackState))
+            throw std::runtime_error("MCF outbox acknowledgement state is not registered: " + ackState);
+
+        // The outbox row and the receipt for the command that produced it are
+        // written by one CommitCommand transaction (C09 steps 7-9), so a crash
+        // can never leave an effect with no envelope or an envelope with no
+        // receipt. The row is inserted from the mutation callback because the v6
+        // bookkeeping columns are not part of the base envelope insert; the
+        // caller's own mutation, if any, still runs first.
+        CommandCommit commit = command;
+        auto const ownerMutation = command.applyMutation;
+        commit.applyMutation = [&](std::string& resultRecordId, std::string& resultRecordVersion)
+        {
+            if (ownerMutation) ownerMutation(resultRecordId, resultRecordVersion);
+
+            auto const& e = record.envelope;
+            std::string const updatedAt = record.updatedAtUtc.empty() ? command.recordedAtUtc : record.updatedAtUtc;
+            Statement q(db_, "INSERT INTO outbox_envelopes(envelope_id,original_envelope_id,message_class,sender,"
+                             "recipients,project_id,approved_epoch,operation_id,effect_id,ordering_scope,sequence,"
+                             "correlation_id,payload_type,payload_digest,payload,managed_artifact_id,created_at_utc,"
+                             "ack_required,dispatched,retry_count,ack_state,superseded,next_retry_at_utc,last_error,"
+                             "updated_at_utc,session_id,contribution_id,context_digest) "
+                             "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?28,?19,?20,?21,?22,?23,?24,?25,?26,?27);");
+            Bind(q.value, 1, e.envelopeId);
+            Bind(q.value, 2, e.originalEnvelopeId);
+            Bind(q.value, 3, e.messageClass);
+            Bind(q.value, 4, e.sender);
+            Bind(q.value, 5, JoinValues(e.recipients));
+            Bind(q.value, 6, e.projectId);
+            Bind(q.value, 7, e.approvedEpoch);
+            Bind(q.value, 8, e.operationId);
+            Bind(q.value, 9, e.effectId);
+            Bind(q.value, 10, e.orderingScope);
+            sqlite3_bind_int64(q.value, 11, static_cast<sqlite3_int64>(e.sequence));
+            Bind(q.value, 12, e.correlationId);
+            Bind(q.value, 13, e.payloadType);
+            Bind(q.value, 14, e.payloadDigest);
+            Bind(q.value, 15, e.payload);
+            Bind(q.value, 16, e.managedArtifactId);
+            Bind(q.value, 17, e.createdAtUtc);
+            sqlite3_bind_int(q.value, 18, e.ackRequired ? 1 : 0);
+            // A row already handed to a receiver is not queued again, even when
+            // the legacy dispatched flag, not the ack state, is what says so.
+            sqlite3_bind_int(q.value, 28, (ackState == "ACKNOWLEDGED" || ackState == "RECEIVED") ? 1 : 0);
+            sqlite3_bind_int(q.value, 19, record.retryCount);
+            Bind(q.value, 20, ackState);
+            sqlite3_bind_int(q.value, 21, record.superseded ? 1 : 0);
+            Bind(q.value, 22, record.nextRetryAtUtc);
+            Bind(q.value, 23, record.lastError);
+            Bind(q.value, 24, updatedAt);
+            Bind(q.value, 25, record.sessionId);
+            Bind(q.value, 26, record.contributionId);
+            Bind(q.value, 27, record.contextDigest);
+            Check(sqlite3_step(q.value), db_);
+
+            // With no owner mutation the envelope itself is the resulting record,
+            // and a COMMITTED receipt requires a record identity and version.
+            if (resultRecordId.empty())
+            {
+                resultRecordId = e.envelopeId;
+                resultRecordVersion = std::to_string(e.sequence);
+            }
+        };
+        return CommitCommand(commit);
+    }
+
+    std::optional<McfOutboxRecord> Storage::LoadMcfOutboxEnvelope(std::string const& envelopeId)
+    {
+        std::lock_guard lock(mutex_);
+        std::string const sql = std::string("SELECT ") + kMcfOutboxColumns +
+                               " FROM outbox_envelopes WHERE envelope_id=?1;";
+        Statement q(db_, sql.c_str());
+        Bind(q.value, 1, envelopeId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadMcfOutboxRecord(q.value);
+    }
+
+    std::vector<McfOutboxRecord> Storage::LoadDueMcfOutbox(std::string const& projectId, std::string const& nowUtc,
+                                                           std::size_t limit)
+    {
+        std::lock_guard lock(mutex_);
+        // An empty timestamp means "as of now", resolved by SQLite's own clock
+        // rather than by comparing against the empty string, which would wrongly
+        // exclude every row waiting for a retry.
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+        std::string const sql = std::string("SELECT ") + kMcfOutboxColumns +
+                                " FROM outbox_envelopes WHERE project_id=?1 AND superseded=0 AND dispatched=0 "
+                                "AND ack_state IN ('QUEUED','RETRY_WAIT') "
+                                "AND (next_retry_at_utc='' OR next_retry_at_utc<=?2) "
+                                "ORDER BY ordering_scope ASC, sequence ASC LIMIT ?3;";
+        Statement q(db_, sql.c_str());
+        Bind(q.value, 1, projectId);
+        Bind(q.value, 2, now);
+        sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(limit));
+
+        std::vector<McfOutboxRecord> due;
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW) due.push_back(ReadMcfOutboxRecord(q.value));
+        Check(rc, db_);
+        return due;
+    }
+
+    bool Storage::BeginMcfOutboxAttempt(std::string const& envelopeId, std::string const& nowUtc)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string ackState;
+            bool superseded = false;
+            {
+                Statement s(db_, "SELECT ack_state,superseded FROM outbox_envelopes WHERE envelope_id=?1;");
+                Bind(s.value, 1, envelopeId);
+                int const rc = sqlite3_step(s.value);
+                Check(rc, db_);
+                if (rc == SQLITE_DONE) { Exec("COMMIT;"); return false; }
+                ackState = Text(s.value, 0);
+                superseded = sqlite3_column_int(s.value, 1) != 0;
+            }
+            if (superseded || IsTerminalOutboxAckState(ackState))
+            {
+                Exec("COMMIT;");
+                return false;
+            }
+
+            int attemptNumber = 1;
+            {
+                Statement n(db_, "SELECT coalesce(max(attempt_number),0)+1 FROM outbox_attempts WHERE envelope_id=?1;");
+                Bind(n.value, 1, envelopeId);
+                int const rc = sqlite3_step(n.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) attemptNumber = sqlite3_column_int(n.value, 0);
+            }
+            {
+                std::string const attemptId = NewUuid();
+                Statement i(db_, "INSERT INTO outbox_attempts(attempt_id,envelope_id,attempt_number,outcome,"
+                                 "error_message,attempted_at_utc) VALUES(?1,?2,?3,'SENDING','',?4);");
+                Bind(i.value, 1, attemptId);
+                Bind(i.value, 2, envelopeId);
+                sqlite3_bind_int(i.value, 3, attemptNumber);
+                Bind(i.value, 4, now);
+                Check(sqlite3_step(i.value), db_);
+            }
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='SENDING', updated_at_utc=?2 "
+                                 "WHERE envelope_id=?1;");
+                Bind(u.value, 1, envelopeId);
+                Bind(u.value, 2, now);
+                Check(sqlite3_step(u.value), db_);
+            }
+            Exec("COMMIT;");
+            return true;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    bool Storage::AcknowledgeMcfOutboxEnvelope(std::string const& envelopeId, std::string const& nowUtc)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            bool acknowledged = false;
+            {
+                Statement q(db_, "UPDATE outbox_envelopes SET ack_state='ACKNOWLEDGED', dispatched=1, "
+                                 "next_retry_at_utc='', last_error='', updated_at_utc=?2 "
+                                 "WHERE envelope_id=?1 AND superseded=0 "
+                                 "AND ack_state IN ('QUEUED','SENDING','RETRY_WAIT','BLOCKED');");
+                Bind(q.value, 1, envelopeId);
+                Bind(q.value, 2, now);
+                Check(sqlite3_step(q.value), db_);
+                acknowledged = sqlite3_changes(db_) == 1;
+            }
+            if (acknowledged) RecordOutboxAttemptOutcome(db_, envelopeId, "ACKNOWLEDGED", "", now);
+            Exec("COMMIT;");
+            return acknowledged;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    bool Storage::RecordMcfOutboxFailure(std::string const& envelopeId, std::string const& outcome,
+                                         std::string const& errorMessage, std::string const& nextRetryAtUtc,
+                                         int maxRetries, std::string const& nowUtc)
+    {
+        if (outcome != "TIMEOUT" && outcome != "FAILED" && outcome != "DEAD_LETTERED" &&
+            outcome != "EXPIRED_DISPOSABLE")
+            throw std::runtime_error("MCF outbox attempt outcome is not registered: " + outcome);
+        if (!nextRetryAtUtc.empty() && !canonical::IsCanonicalUtcTimestamp(nextRetryAtUtc))
+            throw std::runtime_error("A UTC timestamp must be canonical (YYYY-MM-DDTHH:MM:SS.mmmZ)");
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string ackState, projectId, approvedEpoch, messageClass, operationId, effectId;
+            std::string sessionId, contributionId, contextDigest;
+            int retryCount = 0;
+            bool superseded = false;
+            {
+                Statement s(db_, "SELECT ack_state,retry_count,superseded,project_id,approved_epoch,message_class,"
+                                 "operation_id,effect_id,session_id,contribution_id,context_digest "
+                                 "FROM outbox_envelopes WHERE envelope_id=?1;");
+                Bind(s.value, 1, envelopeId);
+                int const rc = sqlite3_step(s.value);
+                Check(rc, db_);
+                if (rc == SQLITE_DONE) { Exec("COMMIT;"); return false; }
+                ackState = Text(s.value, 0);
+                retryCount = sqlite3_column_int(s.value, 1);
+                superseded = sqlite3_column_int(s.value, 2) != 0;
+                projectId = Text(s.value, 3);
+                approvedEpoch = Text(s.value, 4);
+                messageClass = Text(s.value, 5);
+                operationId = Text(s.value, 6);
+                effectId = Text(s.value, 7);
+                sessionId = Text(s.value, 8);
+                contributionId = Text(s.value, 9);
+                contextDigest = Text(s.value, 10);
+            }
+            if (superseded || IsTerminalOutboxAckState(ackState))
+            {
+                Exec("COMMIT;");
+                return false;
+            }
+
+            int const newRetryCount = retryCount + 1;
+            RecordOutboxAttemptOutcome(db_, envelopeId, outcome, errorMessage, now);
+
+            bool const forceExpire = outcome == "EXPIRED_DISPOSABLE";
+            bool const forceDeadLetter = outcome == "DEAD_LETTERED";
+            // A non-positive bound means no retry is permitted, so the first
+            // failure is already the last one.
+            bool const retriesExhausted = maxRetries <= 0 || newRetryCount >= maxRetries;
+
+            if (forceExpire)
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='EXPIRED_DISPOSABLE', retry_count=?2, "
+                                 "last_error=?3, next_retry_at_utc='', updated_at_utc=?4 WHERE envelope_id=?1;");
+                Bind(u.value, 1, envelopeId);
+                sqlite3_bind_int(u.value, 2, newRetryCount);
+                Bind(u.value, 3, errorMessage);
+                Bind(u.value, 4, now);
+                Check(sqlite3_step(u.value), db_);
+            }
+            else if (forceDeadLetter || retriesExhausted)
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='DEAD_LETTERED', retry_count=?2, "
+                                 "last_error=?3, next_retry_at_utc='', updated_at_utc=?4 WHERE envelope_id=?1;");
+                Bind(u.value, 1, envelopeId);
+                sqlite3_bind_int(u.value, 2, newRetryCount);
+                Bind(u.value, 3, errorMessage);
+                Bind(u.value, 4, now);
+                Check(sqlite3_step(u.value), db_);
+
+                bool alreadyDeadLettered = false;
+                {
+                    Statement d(db_, "SELECT 1 FROM dead_letters WHERE envelope_id=?1;");
+                    Bind(d.value, 1, envelopeId);
+                    int const rc = sqlite3_step(d.value);
+                    Check(rc, db_);
+                    alreadyDeadLettered = rc == SQLITE_ROW;
+                }
+                if (!alreadyDeadLettered)
+                {
+                    std::string const reason = errorMessage.empty() ? outcome : outcome + ": " + errorMessage;
+                    Statement i(db_, "INSERT INTO dead_letters(dead_letter_id,envelope_id,project_id,approved_epoch,"
+                                     "message_class,operation_id,effect_id,session_id,contribution_id,context_digest,"
+                                     "retry_count,reason,replayed_envelope_id,superseded,dead_lettered_at_utc) "
+                                     "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'',0,?13);");
+                    Bind(i.value, 1, NewUuid());
+                    Bind(i.value, 2, envelopeId);
+                    Bind(i.value, 3, projectId);
+                    Bind(i.value, 4, approvedEpoch);
+                    Bind(i.value, 5, messageClass);
+                    Bind(i.value, 6, operationId);
+                    Bind(i.value, 7, effectId);
+                    Bind(i.value, 8, sessionId);
+                    Bind(i.value, 9, contributionId);
+                    Bind(i.value, 10, contextDigest);
+                    sqlite3_bind_int(i.value, 11, newRetryCount);
+                    Bind(i.value, 12, reason);
+                    Bind(i.value, 13, now);
+                    Check(sqlite3_step(i.value), db_);
+                }
+            }
+            else
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='RETRY_WAIT', retry_count=?2, "
+                                 "next_retry_at_utc=?3, last_error=?4, updated_at_utc=?5 WHERE envelope_id=?1;");
+                Bind(u.value, 1, envelopeId);
+                sqlite3_bind_int(u.value, 2, newRetryCount);
+                Bind(u.value, 3, nextRetryAtUtc);
+                Bind(u.value, 4, errorMessage);
+                Bind(u.value, 5, now);
+                Check(sqlite3_step(u.value), db_);
+            }
+            Exec("COMMIT;");
+            return true;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    bool Storage::ExpireDisposableMcfEnvelope(std::string const& envelopeId, std::string const& nowUtc)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string messageClass, ackState;
+            bool superseded = false;
+            {
+                Statement s(db_, "SELECT message_class,ack_state,superseded FROM outbox_envelopes "
+                                 "WHERE envelope_id=?1;");
+                Bind(s.value, 1, envelopeId);
+                int const rc = sqlite3_step(s.value);
+                Check(rc, db_);
+                if (rc == SQLITE_DONE) { Exec("COMMIT;"); return false; }
+                messageClass = Text(s.value, 0);
+                ackState = Text(s.value, 1);
+                superseded = sqlite3_column_int(s.value, 2) != 0;
+            }
+            // Only a disposable class may expire. Expiring a control message
+            // because the caller asked would silently drop work, so the class is
+            // checked here rather than trusted from the call site.
+            if (superseded || IsTerminalOutboxAckState(ackState) || messageClass != "HEARTBEAT_DISPOSABLE")
+            {
+                Exec("COMMIT;");
+                return false;
+            }
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='EXPIRED_DISPOSABLE', "
+                                 "next_retry_at_utc='', updated_at_utc=?2 WHERE envelope_id=?1;");
+                Bind(u.value, 1, envelopeId);
+                Bind(u.value, 2, now);
+                Check(sqlite3_step(u.value), db_);
+            }
+            RecordOutboxAttemptOutcome(db_, envelopeId, "EXPIRED_DISPOSABLE", "", now);
+            Exec("COMMIT;");
+            return true;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<McfOutboxRecord> Storage::ReplayDeadLetterMcfEnvelope(
+        std::string const& deadLetterEnvelopeId, std::string const& newEnvelopeId,
+        std::string const& currentApprovedEpoch, std::string const& nowUtc)
+    {
+        using namespace mayasaba::delivery;
+
+        if (!canonical::IsCanonicalUuid(newEnvelopeId)) return std::nullopt;
+        if (newEnvelopeId == deadLetterEnvelopeId) return std::nullopt;
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            McfDeadLetterRecord dead;
+            bool found = false;
+            {
+                Statement q(db_, "SELECT dead_letter_id,envelope_id,project_id,approved_epoch,message_class,"
+                                 "operation_id,effect_id,session_id,contribution_id,context_digest,retry_count,"
+                                 "reason,replayed_envelope_id,superseded,dead_lettered_at_utc "
+                                 "FROM dead_letters WHERE envelope_id=?1;");
+                Bind(q.value, 1, deadLetterEnvelopeId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) { dead = ReadMcfDeadLetter(q.value); found = true; }
+            }
+            // A dead letter is replayed at most once. A second replay would fork
+            // the delivery into two successors that both claim to be the replay.
+            if (!found || !dead.replayedEnvelopeId.empty() ||
+                dead.approvedEpoch != currentApprovedEpoch)
+            {
+                Exec("COMMIT;");
+                return std::nullopt;
+            }
+            // The supplied epoch is a claim; when the project record exists it is
+            // checked against the authoritative value instead of trusted.
+            {
+                Statement p(db_, "SELECT approved_epoch FROM projects WHERE id=?1;");
+                Bind(p.value, 1, dead.projectId);
+                int const rc = sqlite3_step(p.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    std::string const stored = std::to_string(sqlite3_column_int64(p.value, 0));
+                    if (stored != currentApprovedEpoch) { Exec("COMMIT;"); return std::nullopt; }
+                }
+            }
+            {
+                Statement used(db_, "SELECT 1 FROM outbox_envelopes WHERE envelope_id=?1;");
+                Bind(used.value, 1, newEnvelopeId);
+                int const rc = sqlite3_step(used.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) { Exec("COMMIT;"); return std::nullopt; }
+            }
+
+            McfOutboxRecord original;
+            bool haveOriginal = false;
+            {
+                std::string const sql = std::string("SELECT ") + kMcfOutboxColumns +
+                                       " FROM outbox_envelopes WHERE envelope_id=?1;";
+                Statement q(db_, sql.c_str());
+                Bind(q.value, 1, deadLetterEnvelopeId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) { original = ReadMcfOutboxRecord(q.value); haveOriginal = true; }
+            }
+            if (!haveOriginal) { Exec("COMMIT;"); return std::nullopt; }
+
+            std::uint64_t newSequence = 1;
+            {
+                Statement s(db_, "SELECT coalesce(max(sequence),0)+1 FROM outbox_envelopes WHERE ordering_scope=?1;");
+                Bind(s.value, 1, original.envelope.orderingScope);
+                int const rc = sqlite3_step(s.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) newSequence = static_cast<std::uint64_t>(sqlite3_column_int64(s.value, 0));
+            }
+            std::string const createdAt = canonical::IsCanonicalUtcTimestamp(now)
+                                              ? now
+                                              : original.envelope.createdAtUtc;
+
+            McfOutboxRecord replay = original;
+            replay.envelope.envelopeId = newEnvelopeId;
+            replay.envelope.originalEnvelopeId = deadLetterEnvelopeId;
+            replay.envelope.sequence = newSequence;
+            replay.envelope.approvedEpoch = currentApprovedEpoch;
+            replay.envelope.createdAtUtc = createdAt;
+            replay.retryCount = 0;
+            replay.ackState = "QUEUED";
+            replay.superseded = false;
+            replay.nextRetryAtUtc.clear();
+            replay.lastError.clear();
+            replay.updatedAtUtc = createdAt;
+
+            auto const error = Validate(replay.envelope);
+            if (error != EnvelopeError::None) { Exec("COMMIT;"); return std::nullopt; }
+
+            auto const& e = replay.envelope;
+            Statement q(db_, "INSERT INTO outbox_envelopes(envelope_id,original_envelope_id,message_class,sender,"
+                             "recipients,project_id,approved_epoch,operation_id,effect_id,ordering_scope,sequence,"
+                             "correlation_id,payload_type,payload_digest,payload,managed_artifact_id,created_at_utc,"
+                             "ack_required,dispatched,retry_count,ack_state,superseded,next_retry_at_utc,last_error,"
+                             "updated_at_utc,session_id,contribution_id,context_digest) "
+                             "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,0,'QUEUED',0,'','',?19,?20,?21,?22);");
+            Bind(q.value, 1, e.envelopeId);
+            Bind(q.value, 2, e.originalEnvelopeId);
+            Bind(q.value, 3, e.messageClass);
+            Bind(q.value, 4, e.sender);
+            Bind(q.value, 5, JoinValues(e.recipients));
+            Bind(q.value, 6, e.projectId);
+            Bind(q.value, 7, e.approvedEpoch);
+            Bind(q.value, 8, e.operationId);
+            Bind(q.value, 9, e.effectId);
+            Bind(q.value, 10, e.orderingScope);
+            sqlite3_bind_int64(q.value, 11, static_cast<sqlite3_int64>(e.sequence));
+            Bind(q.value, 12, e.correlationId);
+            Bind(q.value, 13, e.payloadType);
+            Bind(q.value, 14, e.payloadDigest);
+            Bind(q.value, 15, e.payload);
+            Bind(q.value, 16, e.managedArtifactId);
+            Bind(q.value, 17, e.createdAtUtc);
+            sqlite3_bind_int(q.value, 18, e.ackRequired ? 1 : 0);
+            Bind(q.value, 19, createdAt);
+            Bind(q.value, 20, replay.sessionId);
+            Bind(q.value, 21, replay.contributionId);
+            Bind(q.value, 22, replay.contextDigest);
+            Check(sqlite3_step(q.value), db_);
+
+            {
+                Statement m(db_, "UPDATE dead_letters SET replayed_envelope_id=?2 WHERE envelope_id=?1;");
+                Bind(m.value, 1, deadLetterEnvelopeId);
+                Bind(m.value, 2, newEnvelopeId);
+                Check(sqlite3_step(m.value), db_);
+            }
+            Exec("COMMIT;");
+            return replay;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::vector<McfOutboxAttemptRecord> Storage::LoadMcfOutboxAttempts(std::string const& envelopeId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<McfOutboxAttemptRecord> attempts;
+        Statement q(db_, "SELECT attempt_id,envelope_id,attempt_number,outcome,error_message,attempted_at_utc "
+                         "FROM outbox_attempts WHERE envelope_id=?1 ORDER BY attempt_number ASC;");
+        Bind(q.value, 1, envelopeId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            McfOutboxAttemptRecord attempt;
+            attempt.attemptId = Text(q.value, 0);
+            attempt.envelopeId = Text(q.value, 1);
+            attempt.attemptNumber = sqlite3_column_int(q.value, 2);
+            attempt.outcome = Text(q.value, 3);
+            attempt.errorMessage = Text(q.value, 4);
+            attempt.attemptedAtUtc = Text(q.value, 5);
+            attempts.push_back(std::move(attempt));
+        }
+        Check(rc, db_);
+        return attempts;
+    }
+
+    std::vector<McfDeadLetterRecord> Storage::LoadMcfDeadLetters(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<McfDeadLetterRecord> dead;
+        Statement q(db_, "SELECT dead_letter_id,envelope_id,project_id,approved_epoch,message_class,operation_id,"
+                         "effect_id,session_id,contribution_id,context_digest,retry_count,reason,"
+                         "replayed_envelope_id,superseded,dead_lettered_at_utc FROM dead_letters "
+                         "WHERE project_id=?1 ORDER BY dead_lettered_at_utc ASC, envelope_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW) dead.push_back(ReadMcfDeadLetter(q.value));
+        Check(rc, db_);
+        return dead;
+    }
+
+    std::optional<McfInboxReceiptRecord> Storage::LoadMcfInboxReceipt(std::string const& envelopeId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT receipt_id,envelope_id,project_id,approved_epoch,session_id,contribution_id,"
+                         "context_digest,ordering_scope,sequence,payload_digest,ack_state,received_at_utc,"
+                         "acknowledged_at_utc FROM inbox_receipts WHERE envelope_id=?1;");
+        Bind(q.value, 1, envelopeId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadMcfInboxReceipt(q.value);
+    }
+
+    McfInboundResult Storage::AdmitMcfInboxEnvelope(McfOutboxRecord const& incoming,
+                                                    McfInboundExpectation const& expected,
+                                                    std::string const& nowUtc)
+    {
+        using namespace mayasaba::delivery;
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+
+        auto const& env = incoming.envelope;
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        McfInboundResult result;
+        // A refusal is a durable fact too, so it is recorded in its own table and
+        // the reason is returned even when that record cannot be written. The
+        // rejection log is deliberately not inbox_envelopes: that table's
+        // ordering key must never be occupied by traffic that was refused.
+        auto reject = [&](std::string code, std::string reason, bool conflict = false) -> McfInboundResult
+        {
+            result = McfInboundResult{};
+            result.conflict = conflict;
+            result.rejectionCode = std::move(code);
+            result.reasonEn = std::move(reason);
+            try
+            {
+                Exec("BEGIN IMMEDIATE;");
+                Statement q(db_, "INSERT INTO mcf_inbox_rejections(rejection_id,envelope_id,project_id,"
+                                 "approved_epoch,code,reason_en,rejected_at_utc) VALUES(?1,?2,?3,?4,?5,?6,?7);");
+                Bind(q.value, 1, NewUuid());
+                Bind(q.value, 2, BoundedForAudit(env.envelopeId));
+                Bind(q.value, 3, BoundedForAudit(env.projectId));
+                Bind(q.value, 4, BoundedForAudit(env.approvedEpoch));
+                Bind(q.value, 5, result.rejectionCode);
+                Bind(q.value, 6, result.reasonEn);
+                Bind(q.value, 7, now);
+                Check(sqlite3_step(q.value), db_);
+                Exec("COMMIT;");
+            }
+            catch (std::exception const& error)
+            {
+                RollbackAfterFailure_locked();
+                result.reasonEn += std::string(" The refusal could not be recorded: ") + error.what();
+            }
+            return result;
+        };
+
+        auto const envelopeError = Validate(env);
+        if (envelopeError != EnvelopeError::None)
+            return reject(EnvelopeErrorText(envelopeError),
+                          std::string("The envelope was refused: ") + EnvelopeErrorText(envelopeError) + ".");
+        if (!expected.projectId.empty() && env.projectId != expected.projectId)
+            return reject("CROSS_PROJECT", "The envelope names a different project than the receiving scope.");
+        if (!expected.approvedEpoch.empty() && env.approvedEpoch != expected.approvedEpoch)
+            return reject("EPOCH_MISMATCH", "The envelope was produced under a different approved epoch.");
+        if (expected.requireSessionMatch && incoming.sessionId != expected.sessionId)
+            return reject("SESSION_MISMATCH", "The envelope names a different agent session.");
+        if (expected.requireContributionMatch && incoming.contributionId != expected.contributionId)
+            return reject("CONTRIBUTION_MISMATCH", "The envelope names a different contribution.");
+        if (expected.requireContextMatch && incoming.contextDigest != expected.contextDigest)
+            return reject("CONTEXT_MISMATCH", "The envelope was built from a different context snapshot.");
+
+        auto insertReceipt = [&](std::string const& envelopeId, std::string const& projectId,
+                                 std::string const& approvedEpoch, std::string const& sessionId,
+                                 std::string const& contributionId, std::string const& contextDigest,
+                                 std::string const& orderingScope, std::uint64_t sequence,
+                                 std::string const& payloadDigest, std::string const& receivedAt)
+        {
+            McfInboxReceiptRecord receipt;
+            receipt.receiptId = NewUuid();
+            receipt.envelopeId = envelopeId;
+            receipt.projectId = projectId;
+            receipt.approvedEpoch = approvedEpoch;
+            receipt.sessionId = sessionId;
+            receipt.contributionId = contributionId;
+            receipt.contextDigest = contextDigest;
+            receipt.orderingScope = orderingScope;
+            receipt.sequence = sequence;
+            receipt.payloadDigest = payloadDigest;
+            receipt.ackState = "RECEIVED";
+            receipt.receivedAtUtc = receivedAt;
+
+            Statement q(db_, "INSERT INTO inbox_receipts(receipt_id,envelope_id,project_id,approved_epoch,"
+                             "session_id,contribution_id,context_digest,ordering_scope,sequence,payload_digest,"
+                             "ack_state,received_at_utc,acknowledged_at_utc) "
+                             "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'RECEIVED',?11,'');");
+            Bind(q.value, 1, receipt.receiptId);
+            Bind(q.value, 2, receipt.envelopeId);
+            Bind(q.value, 3, receipt.projectId);
+            Bind(q.value, 4, receipt.approvedEpoch);
+            Bind(q.value, 5, receipt.sessionId);
+            Bind(q.value, 6, receipt.contributionId);
+            Bind(q.value, 7, receipt.contextDigest);
+            Bind(q.value, 8, receipt.orderingScope);
+            sqlite3_bind_int64(q.value, 9, static_cast<sqlite3_int64>(receipt.sequence));
+            Bind(q.value, 10, receipt.payloadDigest);
+            Bind(q.value, 11, receipt.receivedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            return receipt;
+        };
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // Stable envelope identity. A redelivery is the same message; a
+            // different document under one id is a conflict whose original must
+            // stay untouched.
+            bool exists = false, same = false, wasAdmitted = false;
+            {
+                Statement q(db_, "SELECT payload_digest,project_id,approved_epoch,ordering_scope,sequence,admitted,"
+                                 "managed_artifact_id FROM inbox_envelopes WHERE envelope_id=?1;");
+                Bind(q.value, 1, env.envelopeId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    exists = true;
+                    same = Text(q.value, 0) == env.payloadDigest && Text(q.value, 1) == env.projectId &&
+                           Text(q.value, 2) == env.approvedEpoch && Text(q.value, 3) == env.orderingScope &&
+                           static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4)) == env.sequence &&
+                           Text(q.value, 6) == env.managedArtifactId;
+                    wasAdmitted = sqlite3_column_int(q.value, 5) != 0;
+                }
+            }
+            if (exists)
+            {
+                if (!same)
+                {
+                    Exec("COMMIT;");
+                    return reject("IDEMPOTENCY_CONFLICT",
+                                  "The envelope identity was already used for a different message; the original is unchanged.",
+                                  true);
+                }
+                std::optional<McfInboxReceiptRecord> receipt;
+                {
+                    Statement r(db_, "SELECT receipt_id,envelope_id,project_id,approved_epoch,session_id,"
+                                     "contribution_id,context_digest,ordering_scope,sequence,payload_digest,"
+                                     "ack_state,received_at_utc,acknowledged_at_utc FROM inbox_receipts WHERE envelope_id=?1;");
+                    Bind(r.value, 1, env.envelopeId);
+                    int const rrc = sqlite3_step(r.value);
+                    Check(rrc, db_);
+                    if (rrc == SQLITE_ROW) receipt = ReadMcfInboxReceipt(r.value);
+                }
+                Exec("COMMIT;");
+                result.duplicate = true;
+                result.heldForGap = !wasAdmitted;
+                result.receipt = receipt;
+                result.reasonEn = wasAdmitted
+                    ? "The envelope was already admitted; no second effect was recorded."
+                    : "The envelope was already received and is held for an earlier sequence.";
+                return result;
+            }
+
+            // A different envelope id at an occupied (scope, sequence) would
+            // violate the durable ordering key, so it is refused explicitly.
+            {
+                Statement q(db_, "SELECT envelope_id FROM inbox_envelopes WHERE ordering_scope=?1 AND sequence=?2;");
+                Bind(q.value, 1, env.orderingScope);
+                sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(env.sequence));
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    Exec("COMMIT;");
+                    return reject("SEQUENCE_CONFLICT",
+                                  "Another envelope already occupies this sequence in the ordering scope.", true);
+                }
+            }
+
+            std::uint64_t lastDelivered = 0;
+            {
+                Statement q(db_, "SELECT coalesce(max(sequence),0) FROM inbox_envelopes "
+                                 "WHERE ordering_scope=?1 AND admitted=1;");
+                Bind(q.value, 1, env.orderingScope);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                    lastDelivered = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+            }
+            auto const decision = DecideSequence(lastDelivered, env.sequence);
+            if (decision == SequenceDecision::Duplicate)
+            {
+                Exec("COMMIT;");
+                return reject("SEQUENCE_CONFLICT",
+                              "An earlier message in this ordering scope already claimed this sequence.", true);
+            }
+            bool const held = decision == SequenceDecision::HoldForGap;
+
+            // Persist before returning. A held row is durable but not admitted;
+            // only its missing predecessor releases it.
+            {
+                Statement q(db_, "INSERT INTO inbox_envelopes(envelope_id,message_class,sender,project_id,"
+                                 "approved_epoch,ordering_scope,sequence,payload_digest,payload,received_at_utc,"
+                                 "admitted,applied,session_id,contribution_id,context_digest,superseded,"
+                                 "ack_state,rejected_reason,managed_artifact_id) "
+                                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,0,'RECEIVED','',?15);");
+                Bind(q.value, 1, env.envelopeId);
+                Bind(q.value, 2, env.messageClass);
+                Bind(q.value, 3, env.sender);
+                Bind(q.value, 4, env.projectId);
+                Bind(q.value, 5, env.approvedEpoch);
+                Bind(q.value, 6, env.orderingScope);
+                sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(env.sequence));
+                Bind(q.value, 8, env.payloadDigest);
+                Bind(q.value, 9, env.payload);
+                Bind(q.value, 10, now);
+                sqlite3_bind_int(q.value, 11, held ? 0 : 1);
+                Bind(q.value, 12, incoming.sessionId);
+                Bind(q.value, 13, incoming.contributionId);
+                Bind(q.value, 14, incoming.contextDigest);
+                Bind(q.value, 15, env.managedArtifactId);
+                Check(sqlite3_step(q.value), db_);
+            }
+
+            if (held)
+            {
+                Exec("COMMIT;");
+                result.heldForGap = true;
+                result.reasonEn = "A later sequence arrived before its predecessor; the envelope is held until the gap is filled.";
+                return result;
+            }
+
+            result.receipt = insertReceipt(env.envelopeId, env.projectId, env.approvedEpoch, incoming.sessionId,
+                                           incoming.contributionId, incoming.contextDigest, env.orderingScope,
+                                           env.sequence, env.payloadDigest, now);
+            result.admitted = true;
+            result.reasonEn = "The envelope was admitted and its receipt was persisted.";
+
+            // Release held successors in sequence order, so a gap that is now
+            // filled admits everything it was blocking and nothing out of order.
+            std::uint64_t next = env.sequence;
+            for (;;)
+            {
+                std::string heldId, heldProject, heldEpoch, heldSession, heldContribution, heldContextDigest;
+                std::string heldScope, heldPayloadDigest, heldReceived;
+                std::uint64_t heldSequence = 0;
+                {
+                    Statement q(db_, "SELECT envelope_id,project_id,approved_epoch,session_id,contribution_id,"
+                                     "context_digest,ordering_scope,sequence,payload_digest,received_at_utc "
+                                     "FROM inbox_envelopes WHERE ordering_scope=?1 AND admitted=0 AND superseded=0 "
+                                     "AND rejected_reason='' AND sequence=?2;");
+                    Bind(q.value, 1, env.orderingScope);
+                    sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(next + 1));
+                    int const rc = sqlite3_step(q.value);
+                    Check(rc, db_);
+                    if (rc != SQLITE_ROW) break;
+                    heldId = Text(q.value, 0);
+                    heldProject = Text(q.value, 1);
+                    heldEpoch = Text(q.value, 2);
+                    heldSession = Text(q.value, 3);
+                    heldContribution = Text(q.value, 4);
+                    heldContextDigest = Text(q.value, 5);
+                    heldScope = Text(q.value, 6);
+                    heldSequence = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+                    heldPayloadDigest = Text(q.value, 8);
+                    heldReceived = Text(q.value, 9);
+                }
+                {
+                    Statement u(db_, "UPDATE inbox_envelopes SET admitted=1 WHERE envelope_id=?1;");
+                    Bind(u.value, 1, heldId);
+                    Check(sqlite3_step(u.value), db_);
+                }
+                insertReceipt(heldId, heldProject, heldEpoch, heldSession, heldContribution, heldContextDigest,
+                              heldScope, heldSequence, heldPayloadDigest, heldReceived);
+                ++next;
+            }
+            Exec("COMMIT;");
+            return result;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::size_t Storage::SupersedeMcfEnvelopes(std::string const& projectId, std::string const& reason,
+                                               std::optional<std::string> const& approvedEpoch,
+                                               std::optional<std::string> const& contextDigest,
+                                               std::optional<std::string> const& sessionId)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = CurrentUtcNow(db_);
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // History is marked, never deleted: the row keeps its payload, its
+            // attempts and its receipt, and the flag says it will not be sent.
+            std::string sql = "UPDATE outbox_envelopes SET superseded=1, last_error=?2, updated_at_utc=?3 "
+                              "WHERE project_id=?1 AND superseded=0 AND ack_state IN ('QUEUED','RETRY_WAIT')";
+            if (approvedEpoch) sql += " AND approved_epoch=?4";
+            if (contextDigest) sql += " AND context_digest=?5";
+            if (sessionId) sql += " AND session_id=?6";
+            sql += ";";
+            Statement q(db_, sql.c_str());
+            Bind(q.value, 1, projectId);
+            Bind(q.value, 2, reason);
+            Bind(q.value, 3, now);
+            if (approvedEpoch) Bind(q.value, 4, *approvedEpoch);
+            if (contextDigest) Bind(q.value, 5, *contextDigest);
+            if (sessionId) Bind(q.value, 6, *sessionId);
+            Check(sqlite3_step(q.value), db_);
+            std::size_t const count = static_cast<std::size_t>(sqlite3_changes(db_));
+            Exec("COMMIT;");
+            return count;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::uint64_t Storage::NextMcfOutboxSequence(std::string const& orderingScope)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        if (orderingScope.empty() || orderingScope.size() > 256)
+            throw std::runtime_error("An ordering scope is required to allocate a sequence");
+
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // The allocation is durable before it is returned, so two concurrent
+            // callers cannot receive the same number: the second sees the first's
+            // committed counter. The outbox maximum is folded in so envelopes
+            // inserted with an explicit sequence are never collided with.
+            std::int64_t counter = 0;
+            {
+                Statement q(db_, "SELECT last_allocated FROM mcf_ordering_sequences WHERE ordering_scope=?1;");
+                Bind(q.value, 1, orderingScope);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) counter = sqlite3_column_int64(q.value, 0);
+            }
+            std::int64_t highest = 0;
+            {
+                Statement q(db_, "SELECT coalesce(max(sequence),0) FROM outbox_envelopes WHERE ordering_scope=?1;");
+                Bind(q.value, 1, orderingScope);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) highest = sqlite3_column_int64(q.value, 0);
+            }
+            std::int64_t const next = std::max(counter, highest) + 1;
+            {
+                Statement u(db_, "INSERT INTO mcf_ordering_sequences(ordering_scope,last_allocated) VALUES(?1,?2) "
+                                 "ON CONFLICT(ordering_scope) DO UPDATE SET last_allocated=excluded.last_allocated;");
+                Bind(u.value, 1, orderingScope);
+                sqlite3_bind_int64(u.value, 2, next);
+                Check(sqlite3_step(u.value), db_);
+            }
+            Exec("COMMIT;");
+            return static_cast<std::uint64_t>(next);
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
     }
 
     void Storage::TouchProjectOpened(std::string const& id)

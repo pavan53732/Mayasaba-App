@@ -25,6 +25,7 @@
   <ItemGroup>
     <ClCompile Include="council_tests.cpp" />
     <ClCompile Include="..\Mayasaba\CouncilEngine.cpp" />
+    <ClCompile Include="..\Mayasaba\ContextSynchronizer.cpp" />
     <ClCompile Include="..\Mayasaba\PlanSyncService.cpp" />
     <ClCompile Include="..\Mayasaba\RequirementDecisionService.cpp" />
     <ClCompile Include="..\Mayasaba\AgentGateway.cpp" />
