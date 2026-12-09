@@ -7,12 +7,14 @@
 #include "../Mayasaba/SerialQueue.h"
 #include "../Mayasaba/TimelineEntry.h"
 #include "../Mayasaba/Sha256Hex.h"
+#include "../Mayasaba/RetentionPolicy.h"
 #include <cstdio>
 #include <fstream>
 #include <future>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <ctime>
 #include <mutex>
 #include <thread>
 #include <filesystem>
@@ -139,6 +141,19 @@ inline std::string WideToUtf8(std::wstring const& w)
     std::string s(size, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), size, nullptr, nullptr);
     return s;
+}
+
+// The day key Storage records is SQLite's strftime('%Y-%m-%d','now'), which is
+// UTC. Reading the same key the same way keeps the policy/store agreement test
+// from comparing two different clocks.
+inline std::string UtcDayKey()
+{
+    std::time_t const now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_s(&utc, &now);
+    char buffer[16]{};
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &utc);
+    return buffer;
 }
 
 inline void RunCase116(std::filesystem::path const& folder)
@@ -10257,6 +10272,136 @@ fs::remove(bigManaged);
                 EXPECT(store.InvalidateProjectContexts(proj, std::nullopt, "nothing left") == 0);
             }
 
+            CASES_END();
+        }
+
+        // 122. Retention policy decision table: triggers, day, capacity and concurrency.
+        {
+            CASES_BEGIN("122. Retention policy decision table: triggers, day, capacity and concurrency");
+            using mayasaba::retention::Action;
+            using mayasaba::retention::Request;
+            using mayasaba::retention::Trigger;
+            auto decide = [](Trigger trigger, std::optional<std::string> lastDay,
+                             std::optional<std::string> today, std::optional<std::uint32_t> percent,
+                             bool running) {
+                Request request;
+                request.trigger = trigger;
+                request.lastEvaluationDay = std::move(lastDay);
+                request.today = std::move(today);
+                request.usagePercent = percent;
+                request.evaluationRunning = running;
+                auto const decision = mayasaba::retention::Decide(request);
+                EXPECT(!decision.reasonEn.empty()); // every decision explains itself
+                return decision.action;
+            };
+
+            // Startup and explicit always evaluate, whatever the other observations say.
+            EXPECT(decide(Trigger::Startup, std::string("2026-12-09"), std::string("2026-12-09"), 0u, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::Startup, std::nullopt, std::nullopt, std::nullopt, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::Explicit, std::string("2026-12-09"), std::string("2026-12-09"), 0u, false) == Action::Evaluate);
+
+            // Changed day: first run, same day, new day, and the two half-known cases.
+            EXPECT(decide(Trigger::ChangedDay, std::nullopt, std::nullopt, std::nullopt, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::ChangedDay, std::string("2026-12-09"), std::string("2026-12-09"), std::nullopt, false) == Action::Skip);
+            EXPECT(decide(Trigger::ChangedDay, std::string("2026-12-08"), std::string("2026-12-09"), std::nullopt, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::ChangedDay, std::string("2026-12-08"), std::nullopt, std::nullopt, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::ChangedDay, std::nullopt, std::string("2026-12-09"), std::nullopt, false) == Action::Evaluate);
+
+            // Capacity: below 80 skips; exactly 80 is pressure; above and at the ceiling evaluate.
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 0u, false) == Action::Skip);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 79u, false) == Action::Skip);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 80u, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 81u, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 100u, false) == Action::Evaluate);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, std::nullopt, false) == Action::Evaluate);
+
+            // Concurrency wins over every trigger: a second pass would observe the same moment.
+            EXPECT(decide(Trigger::Startup, std::nullopt, std::nullopt, std::nullopt, true) == Action::Skip);
+            EXPECT(decide(Trigger::ChangedDay, std::string("2026-12-08"), std::string("2026-12-09"), std::nullopt, true) == Action::Skip);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 100u, true) == Action::Skip);
+            EXPECT(decide(Trigger::Explicit, std::nullopt, std::nullopt, std::nullopt, true) == Action::Skip);
+            CASES_END();
+        }
+
+        // 123. Retention policy periodic pass combines the day and capacity conditions.
+        {
+            CASES_BEGIN("123. Retention policy periodic pass combines the day and capacity conditions");
+            using mayasaba::retention::Action;
+            using mayasaba::retention::Request;
+            using mayasaba::retention::Trigger;
+            auto decide = [](std::optional<std::string> lastDay, std::optional<std::string> today,
+                             std::optional<std::uint32_t> percent, bool running = false) {
+                Request request;
+                request.trigger = Trigger::Periodic;
+                request.lastEvaluationDay = std::move(lastDay);
+                request.today = std::move(today);
+                request.usagePercent = percent;
+                request.evaluationRunning = running;
+                return mayasaba::retention::Decide(request);
+            };
+            auto const same = std::string("2026-12-09");
+
+            // Neither condition due is the only case that skips, and the reason names both.
+            auto const quiet = decide(same, same, 10u);
+            EXPECT(quiet.action == Action::Skip);
+            EXPECT(quiet.reasonEn.find("24-hour") != std::string::npos);
+            EXPECT(quiet.reasonEn.find("80%") != std::string::npos);
+            EXPECT(decide(same, same, 79u).action == Action::Skip);
+
+            // Either condition alone is enough to evaluate.
+            EXPECT(decide(same, same, 80u).action == Action::Evaluate);                    // capacity boundary
+            EXPECT(decide(std::string("2026-12-08"), same, 10u).action == Action::Evaluate); // new day
+            EXPECT(decide(std::nullopt, std::nullopt, 10u).action == Action::Evaluate);      // first run
+            EXPECT(decide(same, same, std::nullopt).action == Action::Evaluate);            // usage unknown
+            EXPECT(decide(std::nullopt, same, 10u).action == Action::Evaluate);             // day unknown
+            auto const both = decide(std::string("2026-12-08"), same, 95u);
+            EXPECT(both.action == Action::Evaluate);
+            EXPECT(both.reasonEn.find("and capacity") != std::string::npos);
+            EXPECT(decide(same, same, 100u).action == Action::Evaluate);                    // exhausted capacity
+
+            // A running pass still suppresses the periodic trigger.
+            EXPECT(decide(std::nullopt, std::nullopt, 100u, true).action == Action::Skip);
+            CASES_END();
+        }
+
+        // 124. Retention policy agrees with Storage's own cleanup gating.
+        {
+            CASES_BEGIN("124. Retention policy agrees with Storage's own cleanup gating");
+            using mayasaba::retention::Action;
+            using mayasaba::retention::Request;
+            using mayasaba::retention::Trigger;
+            auto decide = [](Trigger trigger, std::optional<std::string> lastDay,
+                             std::optional<std::string> today, std::optional<std::uint32_t> percent) {
+                Request request;
+                request.trigger = trigger;
+                request.lastEvaluationDay = std::move(lastDay);
+                request.today = std::move(today);
+                request.usagePercent = percent;
+                return mayasaba::retention::Decide(request).action;
+            };
+
+            auto const dbFile = folder / "retention-policy-agreement.db";
+            mayasaba::Storage store(dbFile);
+            store.BindProject("retention-policy", "Retention Policy", "C:/Projects/RetentionPolicy");
+
+            // Opening ran STARTUP and recorded today, so the store now declines changed-day;
+            // the policy skips on the same facts.
+            std::string const today = UtcDayKey();
+            EXPECT(!store.EvaluateCleanup("CHANGED_DAY").evaluated);
+            EXPECT(decide(Trigger::ChangedDay, today, today, std::nullopt) == Action::Skip);
+            // A different current day is exactly the case the store would accept.
+            EXPECT(decide(Trigger::ChangedDay, today, std::string("1999-01-01"), std::nullopt) == Action::Evaluate);
+
+            // Below 80% the store declines capacity evaluation; the policy skips.
+            EXPECT(!store.EvaluateCleanup("EIGHTY_PERCENT").evaluated);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 10u) == Action::Skip);
+            // At the ceiling the store evaluates and the policy authorizes.
+            constexpr auto gib = 1024ull * 1024 * 1024;
+            store.SetStorageCeilingGiB(2);
+            store.SetManagedLedgerForTesting(2 * gib, 0);
+            EXPECT(store.EvaluateCleanup("EIGHTY_PERCENT").evaluated);
+            EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 100u) == Action::Evaluate);
+            store.SetManagedLedgerForTesting(0, 0);
             CASES_END();
         }
         }

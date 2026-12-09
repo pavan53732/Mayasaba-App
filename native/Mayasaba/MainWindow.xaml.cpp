@@ -4,6 +4,7 @@
 #include "ThemeBrushes.h"
 #include "NavigationRecovery.h"
 #include "HeaderLayoutBudget.h"
+#include "RetentionPolicy.h"
 #if __has_include("MainWindow.g.cpp")
 #include "MainWindow.g.cpp"
 #endif
@@ -3403,7 +3404,27 @@ namespace winrt::Mayasaba::implementation
     {
         auto keepAlive = get_strong();
         if (windowClosed_ || !storage_) co_return;
-        if (maintenanceInFlight_.exchange(true)) co_return;
+
+        // The concurrency rule is the pure retention policy's, not an inline
+        // exchange, so it is unit-tested rather than implied. The recorded
+        // evaluation day and the managed-byte ledger are Store-owned
+        // observations - only Storage may read them - so they are left unknown
+        // here and EvaluateCleanup's own self-gate stays authoritative.
+        // Reclamation is not decided here either: Storage runs it as a separate
+        // explicit call after an evaluation, and re-verifies references itself.
+        bool const wasRunning = maintenanceInFlight_.exchange(true);
+        mayasaba::retention::Request request;
+        request.trigger = mayasaba::retention::Trigger::Periodic;
+        request.evaluationRunning = wasRunning;
+        auto const decision = mayasaba::retention::Decide(request);
+        if (decision.action == mayasaba::retention::Action::Skip)
+        {
+            // Release only the claim this pass acquired; a pass already running
+            // owns the flag and clears it itself.
+            if (!wasRunning) maintenanceInFlight_.store(false);
+            UiTraceEvent("maintenance-skipped", decision.reasonEn);
+            co_return;
+        }
 
         auto uiQueue = DispatcherQueue();
         std::optional<mayasaba::Storage::MaintenanceResult> result;
