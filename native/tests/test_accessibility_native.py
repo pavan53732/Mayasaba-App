@@ -147,6 +147,7 @@ CRITERIA = (
     ("C10", "evidence_timeline_sheet"),
     ("C11", "recovery_inspector_sheet"),
     ("C12", "composer_keyboard_mode"),
+    ("C13", "research_viewer_sheet"),
 )
 
 VK_TAB = 0x09
@@ -2277,6 +2278,8 @@ def run_selector_and_chat_phase(args, ctx, reg):
         run_guarded(reg, "C11", check_menu_sheet, win, "C11", reg, "Recovery inspector",
                     "RecoveryInspectorMenuItem", "RecoveryInspectorPanel", "RecoveryInspectorStatusText")
         run_guarded(reg, "C12", check_composer_keyboard_mode, win, "C12", reg)
+        run_guarded(reg, "C13", check_menu_sheet, win, "C13", reg, "Research findings",
+                    "ResearchViewerMenuItem", "ResearchViewerPanel", "ResearchViewerStatusText")
     finally:
         stop_app(proc, "Main")
 

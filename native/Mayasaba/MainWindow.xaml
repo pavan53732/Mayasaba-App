@@ -675,6 +675,15 @@
                                                         Click="OnShowRecoveryInspector"
                                                         AutomationProperties.AutomationId="RecoveryInspectorMenuItem"
                                                         AutomationProperties.Name="Open recovery inspector"/>
+                                        <!-- Research viewer (UXE-08) opens a temporary read-only
+                                             sheet over Chat listing recorded research sessions,
+                                             findings and attributed sources grouped by question.
+                                             It runs no research and opens no network path; it is
+                                             not a route, a page or a fourth screen. -->
+                                        <MenuFlyoutItem Text="Research findings"
+                                                        Click="OnShowResearchViewer"
+                                                        AutomationProperties.AutomationId="ResearchViewerMenuItem"
+                                                        AutomationProperties.Name="Show research findings"/>
                                         <!-- Export is a contextual action over the bound project's
                                              recorded evidence. It opens the native folder picker and
                                              writes one bundle; it is not a route, a page or a screen. -->
@@ -1535,6 +1544,73 @@
                         <StackPanel x:Name="RecoveryInspectorList" Spacing="10"
                                     AutomationProperties.AutomationId="RecoveryInspectorList"
                                     AutomationProperties.Name="Recovery inspector obligation rows"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Research viewer (UXE-08). A temporary dismissible read-only sheet over
+                 the conversation, reached from the Chat header's more-actions menu and
+                 closed with Escape or its own Close button. It arranges recorded research
+                 sessions, findings and attributed sources for the bound project; it runs
+                 no research, opens no network or browsing path, and is not a page, a route
+                 or a fourth screen.
+                 The sheet's grid has exactly one star row: the question-group list. On a
+                 short window the header, status and summary keep their content height and
+                 the list shrinks and scrolls, so no control is pushed out of reach. -->
+            <Border x:Name="ResearchViewerPanel" Grid.Row="1"
+                    VerticalAlignment="Stretch" HorizontalAlignment="Center"
+                    MaxWidth="900" Margin="18,10,18,10"
+                    Visibility="Collapsed" Canvas.ZIndex="27"
+                    Style="{StaticResource MayasabaCardSurface}"
+                    Padding="16"
+                    BorderBrush="{ThemeResource MayasabaBrandBrush}" BorderThickness="1.5"
+                    AutomationProperties.AutomationId="ResearchViewerPanel"
+                    AutomationProperties.Name="Research findings">
+                <Grid RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE774;" FontFamily="Segoe Fluent Icons" FontSize="15"
+                                      Foreground="{ThemeResource MayasabaBrandBrush}"/>
+                            <TextBlock Text="Research findings" Style="{StaticResource MayasabaSectionText}"
+                                       AutomationProperties.HeadingLevel="Level2"/>
+                        </StackPanel>
+                        <Button x:Name="CloseResearchViewerButton" Grid.Column="1"
+                                Click="OnCloseResearchViewer" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="CloseResearchViewerButton"
+                                AutomationProperties.Name="Close research findings (Escape)">
+                            <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="ResearchViewerStatusText" Grid.Row="1" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.AutomationId="ResearchViewerStatusText"
+                               AutomationProperties.Name="Research findings status"/>
+                    <TextBlock x:Name="ResearchViewerSummaryText" Grid.Row="2" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.AutomationId="ResearchViewerSummaryText"
+                               AutomationProperties.Name="Research findings summary"/>
+                    <ScrollViewer x:Name="ResearchViewerScroller" Grid.Row="3"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.AutomationId="ResearchViewerScroller"
+                                  AutomationProperties.Name="Research findings question groups">
+                        <StackPanel x:Name="ResearchViewerList" Spacing="10"
+                                    AutomationProperties.AutomationId="ResearchViewerList"
+                                    AutomationProperties.Name="Research findings rows"/>
                     </ScrollViewer>
                 </Grid>
             </Border>

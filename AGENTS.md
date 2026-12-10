@@ -661,4 +661,10 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A batch wrapper whose toolchain path contains `(x86)` cannot put that path inside an `if (...)` block.** cmd.exe ends the block at the `)`, producing a misleading "was unexpected at this time" error; use `goto` labels instead. Batch files also need CRLF line endings.
 - **If the VS 18 Enterprise toolchain is unavailable, the app cannot be built; test projects can.** The v145/XAML app build needs VS 18 (the VS 2022 BuildTools instance fails with `MSB8036` even with an explicit SDK version). Plain v143 test projects build with the 2022 BuildTools through `C:\Users\pavan\bin\mayasaba-build-2022.cmd`. Report the app build as blocked rather than substituting a different toolchain.
 
+### 17.21 Durable rules from the inspector-sheet batch (2026-12-11)
+
+- **A per-user accessibility preference with no settings page lives under `HKCU\Software\Mayasaba\...`, is announced by the control that changes it, and toggling it never performs the action it configures.** The composer keyboard mode (`ComposerEnterSends`) is the example: its button always states the active mode, and changing it never submits the draft.
+- **A keyboard-mode criterion must measure behavior, not the toggle's presence.** Press the keys in each mode and observe the effect (Enter inserted a newline, Ctrl+Enter sent and cleared the composer), then restore the user's own setting in a `finally`.
+- **A menu-opened sheet criterion must open the flyout first and poll for the item.** Flyout items are not realized until the menu opens, so a lookup before that reports a false absence.
+
 

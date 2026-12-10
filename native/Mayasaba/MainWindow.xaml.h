@@ -176,6 +176,22 @@ namespace winrt::Mayasaba::implementation
         // there, and paints only on the UI thread. A generation counter discards a
         // superseded completion.
         winrt::fire_and_forget LoadRecoveryInspectorAsync(std::string projectId, uint64_t gen);
+        // Research viewer (UXE-08). A temporary read-only sheet over Chat reached
+        // from the header's more-actions menu. It arranges recorded research
+        // sessions, findings and attributed sources; it runs no research and
+        // opens no network path.
+        void OnShowResearchViewer(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnCloseResearchViewer(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Shared close path for the Close button and Escape.
+        void CloseResearchViewer();
+        // Collapses and forgets the sheet, superseding any load still running.
+        // Used wherever the bound project changes, so it can never describe
+        // records that belong to another project.
+        void CollapseResearchViewer();
+        // Loads the bound project's research records on the serial store lane,
+        // projects there, and paints only on the UI thread. A generation counter
+        // discards a superseded completion.
+        winrt::fire_and_forget LoadResearchViewerAsync(std::string projectId, uint64_t gen);
         void OnSearchDiffTextChanged(IInspectable const&,
                                      Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
         void OnSearchDiffKeyDown(IInspectable const&,
@@ -607,6 +623,11 @@ namespace winrt::Mayasaba::implementation
         // a superseded completion can never paint into a newer sheet.
         bool recoveryInspectorOpen_{false};
         uint64_t recoveryInspectorGeneration_{0};
+
+        // Research viewer sheet state (UXE-08). Same generation discipline: a
+        // superseded completion can never paint into a newer sheet.
+        bool researchViewerOpen_{false};
+        uint64_t researchViewerGeneration_{0};
         // One inspected file. `input` keeps the digest-verified bytes exactly as
         // DiffContentStore returned them, so an elided run can be re-projected
         // with more context without another store read; `view` is what is shown.

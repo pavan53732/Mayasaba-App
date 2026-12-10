@@ -7907,3 +7907,27 @@ Artifact identity:
 ### 46.3 Remaining limitations
 
 - UXE-08 has records and a projection but no research engine or viewer UI; live three-CLI evidence, the signed MSI lifecycle and the I8 release matrix remain external.
+
+## 47. Research findings sheet (2026-12-11)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `9B516F66DD70688D3CE64355C557DA9A7E465097D320366BF588D6A3F9EE0BE1`
+- `MainWindow.xbf` SHA-256 `E0F1D3E19FCACC0F164C72D13FF3C8D6C67D8F844C1608C429263522A66D514A`
+
+### 47.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 |
+| `test_accessibility_native.py` | **17 PASS, 2 INCONCLUSIVE, 0 FAIL**. New `C13` Research findings sheet PASS (opened from the more-actions menu, reported a status, closed with Escape). `C6`/`C7` remain environment limits. |
+| `test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed by the window) |
+
+### 47.2 Implemented
+
+- **UXE-08 UI:** a Research findings sheet that loads the bound project's recorded research sessions and findings on the serial background lane and projects them through `ResearchViewerProjection`: question groups, claims with their producing CLI, attributed sources with origin, verification and freshness, the independence note when several CLIs agree on one source, contradiction pairs side by side, missing and silent participants, and the uncertainty statement. When nothing is recorded it states exactly: "No research findings are recorded for this project. Live research is not available in this build."
+
+### 47.3 Remaining limitations
+
+- The research engine itself does not exist and is not simulated: no finding shown by this sheet was produced by a CLI on this machine, and live research remains unavailable (no admitted native web tools, and the installed CLIs are in the D-11 tie / missing-pin state).
+- The signed MSI lifecycle and the I8 release matrix remain external.

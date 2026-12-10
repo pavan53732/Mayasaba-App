@@ -8,6 +8,7 @@
 #include "CouncilComparisonProjection.h"
 #include "EvidenceTimelineProjection.h"
 #include "RecoveryInspectorProjection.h"
+#include "ResearchViewerProjection.h"
 #include "DiffContentStore.h"
 #include "EvidenceExport.h"
 #include "EvidenceEngine.h"
@@ -983,11 +984,12 @@ namespace winrt::Mayasaba::implementation
         // content, so returning to the selector supersedes it and any load
         // still running for the previous project.
         CollapseDiffInspector();
-        // The evidence timeline and the recovery inspector are both scoped to
-        // one project, so returning to the selector supersedes them and any
-        // load still running for the previous project.
+        // The evidence timeline, the recovery inspector and the research
+        // viewer are all scoped to one project, so returning to the selector
+        // supersedes them and any load still running for the previous project.
         CollapseEvidenceTimeline();
         CollapseRecoveryInspector();
+        CollapseResearchViewer();
 
         RefreshRecentProjects();
         motion_.Enter(FolderStack(), 10, 0);
@@ -1121,10 +1123,11 @@ namespace winrt::Mayasaba::implementation
         // Likewise the diff inspector: its publications belong to the project
         // that was bound when it loaded.
         CollapseDiffInspector();
-        // And the evidence timeline and recovery inspector, whose records were
-        // read for the project bound when they loaded.
+        // And the evidence timeline, recovery inspector and research viewer,
+        // whose records were read for the project bound when they loaded.
         CollapseEvidenceTimeline();
         CollapseRecoveryInspector();
+        CollapseResearchViewer();
 
         // Convert the page to timeline entries. Storage now returns oldest-first,
 // matching timeline presentation order (oldest at top).
@@ -6582,10 +6585,16 @@ namespace winrt::Mayasaba::implementation
                 CloseCommandPalette();
                 return;
             }
-            // The recovery inspector and the evidence timeline are temporary
-            // overlays above the conversation, stacked by Canvas.ZIndex
-            // (recovery 26 above evidence 25 above diff 24), so Escape closes
-            // the topmost one first.
+            // The research viewer, the recovery inspector and the evidence
+            // timeline are temporary overlays above the conversation, stacked by
+            // Canvas.ZIndex (research 27 above recovery 26 above evidence 25
+            // above diff 24), so Escape closes the topmost one first.
+            if (researchViewerOpen_)
+            {
+                e.Handled(true);
+                CloseResearchViewer();
+                return;
+            }
             if (recoveryInspectorOpen_)
             {
                 e.Handled(true);
@@ -9597,6 +9606,395 @@ namespace winrt::Mayasaba::implementation
                 Utf16(mayasaba::recovery::AccessibleObligationText(obligation)));
 
             RecoveryInspectorList().Children().Append(card);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Research viewer (UXE-08)
+    //
+    // A temporary read-only sheet over the conversation. It reads the recorded
+    // research sessions, findings and attributed sources the Storage layer
+    // already holds for the bound project, projects them through
+    // ResearchViewerProjection.h and lists them grouped by research question.
+    // It runs no research, opens no network or browsing path, and states only
+    // what the records contain.
+    // ------------------------------------------------------------------
+
+    void MainWindow::OnShowResearchViewer(IInspectable const&, RoutedEventArgs const&)
+    {
+        researchViewerOpen_ = true;
+        ResearchViewerList().Children().Clear();
+        ResearchViewerStatusText().Text(L"");
+        ResearchViewerSummaryText().Text(L"");
+        ResearchViewerPanel().Visibility(Visibility::Visible);
+
+        auto focusSheet = [weakThis = get_weak(), queue = DispatcherQueue()]()
+        {
+            queue.TryEnqueue([weakThis]()
+            {
+                // The sheet may have been closed before this turn; focusing a
+                // hidden button would steal focus from the menu button.
+                if (auto self = weakThis.get(); self && self->researchViewerOpen_)
+                    self->CloseResearchViewerButton().Focus(FocusState::Programmatic);
+            });
+        };
+
+        if (activeProject_.empty())
+        {
+            ++researchViewerGeneration_;
+            ResearchViewerStatusText().Text(
+                L"No project is bound, so there are no research records to show.");
+            focusSheet();
+            return;
+        }
+        if (!storage_)
+        {
+            ++researchViewerGeneration_;
+            ResearchViewerStatusText().Text(
+                L"The project store is unavailable, so research records cannot be read.");
+            focusSheet();
+            return;
+        }
+
+        ResearchViewerStatusText().Text(L"Loading research records...");
+        LoadResearchViewerAsync(activeProject_, selectorGeneration_.load());
+        focusSheet();
+    }
+
+    void MainWindow::OnCloseResearchViewer(IInspectable const&, RoutedEventArgs const&)
+    {
+        CloseResearchViewer();
+    }
+
+    // Parameterless close so Escape and the Close button share one path and
+    // cannot diverge.
+    void MainWindow::CloseResearchViewer()
+    {
+        researchViewerOpen_ = false;
+        ++researchViewerGeneration_;
+        ResearchViewerPanel().Visibility(Visibility::Collapsed);
+        MoreProjectActionsButton().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::CollapseResearchViewer()
+    {
+        researchViewerOpen_ = false;
+        ++researchViewerGeneration_;
+        ResearchViewerPanel().Visibility(Visibility::Collapsed);
+        ResearchViewerList().Children().Clear();
+        ResearchViewerStatusText().Text(L"");
+        ResearchViewerSummaryText().Text(L"");
+    }
+
+    winrt::fire_and_forget MainWindow::LoadResearchViewerAsync(std::string projectId, uint64_t gen)
+    {
+        auto keepAlive = get_strong();
+        auto ui = DispatcherQueue();
+        uint64_t const seq = ++researchViewerGeneration_;
+
+        std::optional<mayasaba::ui::ResearchViewerProjection> projected;
+        std::string statusMessage;
+        bool noFindings = false;
+
+        try
+        {
+            co_await selectorQueue_.Background();
+
+            mayasaba::ui::ResearchViewerInputs inputs;
+            inputs.projectId = projectId;
+            inputs.sessions = storage_->LoadResearchSessions(projectId);
+            inputs.findings = storage_->LoadResearchFindings(projectId);
+            noFindings = inputs.findings.empty();
+            // An empty input set is not projected: the exact "no findings"
+            // sentence is stated instead. Any recorded session or finding is
+            // projected, so nothing recorded is hidden.
+            if (!inputs.sessions.empty() || !inputs.findings.empty())
+                projected = mayasaba::ui::ProjectResearchViewer(inputs);
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            statusMessage = "Research records could not be read: " + winrt::to_string(e.message());
+        }
+        catch (std::exception const& e)
+        {
+            statusMessage = std::string{ "Research records could not be read: " } + e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        // A superseded load, a closed sheet, a window that is closing or a
+        // different bound project discards this completion silently: the sheet
+        // never describes records it no longer represents.
+        if (windowClosed_ || !researchViewerOpen_ || seq != researchViewerGeneration_ ||
+            activeProject_ != projectId || selectorGeneration_.load() != gen)
+        {
+            co_return;
+        }
+
+        ResearchViewerList().Children().Clear();
+        ResearchViewerSummaryText().Text(L"");
+        if (!statusMessage.empty())
+        {
+            ResearchViewerStatusText().Text(Utf16(statusMessage));
+            co_return;
+        }
+        if (!projected.has_value())
+        {
+            ResearchViewerStatusText().Text(noFindings
+                ? L"No research findings are recorded for this project. Live research is not available in this build."
+                : L"No research view could be projected.");
+            co_return;
+        }
+
+        // The exact empty-findings sentence is used whenever no finding is
+        // recorded, even when sessions are: it never claims research ran.
+        ResearchViewerStatusText().Text(noFindings
+            ? L"No research findings are recorded for this project. Live research is not available in this build."
+            : (projected->complete
+                ? L"Every recorded research question group is complete. This states the records only; it does not certify the claims as correct."
+                : L"This research view is INCOMPLETE: a recorded group is missing a participant, has an unverified source, an unresolved contradiction or is not complete. Absence of a finding is not agreement."));
+        ResearchViewerSummaryText().Text(Utf16(projected->summaryEn));
+
+        auto const style = [](wchar_t const* key)
+        {
+            return Application::Current().Resources().Lookup(winrt::box_value(key)).as<Style>();
+        };
+        auto const ws = [](std::string const& value) { return std::wstring{ Utf16(value).c_str() }; };
+        auto const orNotRecorded = [&ws](std::string const& value)
+        {
+            return value.empty() ? std::wstring{ L"(not recorded)" } : ws(value);
+        };
+        auto const join = [&ws](std::vector<std::string> const& values)
+        {
+            std::wstring out;
+            for (std::size_t i = 0; i < values.size(); ++i)
+            {
+                if (i) out += L", ";
+                out += ws(values[i]);
+            }
+            return out;
+        };
+        auto const brushFor = [](bool warn, wchar_t const* key) -> Microsoft::UI::Xaml::Media::Brush
+        {
+            if (warn) return Token(key);
+            return nullptr;
+        };
+        auto const addLine = [&style](StackPanel& body, std::wstring const& text,
+                                     Microsoft::UI::Xaml::Media::Brush const& brush)
+        {
+            auto line = TextBlock();
+            line.Style(style(L"MayasabaMicroText"));
+            line.TextWrapping(TextWrapping::Wrap);
+            line.IsTextSelectionEnabled(true);
+            line.Text(WideText(text));
+            if (brush) line.Foreground(brush);
+            body.Children().Append(line);
+        };
+
+        for (auto const& group : projected->groups)
+        {
+            bool const hasProblem = !group.missingParticipants.empty() ||
+                !group.silentParticipants.empty() ||
+                !group.unsupportedClaims.empty() ||
+                !group.unverifiedSources.empty() ||
+                !group.staleSources.empty() ||
+                !group.contradictions.empty() ||
+                group.sessionState != "COMPLETE";
+
+            auto card = Border();
+            card.Style(style(L"MayasabaCardSurface"));
+            card.Padding(Thickness{ 12, 10, 12, 10 });
+            card.Margin(Thickness{ 0, 0, 0, 6 });
+            card.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            card.BorderBrush(brushFor(hasProblem, L"MayasabaAmberBrush"));
+
+            auto body = StackPanel();
+            body.Spacing(2);
+
+            std::wstring const question = group.questionEn.empty()
+                ? std::wstring{ L"(no question text recorded)" }
+                : ws(group.questionEn);
+
+            auto title = TextBlock();
+            title.Style(style(L"MayasabaSectionText"));
+            title.TextWrapping(TextWrapping::Wrap);
+            title.Text(WideText(L"Research question: " + question));
+            body.Children().Append(title);
+
+            std::wstring identity = L"Session: ";
+            identity += orNotRecorded(group.sessionId);
+            identity += L" · Question identity: ";
+            identity += orNotRecorded(group.questionId);
+            identity += L" · State: ";
+            identity += orNotRecorded(group.sessionState);
+            identity += L" · Approved epoch: ";
+            identity += std::to_wstring(group.approvedEpoch);
+            addLine(body, identity, nullptr);
+            addLine(body, L"Authorized scope digest: " + orNotRecorded(group.authorizedScopeDigest) +
+                L" · Context digest: " + orNotRecorded(group.contextDigest), nullptr);
+
+            std::wstring participants = L"Participating CLIs: ";
+            participants += group.participatingClis.empty()
+                ? std::wstring{ L"(none recorded)" }
+                : join(group.participatingClis);
+            addLine(body, participants, nullptr);
+            if (!group.missingParticipants.empty())
+                addLine(body, L"Required participants missing: " + join(group.missingParticipants) +
+                    L". A missing participant is never filled in by assuming agreement.",
+                    brushFor(true, L"MayasabaAmberBrush"));
+            if (!group.silentParticipants.empty())
+                addLine(body, L"Participating CLIs that recorded no finding: " +
+                    join(group.silentParticipants) + L".", brushFor(true, L"MayasabaAmberBrush"));
+
+            addLine(body, std::to_wstring(group.claims.size()) +
+                L" claim group(s) from the recorded findings.", nullptr);
+            for (auto const& claim : group.claims)
+            {
+                auto claimTitle = TextBlock();
+                claimTitle.Style(style(L"MayasabaMicroText"));
+                claimTitle.TextWrapping(TextWrapping::Wrap);
+                claimTitle.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                claimTitle.Text(WideText(L"Claim: " +
+                    (claim.claimEn.empty() ? std::wstring{ L"(empty claim)" } : ws(claim.claimEn))));
+                body.Children().Append(claimTitle);
+
+                std::wstring producer = L"Produced by: ";
+                producer += claim.producingClis.empty()
+                    ? std::wstring{ L"(not recorded)" }
+                    : join(claim.producingClis);
+                producer += L" · Recorded finding(s): ";
+                producer += std::to_wstring(claim.findingIds.size());
+                producer += L" · Independent sources: ";
+                producer += std::to_wstring(claim.independentSourceCount);
+                producer += claim.anyVerifiedSource ? L" (at least one verified)" : L" (none verified)";
+                addLine(body, producer, nullptr);
+
+                bool const agreementOnly =
+                    claim.producingClis.size() > 1 && claim.independentSourceCount <= 1;
+                addLine(body, L"Independence: " + ws(claim.independenceNoteEn),
+                    brushFor(agreementOnly, L"MayasabaAmberBrush"));
+                if (claim.contradicted)
+                    addLine(body, L"This claim is recorded as CONTRADICTED.",
+                        brushFor(true, L"MayasabaAmberBrush"));
+
+                if (claim.sources.empty())
+                    addLine(body, L"  No source is attributed to this claim.",
+                        brushFor(true, L"MayasabaAmberBrush"));
+                for (auto const& source : claim.sources)
+                {
+                    std::wstring sourceLine = L"  Source: ";
+                    sourceLine += source.title.empty() ? ws(source.identity) : ws(source.title);
+                    sourceLine += L" · Origin: ";
+                    sourceLine += orNotRecorded(source.origin);
+                    sourceLine += L" · Verification: ";
+                    sourceLine += source.verified ? L"verified" : L"not verified";
+                    sourceLine += L" · Freshness: ";
+                    sourceLine += source.stale
+                        ? std::wstring{ L"stale or no recorded access time" }
+                        : (source.accessedAtUtc.empty()
+                            ? std::wstring{ L"no recorded access time" }
+                            : std::wstring{ L"accessed " } + ws(source.accessedAtUtc));
+                    sourceLine += L" · Cited ";
+                    sourceLine += std::to_wstring(source.citationCount);
+                    sourceLine += L" time(s) by ";
+                    sourceLine += source.attributedClis.empty()
+                        ? std::wstring{ L"(not recorded)" }
+                        : join(source.attributedClis);
+                    addLine(body, sourceLine,
+                        brushFor(!source.verified || source.stale, L"MayasabaAmberBrush"));
+
+                    std::wstring location = L"    ";
+                    location += orNotRecorded(source.pathOrUrl);
+                    if (source.startLine != 0 || source.endLine != 0)
+                    {
+                        location += L" · Lines ";
+                        location += std::to_wstring(source.startLine);
+                        location += L"-";
+                        location += std::to_wstring(source.endLine);
+                    }
+                    location += L" · Content hash: ";
+                    location += source.sha256.empty()
+                        ? std::wstring{ L"(none recorded; identity is origin plus path plus line range, which is weaker than content equality)" }
+                        : ws(source.sha256);
+                    addLine(body, location, nullptr);
+
+                    if (source.repeatedAcrossClis)
+                        addLine(body, L"    This one source is repeated by more than one CLI; repetition is not independent evidence.",
+                            brushFor(true, L"MayasabaAmberBrush"));
+                }
+            }
+
+            if (!group.contradictions.empty())
+            {
+                addLine(body, L"Recorded contradictions, both sides preserved:",
+                    brushFor(true, L"MayasabaAmberBrush"));
+                for (auto const& contradiction : group.contradictions)
+                {
+                    auto pair = Grid();
+                    pair.ColumnSpacing(8);
+                    auto leftColumn = ColumnDefinition();
+                    leftColumn.Width(StarLength());
+                    auto rightColumn = ColumnDefinition();
+                    rightColumn.Width(StarLength());
+                    pair.ColumnDefinitions().Append(leftColumn);
+                    pair.ColumnDefinitions().Append(rightColumn);
+
+                    auto left = TextBlock();
+                    left.Style(style(L"MayasabaMicroText"));
+                    left.TextWrapping(TextWrapping::Wrap);
+                    left.IsTextSelectionEnabled(true);
+                    left.Text(WideText(L"Finding " + ws(contradiction.leftFindingId) + L": " +
+                        (contradiction.leftClaimEn.empty()
+                            ? std::wstring{ L"(claim not recorded)" }
+                            : ws(contradiction.leftClaimEn))));
+                    Grid::SetColumn(left, 0);
+
+                    auto right = TextBlock();
+                    right.Style(style(L"MayasabaMicroText"));
+                    right.TextWrapping(TextWrapping::Wrap);
+                    right.IsTextSelectionEnabled(true);
+                    right.Text(WideText(L"Finding " + ws(contradiction.rightFindingId) + L": " +
+                        (contradiction.rightClaimEn.empty()
+                            ? std::wstring{ L"(linked finding is not recorded)" }
+                            : ws(contradiction.rightClaimEn))));
+                    Grid::SetColumn(right, 1);
+
+                    pair.Children().Append(left);
+                    pair.Children().Append(right);
+                    body.Children().Append(pair);
+                    addLine(body, ws(contradiction.noteEn),
+                        brushFor(!contradiction.resolved, L"MayasabaAmberBrush"));
+                }
+            }
+
+            addLine(body, L"Uncertainty: " + ws(group.uncertaintyEn),
+                brushFor(true, L"MayasabaAmberBrush"));
+            if (group.truncated)
+                addLine(body, L"This question group is truncated at the bounded maximum, so it is incomplete.",
+                    brushFor(true, L"MayasabaAmberBrush"));
+
+            Automation::AutomationProperties::SetName(card, WideText(
+                L"Research question group. " + question + L". " +
+                std::to_wstring(group.claims.size()) + L" claim group(s), " +
+                std::to_wstring(group.contradictions.size()) + L" recorded contradiction(s)."));
+            ResearchViewerList().Children().Append(card);
+        }
+
+        if (!projected->orphanedFindingIds.empty())
+        {
+            auto card = Border();
+            card.Style(style(L"MayasabaCardSurface"));
+            card.Padding(Thickness{ 12, 10, 12, 10 });
+            card.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            card.BorderBrush(brushFor(true, L"MayasabaAmberBrush"));
+            auto body = StackPanel();
+            body.Spacing(2);
+            addLine(body, L"Findings recorded without their research session: " +
+                join(projected->orphanedFindingIds) +
+                L". They are listed as ungrouped records and are never inferred into a question group.",
+                brushFor(true, L"MayasabaAmberBrush"));
+            Automation::AutomationProperties::SetName(card, WideText(
+                L"Ungrouped research findings. Their session is not recorded."));
+            ResearchViewerList().Children().Append(card);
         }
     }
 
