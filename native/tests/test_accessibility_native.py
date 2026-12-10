@@ -143,6 +143,7 @@ CRITERIA = (
     ("C6", "reduced_motion"),
     ("C7", "dpi_layout"),
     ("C8", "command_palette"),
+    ("C9", "diff_inspector"),
 )
 
 VK_TAB = 0x09
@@ -1869,6 +1870,84 @@ def check_command_palette(win, cid, reg):
 
 
 # ---------------------------------------------------------------------------
+# Diff inspector (C9, UXE-03)
+# ---------------------------------------------------------------------------
+def check_diff_inspector(win, cid, reg):
+    foreground_ok, foreground_detail = establish_foreground(win)
+    observations = {"foreground": foreground_detail}
+    if not foreground_ok:
+        reg.set(cid, "BLOCKED",
+                f"could not establish the OS foreground window ({foreground_detail})", observations)
+        return
+
+    def visible(aid):
+        element = H.find_by_aid(win, aid)
+        return element is not None and safe_visible(element)
+
+    more = H.find_by_aid(win, "MoreProjectActionsButton")
+    observations["more_actions_found"] = more is not None
+    if more is None:
+        reg.set(cid, "FAIL", "the more-actions button was not found", observations)
+        return
+    observations["menu_invoked"] = invoke_control(more)
+
+    deadline = time.time() + 3.0
+    item = None
+    while time.time() < deadline:
+        item = H.find_by_aid(win, "DiffInspectorMenuItem")
+        if item is not None:
+            break
+        time.sleep(0.05)
+    observations["menu_item_found"] = item is not None
+    if item is None:
+        reg.set(cid, "FAIL", "the Diff inspector menu item did not appear in the flyout", observations)
+        return
+    observations["item_invoked"] = invoke_control(item)
+
+    deadline = time.time() + 5.0
+    opened = False
+    while time.time() < deadline:
+        if visible("DiffInspectorPanel"):
+            opened = True
+            break
+        time.sleep(0.05)
+    observations["opened"] = opened
+    if not opened:
+        reg.set(cid, "FAIL", "the diff inspector sheet did not open within 5 s", observations)
+        return
+
+    status = text_by_aid(win, "DiffInspectorStatusText") or ""
+    observations["status_text"] = status
+    search = H.observe_by_aid(win, "SearchDiffBox")
+    observations["search_found"] = search.is_found
+    observations["search_name"] = element_name(search.element) if search.is_found else ""
+
+    H.send_key_to_window(win.handle, H.VK_ESCAPE)
+    deadline = time.time() + 4.0
+    closed = False
+    while time.time() < deadline:
+        if not visible("DiffInspectorPanel"):
+            closed = True
+            break
+        time.sleep(0.05)
+    observations["closed_by_escape"] = closed
+
+    problems = []
+    if not status.strip():
+        problems.append("the status line is empty")
+    if not search.is_found or not observations["search_name"].strip():
+        problems.append("the diff search box is missing or unnamed")
+    if not closed:
+        problems.append("Escape did not close the sheet")
+    if problems:
+        reg.set(cid, "FAIL", "diff inspector: " + "; ".join(problems), observations)
+    else:
+        reg.set(cid, "PASS",
+                "the diff inspector opened from the more-actions menu, reported a status, exposed a named "
+                "search box, and closed with Escape", observations)
+
+
+# ---------------------------------------------------------------------------
 # Phase drivers
 # ---------------------------------------------------------------------------
 def run_guarded(reg, cid, function, *args, **kwargs):
@@ -2024,6 +2103,7 @@ def run_selector_and_chat_phase(args, ctx, reg):
         run_guarded(reg, "C6", check_reduced_motion, win, "C6", reg)
         run_guarded(reg, "C7", check_dpi, win, "C7", reg)
         run_guarded(reg, "C8", check_command_palette, win, "C8", reg)
+        run_guarded(reg, "C9", check_diff_inspector, win, "C9", reg)
     finally:
         stop_app(proc, "Main")
 

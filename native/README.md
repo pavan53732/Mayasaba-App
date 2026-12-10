@@ -24,15 +24,15 @@
 
 ## Remaining proof obligations
 
-The native application implements the thirteen layers and the end-to-end workflow (see [LOCAL-VALIDATION.md](LOCAL-VALIDATION.md) §37–§38), but it is not certified. What genuinely remains:
+The native application implements the thirteen layers and the end-to-end workflow (see [LOCAL-VALIDATION.md](LOCAL-VALIDATION.md) §37–§44), but it is not certified. What genuinely remains:
 
-- MCF-v2 fabric: `DeliveryContract.*` implements the envelope, receipt, retry, idempotency and sequence contracts, and `Storage.h` declares the extended MCF API beside its schema-v6 tables, but none of those Storage methods is defined or called, no transport or dispatcher exists, and the adapters are still invoked directly. Only the base outbox/inbox/receipt path (`CommitCommand`, `AdmitInboxEnvelope`) is implemented and tested.
-- A dedicated Context Synchronizer owner class: the plan-sync path now writes the owning snapshot/application records and readiness consults the barrier through `PlanSyncService.*` and `Storage.*`, but no separate `ContextSynchronizer` type exists; the responsibility is split across those two files.
-- Retention scheduling: the R05 retention classes and the startup/changed-day/80 % evaluation loop are not implemented (declared gaps in the validation record).
 - Pre-effect confinement proof for every admitted execution profile. `execution_tests` exercises AppContainer, RestrictedLowIntegrity and WorkspaceWrite boundaries, but C10 Gate I3 remains an evidence question; a Job Object is lifecycle ownership, not containment.
 - Live three-CLI evidence on this machine: the installed CLIs are in the documented D-11 tie / missing-pin state, and the product truthfully refuses Start instead of fabricating replies.
 - A signed MSI and a live per-machine install/repair/upgrade/uninstall run: these need administrator elevation and a trusted code-signing certificate, which this machine does not provide.
-- Complete accessibility/Narrator acceptance, the supported-Windows system matrix, and I8 release certification.
+- The supported-Windows system matrix and I8 release certification.
+- Native UI acceptance for the most recent MainWindow additions (diff inspector), which could not be compiled after the VS 18 toolchain was removed from the development machine mid-session; the last verified app artifact is recorded in LOCAL-VALIDATION §43.
+
+What §37–§44 now record as implemented and verified at the test or harness level: the MCF-v2 dispatcher (outbox before delivery, inbox before use), a dedicated Context Synchronizer owner, nonce-bound controller-verified plan-application evidence, retention scheduling, project-root observation locks, a measured nonblocking UI thread under database contention, native accessibility acceptance (12 PASS, 2 INCONCLUSIVE, 0 FAIL), dependency-gated task execution, and the UXE-03/05/06/07/08/10/11/12 modules or UI. None of these closes the external gates above.
 
 ## Windows build
 

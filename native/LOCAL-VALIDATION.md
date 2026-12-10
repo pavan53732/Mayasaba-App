@@ -7861,3 +7861,24 @@ All runs used isolated store copies or private temporary directories; the produc
 - The app build is blocked by the missing VS 18 toolchain; the MainWindow changes in this section are unverified and must be built and accepted once it is restored.
 - UXE-07 and UXE-10 have no UI wiring. The workflow cannot yet express an intra-plan dependency end-to-end because task identities are minted during authorization; multi-task ordering is proven at the engine level.
 - Live three-CLI evidence (D-11 tie / missing pin), the signed MSI lifecycle and the I8 release matrix remain external.
+
+## 45. Re-verification after the VS 18 toolchain was restored (2026-12-11)
+
+The VS 18 installation that had been emptied was reinstalled as the **Insiders** edition. `mayasaba-build.cmd` now resolves MSBuild from whichever edition exists under `C:\Program Files\Microsoft Visual Studio\18`, and the v145 toolset (MSVC 14.52) is present again. The `native/README.md` proof-obligation list was reconciled with sections 37-44 in the same change.
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `1AE700B1DC3D6433CD7EC09B1B218DFDCC4852D6040D4356FC4D1BF4955833FC`
+- `MainWindow.xbf` SHA-256 `DCA1C7247E2CD199009AB2F95674C22C19F9B27659E4782844FC8630482140A3`
+
+### 45.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 (this compiles the diff inspector UI that section 44 recorded as unverified) |
+| `test_accessibility_native.py` | **13 PASS, 2 INCONCLUSIVE, 0 FAIL**. New `C9` diff_inspector PASS: the sheet opened from the more-actions menu, reported a status, exposed a named search box, and closed with Escape. `C8` command palette PASS. `C6`/`C7` remain environment limits. |
+| `test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed by the window) |
+
+### 45.2 Remaining limitations
+
+- UXE-07 and UXE-10 still have no UI wiring; the research engine and live three-CLI evidence remain absent, as do the signed MSI lifecycle and the I8 release matrix.
