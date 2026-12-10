@@ -44,6 +44,12 @@ namespace winrt::Mayasaba::implementation
         void OnSwitchProject(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnDraftChanged(IInspectable const&, Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
         void OnComposerKeyDown(IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
+        // Per-Windows-user composer keyboard mode. The preference never submits
+        // the draft when it changes, and its active mode is always announced.
+        void OnToggleComposerKeyboardMode(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void LoadComposerKeyboardMode();
+        void SaveComposerKeyboardMode();
+        void ApplyComposerKeyboardMode();
         void OnSend(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnAttachFiles(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnComposerDragOver(IInspectable const&, Microsoft::UI::Xaml::DragEventArgs const&);
@@ -141,6 +147,35 @@ namespace winrt::Mayasaba::implementation
         // verifies and projects it there, and paints only on the UI thread. A
         // generation counter discards a superseded completion.
         winrt::fire_and_forget LoadDiffInspectorAsync(std::string projectId, uint64_t gen);
+        // Evidence timeline (UXE-07). A temporary read-only sheet over Chat reached
+        // from the header's more-actions menu. It projects one subject's recorded
+        // progression from authoritative owner records; it narrates nothing and
+        // binds nothing.
+        void OnShowEvidenceTimeline(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnCloseEvidenceTimeline(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Shared close path for the Close button and Escape.
+        void CloseEvidenceTimeline();
+        // Collapses and forgets the sheet, superseding any load still running.
+        // Used wherever the bound project changes, so it can never describe
+        // records that belong to another project.
+        void CollapseEvidenceTimeline();
+        // Loads the subject's owner records on the serial store lane, projects
+        // there, and paints only on the UI thread. A generation counter discards
+        // a superseded completion.
+        winrt::fire_and_forget LoadEvidenceTimelineAsync(std::string projectId, uint64_t gen);
+        // Recovery inspector (UXE-10). A temporary read-only sheet over Chat reached
+        // from the header's more-actions menu. It lists recovery obligations from
+        // owner records and offers only the next action an owning record permits.
+        void OnShowRecoveryInspector(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnCloseRecoveryInspector(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Shared close path for the Close button and Escape.
+        void CloseRecoveryInspector();
+        // Collapses and forgets the sheet, superseding any load still running.
+        void CollapseRecoveryInspector();
+        // Loads the recovery-affecting records on the serial store lane, projects
+        // there, and paints only on the UI thread. A generation counter discards a
+        // superseded completion.
+        winrt::fire_and_forget LoadRecoveryInspectorAsync(std::string projectId, uint64_t gen);
         void OnSearchDiffTextChanged(IInspectable const&,
                                      Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
         void OnSearchDiffKeyDown(IInspectable const&,
@@ -316,6 +351,9 @@ namespace winrt::Mayasaba::implementation
         bool legacyDraftPresent_{false};
         bool suppressDraft_{false};
         bool busy_{false};
+        // Per-Windows-user composer keyboard mode: true = Enter sends,
+        // false = Enter inserts a newline and Ctrl+Enter sends.
+        bool composerEnterSends_{true};
         std::string pendingAttemptId_;
         std::string pendingAttemptProject_;
         std::string pendingAttemptBody_;
@@ -558,6 +596,17 @@ namespace winrt::Mayasaba::implementation
         // changes, so a completion that lands afterwards paints nothing.
         bool diffInspectorOpen_{false};
         uint64_t diffInspectorGeneration_{0};
+
+        // Evidence timeline sheet state (UXE-07). The generation is incremented
+        // when a load starts and again whenever the sheet closes or the project
+        // changes, so a completion that lands afterwards paints nothing.
+        bool evidenceTimelineOpen_{false};
+        uint64_t evidenceTimelineGeneration_{0};
+
+        // Recovery inspector sheet state (UXE-10). Same generation discipline:
+        // a superseded completion can never paint into a newer sheet.
+        bool recoveryInspectorOpen_{false};
+        uint64_t recoveryInspectorGeneration_{0};
         // One inspected file. `input` keeps the digest-verified bytes exactly as
         // DiffContentStore returned them, so an elided run can be re-projected
         // with more context without another store read; `view` is what is shown.

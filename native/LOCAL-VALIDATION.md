@@ -7882,3 +7882,28 @@ Artifact identity:
 ### 45.2 Remaining limitations
 
 - UXE-07 and UXE-10 still have no UI wiring; the research engine and live three-CLI evidence remain absent, as do the signed MSI lifecycle and the I8 release matrix.
+
+## 46. Evidence timeline and recovery inspector UI; composer keyboard mode (2026-12-11)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `BBD751A4E42140DB373DEBFDD59FCE41B5AE03BFDF1B3BAD108C00EC58AE21DE`
+- `MainWindow.xbf` SHA-256 `1B8973095857FAD56EA3B6D271B94D1E76D1A9FFA2C89B232F96A0FF0C865D7D`
+
+### 46.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 |
+| `test_accessibility_native.py` | **16 PASS, 2 INCONCLUSIVE, 0 FAIL**. New `C10` Evidence timeline and `C11` Recovery inspector sheets PASS (each opened from the more-actions menu, reported a status, and closed with Escape). `C9` diff inspector and `C8` command palette PASS. New `C12` composer keyboard mode PASS: in the Ctrl+Enter mode Enter inserted a newline and Ctrl+Enter sent the draft, and the mode was restored. `C6`/`C7` remain environment limits. |
+| `test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed by the window) |
+
+### 46.2 Implemented
+
+- **UXE-07 UI:** an Evidence timeline sheet projecting the seven-step chain for the most recent task or work request, each step showing its state, owner, record identity, detail, distinct event/observed/commit times and source linkage.
+- **UXE-10 UI:** a Recovery inspector sheet projecting recovery obligations with durable and physical state, uncertainty reason, independent unknown/blocked flags, evidence and only owner-demonstrated next actions.
+- **Composer keyboard mode:** the documented per-Windows-user accessibility preference. `Enter` sends by default; the alternative mode makes `Enter` insert a newline and `Ctrl+Enter` send. The setting is stored per Windows user under `HKCU\Software\Mayasaba\Accessibility\ComposerEnterSends`, the active mode is always announced by the toggle's accessible name, and toggling never submits the draft.
+
+### 46.3 Remaining limitations
+
+- UXE-08 has records and a projection but no research engine or viewer UI; live three-CLI evidence, the signed MSI lifecycle and the I8 release matrix remain external.

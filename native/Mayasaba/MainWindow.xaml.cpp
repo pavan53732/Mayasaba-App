@@ -6,6 +6,8 @@
 #include "HeaderLayoutBudget.h"
 #include "RetentionPolicy.h"
 #include "CouncilComparisonProjection.h"
+#include "EvidenceTimelineProjection.h"
+#include "RecoveryInspectorProjection.h"
 #include "DiffContentStore.h"
 #include "EvidenceExport.h"
 #include "EvidenceEngine.h"
@@ -76,6 +78,22 @@ namespace winrt::Mayasaba::implementation
             element.Visibility(show ? Visibility::Visible : Visibility::Collapsed);
         }
         std::string SubmissionId() { return mayasaba::NewUuid(); }
+
+        winrt::hstring WideText(std::wstring const& value)
+        {
+            return winrt::hstring{ value.c_str(), static_cast<std::uint32_t>(value.size()) };
+        }
+
+        // A record's JSON array of registered identifiers is scanned for an exact
+        // quoted id. This is deliberately not a JSON parser: the ids are
+        // UUID-shaped identities that contain no escapes, so an exact quoted match
+        // cannot confuse one id with another, and a malformed array simply matches
+        // nothing rather than being guessed at.
+        bool JsonArrayContainsId(std::string const& json, std::string const& id)
+        {
+            if (json.empty() || id.empty()) return false;
+            return json.find("\"" + id + "\"") != std::string::npos;
+        }
 
         GridLength StarLength() { return GridLengthHelper::FromValueAndType(1, GridUnitType::Star); }
         GridLength AutoLength() { return GridLengthHelper::FromValueAndType(1, GridUnitType::Auto); }
@@ -163,6 +181,7 @@ namespace winrt::Mayasaba::implementation
     {
         InitializeComponent();
         Title(L"Mayasaba · Engineering Control Room");
+        LoadComposerKeyboardMode();
 
         // The timeline renderer owns the virtualized realization of the timeline and
         // builds each card lazily. It is created once and never rebuilt per status event.
@@ -964,6 +983,11 @@ namespace winrt::Mayasaba::implementation
         // content, so returning to the selector supersedes it and any load
         // still running for the previous project.
         CollapseDiffInspector();
+        // The evidence timeline and the recovery inspector are both scoped to
+        // one project, so returning to the selector supersedes them and any
+        // load still running for the previous project.
+        CollapseEvidenceTimeline();
+        CollapseRecoveryInspector();
 
         RefreshRecentProjects();
         motion_.Enter(FolderStack(), 10, 0);
@@ -1097,6 +1121,10 @@ namespace winrt::Mayasaba::implementation
         // Likewise the diff inspector: its publications belong to the project
         // that was bound when it loaded.
         CollapseDiffInspector();
+        // And the evidence timeline and recovery inspector, whose records were
+        // read for the project bound when they loaded.
+        CollapseEvidenceTimeline();
+        CollapseRecoveryInspector();
 
         // Convert the page to timeline entries. Storage now returns oldest-first,
 // matching timeline presentation order (oldest at top).
@@ -4718,11 +4746,75 @@ namespace winrt::Mayasaba::implementation
                 return;
             }
         }
-        if (e.Key() == Windows::System::VirtualKey::Enter && !isShift && !isCtrl)
+        if (e.Key() == Windows::System::VirtualKey::Enter && !isShift)
         {
-            e.Handled(true);
-            SendCurrent();
+            // Default mode: Enter sends. Accessibility mode: Enter inserts a
+            // newline (left to the TextBox) and Ctrl+Enter sends.
+            bool const send = composerEnterSends_ ? !isCtrl : isCtrl;
+            if (send)
+            {
+                e.Handled(true);
+                SendCurrent();
+            }
         }
+    }
+
+    void MainWindow::LoadComposerKeyboardMode()
+    {
+        DWORD value = 1;
+        DWORD size = sizeof(value);
+        DWORD type = 0;
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Mayasaba\\Accessibility",
+                L"ComposerEnterSends", RRF_RT_REG_DWORD, &type, &value, &size) == ERROR_SUCCESS)
+        {
+            composerEnterSends_ = value != 0;
+        }
+        ApplyComposerKeyboardMode();
+    }
+
+    void MainWindow::SaveComposerKeyboardMode()
+    {
+        DWORD const value = composerEnterSends_ ? 1u : 0u;
+        HKEY key = nullptr;
+        LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Mayasaba\\Accessibility",
+                                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+        if (status == ERROR_SUCCESS)
+        {
+            status = RegSetValueExW(key, L"ComposerEnterSends", 0, REG_DWORD,
+                                    reinterpret_cast<BYTE const*>(&value), sizeof(value));
+            RegCloseKey(key);
+        }
+        // The mode applies for this run either way; never claim it persisted.
+        if (status != ERROR_SUCCESS)
+        {
+            ShowNotice(L"The keyboard mode applies for this run but could not be saved for your Windows user.", true);
+        }
+    }
+
+    void MainWindow::ApplyComposerKeyboardMode()
+    {
+        if (!ComposerShortcutHintButton()) return;
+        if (composerEnterSends_)
+        {
+            ComposerShortcutHintButton().Content(
+                winrt::box_value(winrt::hstring{L"Enter to send · Shift+Enter for newline"}));
+            Automation::AutomationProperties::SetName(ComposerShortcutHintButton(),
+                L"Keyboard mode: Enter sends, Shift+Enter inserts a newline. Activate to switch to Ctrl+Enter sends.");
+        }
+        else
+        {
+            ComposerShortcutHintButton().Content(
+                winrt::box_value(winrt::hstring{L"Ctrl+Enter to send · Enter for newline"}));
+            Automation::AutomationProperties::SetName(ComposerShortcutHintButton(),
+                L"Keyboard mode: Ctrl+Enter sends, Enter inserts a newline. Activate to switch to Enter sends.");
+        }
+    }
+
+    void MainWindow::OnToggleComposerKeyboardMode(IInspectable const&, RoutedEventArgs const&)
+    {
+        composerEnterSends_ = !composerEnterSends_;
+        SaveComposerKeyboardMode();
+        ApplyComposerKeyboardMode();
     }
 
     void MainWindow::OnSend(IInspectable const&, RoutedEventArgs const&) { SendCurrent(); }
@@ -6488,6 +6580,22 @@ namespace winrt::Mayasaba::implementation
             {
                 e.Handled(true);
                 CloseCommandPalette();
+                return;
+            }
+            // The recovery inspector and the evidence timeline are temporary
+            // overlays above the conversation, stacked by Canvas.ZIndex
+            // (recovery 26 above evidence 25 above diff 24), so Escape closes
+            // the topmost one first.
+            if (recoveryInspectorOpen_)
+            {
+                e.Handled(true);
+                CloseRecoveryInspector();
+                return;
+            }
+            if (evidenceTimelineOpen_)
+            {
+                e.Handled(true);
+                CloseEvidenceTimeline();
                 return;
             }
             // The diff inspector is a temporary overlay above the conversation
@@ -8770,6 +8878,726 @@ namespace winrt::Mayasaba::implementation
         // still exists.
         RefreshDiffMatches(false);
         RenderDiffInspector();
+    }
+
+    // ------------------------------------------------------------------
+    // Evidence timeline (UXE-07)
+    //
+    // A temporary read-only sheet over the conversation. It projects the
+    // seven-step progression for one subject (the bound project's most recent
+    // task, or its most recent operation when no task exists) through
+    // EvidenceTimelineProjection.h. It reads owner records, invents no step and
+    // binds nothing.
+    // ------------------------------------------------------------------
+
+    void MainWindow::OnShowEvidenceTimeline(IInspectable const&, RoutedEventArgs const&)
+    {
+        evidenceTimelineOpen_ = true;
+        EvidenceTimelineList().Children().Clear();
+        EvidenceTimelineStatusText().Text(L"");
+        EvidenceTimelineSummaryText().Text(L"");
+        EvidenceTimelinePanel().Visibility(Visibility::Visible);
+
+        // The menu flyout that invoked this closes after the handler returns and
+        // restores focus to its owning button, so focus is moved into the sheet on
+        // the next dispatcher turn. A weak reference keeps a closed window from
+        // being kept alive by the queued callback.
+        auto focusSheet = [weakThis = get_weak(), queue = DispatcherQueue()]()
+        {
+            queue.TryEnqueue([weakThis]()
+            {
+                if (auto self = weakThis.get())
+                    self->CloseEvidenceTimelineButton().Focus(FocusState::Programmatic);
+            });
+        };
+
+        if (activeProject_.empty())
+        {
+            // Supersede any load that could still be running for a previous binding.
+            ++evidenceTimelineGeneration_;
+            EvidenceTimelineStatusText().Text(
+                L"No project is bound, so there is no evidence chain to show.");
+            focusSheet();
+            return;
+        }
+        if (!storage_)
+        {
+            ++evidenceTimelineGeneration_;
+            EvidenceTimelineStatusText().Text(
+                L"The project store is unavailable, so evidence records cannot be read.");
+            focusSheet();
+            return;
+        }
+
+        EvidenceTimelineStatusText().Text(L"Loading authoritative evidence records...");
+        // Store reads run on the serial lane; only the resulting text touches XAML.
+        LoadEvidenceTimelineAsync(activeProject_, selectorGeneration_.load());
+        focusSheet();
+    }
+
+    void MainWindow::OnCloseEvidenceTimeline(IInspectable const&, RoutedEventArgs const&)
+    {
+        CloseEvidenceTimeline();
+    }
+
+    // Parameterless close so Escape and the Close button share one path and cannot
+    // diverge.
+    void MainWindow::CloseEvidenceTimeline()
+    {
+        evidenceTimelineOpen_ = false;
+        // A load still running for this sheet must not paint into it after it closed.
+        ++evidenceTimelineGeneration_;
+        EvidenceTimelinePanel().Visibility(Visibility::Collapsed);
+        // Focus returns to the stable opener: the menu item itself is gone with its
+        // closed flyout, so the owning menu button receives it.
+        MoreProjectActionsButton().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::CollapseEvidenceTimeline()
+    {
+        evidenceTimelineOpen_ = false;
+        ++evidenceTimelineGeneration_;
+        EvidenceTimelinePanel().Visibility(Visibility::Collapsed);
+        EvidenceTimelineList().Children().Clear();
+        EvidenceTimelineStatusText().Text(L"");
+        EvidenceTimelineSummaryText().Text(L"");
+    }
+
+    winrt::fire_and_forget MainWindow::LoadEvidenceTimelineAsync(std::string projectId, uint64_t gen)
+    {
+        auto keepAlive = get_strong();
+        auto ui = DispatcherQueue();
+        uint64_t const seq = ++evidenceTimelineGeneration_;
+
+        std::optional<mayasaba::ui::EvidenceTimelineView> projected;
+        std::string statusMessage;
+        std::string subjectLine;
+        std::vector<std::string> loadNotes;
+
+        try
+        {
+            co_await selectorQueue_.Background();
+
+            // The subject is the most recent task by recorded update time, with a
+            // deterministic tie-break. When no task exists the most recent work
+            // request (operation) is the subject instead, so an operation that
+            // never became a task is still inspectable rather than invisible.
+            auto const tasks = storage_->LoadTasks(projectId);
+            mayasaba::TaskRecord const* task = nullptr;
+            for (auto const& candidate : tasks)
+            {
+                if (task == nullptr ||
+                    candidate.updatedAtUtc > task->updatedAtUtc ||
+                    (candidate.updatedAtUtc == task->updatedAtUtc && candidate.taskId < task->taskId))
+                {
+                    task = &candidate;
+                }
+            }
+
+            std::vector<mayasaba::WorkRequestStorageRecord> requests;
+            mayasaba::WorkRequestStorageRecord const* operation = nullptr;
+            if (task == nullptr)
+            {
+                requests = storage_->ListWorkRequests(projectId);
+                for (auto const& candidate : requests)
+                {
+                    if (operation == nullptr ||
+                        candidate.updatedAtUtc > operation->updatedAtUtc ||
+                        (candidate.updatedAtUtc == operation->updatedAtUtc &&
+                         candidate.workRequestId < operation->workRequestId))
+                    {
+                        operation = &candidate;
+                    }
+                }
+            }
+
+            if (task == nullptr && operation == nullptr)
+            {
+                statusMessage =
+                    "No task or operation is recorded for this project, so there is no evidence chain to show.";
+            }
+            else
+            {
+                mayasaba::ui::EvidenceTimelineInputs in;
+                in.projectId = projectId;
+
+                std::optional<mayasaba::WorkRequestStorageRecord> workRequest;
+                if (task != nullptr)
+                {
+                    in.subjectId = task->taskId;
+                    in.task = task;
+                    subjectLine = "Subject: task " + task->taskId + ".";
+                    if (!task->workRequestId.empty())
+                        workRequest = storage_->GetWorkRequest(task->workRequestId);
+                }
+                else
+                {
+                    in.subjectId = operation->workRequestId;
+                    workRequest = *operation;
+                    subjectLine = "Subject: operation " + operation->workRequestId + ".";
+                }
+                if (workRequest) in.workRequest = &*workRequest;
+
+                // Lease: the task's recorded active lease first, otherwise its most
+                // recently updated lease.
+                std::vector<mayasaba::LeaseRecord> leases;
+                if (task != nullptr)
+                {
+                    leases = storage_->LoadLeases(projectId);
+                    mayasaba::LeaseRecord const* lease = nullptr;
+                    bool leaseIsActive = false;
+                    for (auto const& candidate : leases)
+                    {
+                        if (candidate.taskId != task->taskId) continue;
+                        bool const active =
+                            !task->activeLeaseId.empty() && candidate.leaseId == task->activeLeaseId;
+                        bool const better = lease == nullptr ||
+                            (active && !leaseIsActive) ||
+                            (active == leaseIsActive && candidate.updatedAtUtc > lease->updatedAtUtc);
+                        if (better)
+                        {
+                            lease = &candidate;
+                            leaseIsActive = active;
+                        }
+                    }
+                    in.lease = lease;
+                }
+
+                // Contribution: resolved by its exact recorded identity through the
+                // bounded history window, never by scanning for a similar message.
+                std::optional<mayasaba::Contribution> contribution;
+                if (workRequest)
+                {
+                    std::string const contributionId = workRequest->contributionId;
+                    if (!contributionId.empty())
+                    {
+                        auto const rowId = storage_->RowIdForSubmission(projectId, contributionId);
+                        if (!rowId)
+                        {
+                            loadNotes.push_back(
+                                "The work request names contribution " + contributionId +
+                                ", which is not present in this project's saved contribution history.");
+                        }
+                        else
+                        {
+                            mayasaba::ContributionsWindowQuery query;
+                            query.projectId = projectId;
+                            query.centerRowId = *rowId;
+                            query.beforeCount = 1;
+                            query.afterCount = 0;
+                            auto const page = storage_->ContributionsWindow(query);
+                            if (!page.errorMessage.empty())
+                                loadNotes.push_back(
+                                    "The linked contribution could not be read: " + page.errorMessage);
+                            for (auto const& item : page.items)
+                                if (item.submissionId == contributionId) contribution = item;
+                        }
+                    }
+                }
+                if (contribution) in.contribution = &*contribution;
+
+                // Decision: prefer one the work request names, then the most recent
+                // one that records this task among its affected tasks. A decision
+                // merely existing in the project is never attributed to the subject.
+                std::optional<mayasaba::DecisionStorageRecord> decision;
+                auto const decisions = storage_->ListDecisions(projectId);
+                mayasaba::DecisionStorageRecord const* chosenDecision = nullptr;
+                bool chosenViaWorkRequest = false;
+                for (auto const& candidate : decisions)
+                {
+                    bool const viaWorkRequest =
+                        workRequest && JsonArrayContainsId(workRequest->decisionIdsJson, candidate.decisionId);
+                    bool const viaTask =
+                        task != nullptr && JsonArrayContainsId(candidate.affectedTaskIdsJson, task->taskId);
+                    if (!viaWorkRequest && !viaTask) continue;
+                    bool const better = chosenDecision == nullptr ||
+                        (viaWorkRequest && !chosenViaWorkRequest) ||
+                        (viaWorkRequest == chosenViaWorkRequest &&
+                         candidate.createdAtUtc > chosenDecision->createdAtUtc);
+                    if (better)
+                    {
+                        chosenDecision = &candidate;
+                        chosenViaWorkRequest = viaWorkRequest;
+                    }
+                }
+                if (chosenDecision != nullptr) decision = *chosenDecision;
+                if (decision) in.decision = &*decision;
+
+                std::vector<mayasaba::ValidationVerdictStorageRecord> validations;
+                if (task != nullptr)
+                {
+                    validations = storage_->LoadValidationVerdicts(projectId, task->taskId);
+                    in.validations = &validations;
+                }
+
+                std::optional<mayasaba::PublicationJournalStorageRecord> publication;
+                if (task != nullptr)
+                {
+                    auto const journals = storage_->LoadPublicationJournals(projectId);
+                    for (auto const& candidate : journals)
+                    {
+                        if (candidate.taskId != task->taskId) continue;
+                        if (!publication || candidate.updatedAtUtc > publication->updatedAtUtc)
+                            publication = candidate;
+                    }
+                }
+                if (publication) in.publication = &*publication;
+
+                std::optional<mayasaba::DeliverySummaryStorageRecord> delivery;
+                if (task != nullptr)
+                {
+                    auto const deliveries = storage_->LoadDeliverySummaries(projectId, task->taskId);
+                    for (auto const& candidate : deliveries)
+                    {
+                        bool const matchesPublication =
+                            publication && candidate.publicationId == publication->publicationId;
+                        bool const keptMatchesPublication =
+                            delivery && publication && delivery->publicationId == publication->publicationId;
+                        if (!delivery ||
+                            (matchesPublication && !keptMatchesPublication) ||
+                            (matchesPublication == keptMatchesPublication &&
+                             candidate.createdAtUtc > delivery->createdAtUtc))
+                        {
+                            delivery = candidate;
+                        }
+                    }
+                }
+                if (delivery) in.delivery = &*delivery;
+
+                std::vector<mayasaba::EvidenceManifestStorageRecord> evidence;
+                if (task != nullptr)
+                {
+                    evidence = storage_->LoadEvidenceManifests(projectId, task->taskId);
+                    in.evidence = &evidence;
+                }
+
+                // A blocker is taken only from an owner record that says so. An
+                // absent record is not a blocker, and a blocker is never inferred
+                // from the projection's own missing rows.
+                if (task != nullptr && task->state == "BLOCKED")
+                {
+                    in.blockingOwner = "Task/DAG Engine";
+                    in.blockingReasonEn = task->lastErrorEn.empty()
+                        ? "Task " + task->taskId + " is BLOCKED without a recorded reason."
+                        : "Task " + task->taskId + " is BLOCKED: " + task->lastErrorEn;
+                }
+                else if (publication &&
+                         (publication->state == "COMMITTING" ||
+                          publication->state == "INTERRUPTED_UNKNOWN" ||
+                          publication->state == "CONFLICT_DETECTED"))
+                {
+                    in.blockingOwner = "Workspace Manager";
+                    in.blockingReasonEn =
+                        "Publication " + publication->publicationId + " is in state '" +
+                        publication->state + "'; its outcome is not established.";
+                }
+
+                projected = mayasaba::ui::ProjectEvidenceTimeline(in);
+            }
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            statusMessage = "Evidence records could not be read: " + winrt::to_string(e.message());
+        }
+        catch (std::exception const& e)
+        {
+            statusMessage = std::string{ "Evidence records could not be read: " } + e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        // A superseded load, a closed sheet, a window that is closing or a different
+        // bound project all discard this completion silently and truthfully.
+        if (windowClosed_ || !evidenceTimelineOpen_ || seq != evidenceTimelineGeneration_ ||
+            activeProject_ != projectId || selectorGeneration_.load() != gen)
+        {
+            co_return;
+        }
+
+        EvidenceTimelineList().Children().Clear();
+        if (!statusMessage.empty())
+        {
+            EvidenceTimelineStatusText().Text(Utf16(statusMessage));
+            EvidenceTimelineSummaryText().Text(L"");
+            co_return;
+        }
+        if (!projected.has_value())
+        {
+            // Defensive: every path above either sets a message or a projection.
+            EvidenceTimelineStatusText().Text(L"No evidence chain could be projected.");
+            EvidenceTimelineSummaryText().Text(L"");
+            co_return;
+        }
+
+        EvidenceTimelineStatusText().Text(Utf16(subjectLine));
+
+        std::wstring summary;
+        summary += Utf16(projected->summaryEn).c_str();
+        for (auto const& note : loadNotes)
+        {
+            summary += L" ";
+            summary += Utf16(note).c_str();
+        }
+        EvidenceTimelineSummaryText().Text(WideText(summary));
+
+        auto const style = [](wchar_t const* key)
+        {
+            return Application::Current().Resources().Lookup(winrt::box_value(key)).as<Style>();
+        };
+
+        for (auto const& step : projected->steps)
+        {
+            auto card = Border();
+            card.Style(style(L"MayasabaCardSurface"));
+            card.Padding(Thickness{ 12, 10, 12, 10 });
+            card.Margin(Thickness{ 0, 0, 0, 6 });
+            card.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            card.BorderBrush(step.state == "PRESENT"
+                ? Token(L"MayasabaBorderBrush")
+                : (step.state == "MISSING" ? Token(L"MayasabaAmberBrush") : Token(L"MayasabaDangerBrush")));
+
+            auto body = StackPanel();
+            body.Spacing(2);
+
+            auto title = TextBlock();
+            title.Style(style(L"MayasabaSectionText"));
+            title.TextWrapping(TextWrapping::Wrap);
+            std::wstring titleText = std::to_wstring(step.ordinal);
+            titleText += L". ";
+            titleText += Utf16(step.name).c_str();
+            titleText += L" · ";
+            titleText += Utf16(step.state).c_str();
+            title.Text(WideText(titleText));
+            body.Children().Append(title);
+
+            auto addLine = [&](std::wstring const& text, bool emphasize)
+            {
+                auto line = TextBlock();
+                line.Style(style(L"MayasabaMicroText"));
+                line.TextWrapping(TextWrapping::Wrap);
+                line.IsTextSelectionEnabled(true);
+                line.Text(WideText(text));
+                if (emphasize) line.Foreground(Token(L"MayasabaAmberBrush"));
+                body.Children().Append(line);
+            };
+
+            std::wstring identity = L"Owner: ";
+            identity += Utf16(step.owner).c_str();
+            identity += L" · Record: ";
+            identity += step.recordId.empty() ? L"(not recorded)" : Utf16(step.recordId).c_str();
+            identity += L" · Source-linked: ";
+            identity += step.sourceLinked ? L"yes" : L"no";
+            addLine(identity, false);
+
+            std::wstring detail = L"Detail: ";
+            detail += Utf16(step.detail).c_str();
+            addLine(detail, false);
+
+            addLine(L"Event time: " + (step.eventTimeUtc.empty()
+                ? std::wstring{ L"not recorded" }
+                : std::wstring{ Utf16(step.eventTimeUtc).c_str() }), false);
+            addLine(L"Observed time: " + (step.observedTimeUtc.empty()
+                ? std::wstring{ L"not recorded" }
+                : std::wstring{ Utf16(step.observedTimeUtc).c_str() }), false);
+            addLine(L"Commit time: " + (step.commitTimeUtc.empty()
+                ? std::wstring{ L"not recorded" }
+                : std::wstring{ Utf16(step.commitTimeUtc).c_str() }), false);
+
+            Automation::AutomationProperties::SetName(card, WideText(
+                titleText + L". " + identity + L". " + detail + L"."));
+
+            EvidenceTimelineList().Children().Append(card);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Recovery inspector (UXE-10)
+    //
+    // A temporary read-only sheet over the conversation. It reads the
+    // recovery-affecting records the owning services already hold, projects
+    // them through RecoveryInspectorProjection.h and lists one bounded row
+    // group per obligation. Opening it grants nothing and retries nothing.
+    // ------------------------------------------------------------------
+
+    void MainWindow::OnShowRecoveryInspector(IInspectable const&, RoutedEventArgs const&)
+    {
+        recoveryInspectorOpen_ = true;
+        RecoveryInspectorList().Children().Clear();
+        RecoveryInspectorStatusText().Text(L"");
+        RecoveryInspectorPanel().Visibility(Visibility::Visible);
+
+        auto focusSheet = [weakThis = get_weak(), queue = DispatcherQueue()]()
+        {
+            queue.TryEnqueue([weakThis]()
+            {
+                if (auto self = weakThis.get())
+                    self->CloseRecoveryInspectorButton().Focus(FocusState::Programmatic);
+            });
+        };
+
+        if (activeProject_.empty())
+        {
+            ++recoveryInspectorGeneration_;
+            RecoveryInspectorStatusText().Text(
+                L"No project is bound, so there are no project recovery records to show.");
+            focusSheet();
+            return;
+        }
+        if (!storage_)
+        {
+            ++recoveryInspectorGeneration_;
+            RecoveryInspectorStatusText().Text(
+                L"The project store is unavailable, so recovery records cannot be read.");
+            focusSheet();
+            return;
+        }
+
+        RecoveryInspectorStatusText().Text(L"Loading recovery records...");
+        LoadRecoveryInspectorAsync(activeProject_, selectorGeneration_.load());
+        focusSheet();
+    }
+
+    void MainWindow::OnCloseRecoveryInspector(IInspectable const&, RoutedEventArgs const&)
+    {
+        CloseRecoveryInspector();
+    }
+
+    // Parameterless close so Escape and the Close button share one path and cannot
+    // diverge.
+    void MainWindow::CloseRecoveryInspector()
+    {
+        recoveryInspectorOpen_ = false;
+        ++recoveryInspectorGeneration_;
+        RecoveryInspectorPanel().Visibility(Visibility::Collapsed);
+        MoreProjectActionsButton().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::CollapseRecoveryInspector()
+    {
+        recoveryInspectorOpen_ = false;
+        ++recoveryInspectorGeneration_;
+        RecoveryInspectorPanel().Visibility(Visibility::Collapsed);
+        RecoveryInspectorList().Children().Clear();
+        RecoveryInspectorStatusText().Text(L"");
+    }
+
+    winrt::fire_and_forget MainWindow::LoadRecoveryInspectorAsync(std::string projectId, uint64_t gen)
+    {
+        auto keepAlive = get_strong();
+        auto ui = DispatcherQueue();
+        uint64_t const seq = ++recoveryInspectorGeneration_;
+
+        std::optional<mayasaba::recovery::RecoveryView> projected;
+        std::string statusMessage;
+        std::string ownerError;
+
+        try
+        {
+            co_await selectorQueue_.Background();
+
+            mayasaba::recovery::RecoveryInputs inputs;
+            inputs.projectId = projectId;
+
+            // A directory operation record carries no project identity of its own.
+            // It is supplied unattributed rather than guessed into this project, so
+            // the projection counts and states it instead of showing it.
+            for (auto const& record : storage_->UnreconciledDirectoryOperations())
+                inputs.directoryOperations.push_back(mayasaba::recovery::AttributedDirectoryOperation{
+                    std::string{}, record });
+
+            inputs.cleanupJournal = storage_->CleanupJournal();
+            // No cleanup recovery outcomes are supplied: producing them means
+            // running RecoverInterruptedCleanups, which records observations.
+            // An inspector opened for reading must not mutate the store, so the
+            // projection is allowed to state that no outcome is in these records.
+
+            inputs.publicationJournals = storage_->LoadUnreconciledPublicationJournals(projectId);
+            inputs.tasks = storage_->LoadTasks(projectId);
+            inputs.leases = storage_->LoadLeases(projectId);
+
+            mayasaba::ActionCenterQuery query;
+            query.projectId = projectId;
+            query.pageSize = 50;
+            auto const actionCenter = storage_->QueryActionCenter(query);
+            inputs.actionCenterItems = actionCenter.items;
+            inputs.actionCenterComplete = actionCenter.isComplete;
+            inputs.actionCenterOwnerUnavailable = actionCenter.ownerUnavailable;
+            if (!actionCenter.errorMessage.empty()) ownerError = actionCenter.errorMessage;
+
+            // No clock reading is supplied: a recorded handoff deadline is then
+            // reported as recorded but not evaluated, never assumed unexpired.
+            inputs.nowActiveMs = 0;
+
+            projected = mayasaba::recovery::BuildRecoveryView(inputs);
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            statusMessage = "Recovery records could not be read: " + winrt::to_string(e.message());
+        }
+        catch (std::exception const& e)
+        {
+            statusMessage = std::string{ "Recovery records could not be read: " } + e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        if (windowClosed_ || !recoveryInspectorOpen_ || seq != recoveryInspectorGeneration_ ||
+            activeProject_ != projectId || selectorGeneration_.load() != gen)
+        {
+            co_return;
+        }
+
+        RecoveryInspectorList().Children().Clear();
+        if (!statusMessage.empty())
+        {
+            RecoveryInspectorStatusText().Text(Utf16(statusMessage));
+            co_return;
+        }
+        if (!projected.has_value())
+        {
+            RecoveryInspectorStatusText().Text(L"No recovery view could be projected.");
+            co_return;
+        }
+
+        std::wstring status = L"Recovery obligations recorded for this project: ";
+        status += std::to_wstring(projected->totalObligations);
+        status += L", showing ";
+        status += std::to_wstring(projected->obligations.size());
+        status += L".";
+        if (projected->truncated)
+        {
+            status += L" The list is truncated at the view's bound, so it is incomplete.";
+        }
+        status += projected->complete
+            ? L" Every supplied owner read completed."
+            : L" This view is INCOMPLETE: an owner read was unavailable or partial, so an empty list is not proof that the project is clear.";
+        if (!ownerError.empty())
+        {
+            status += L" Action Center read error: ";
+            status += Utf16(ownerError).c_str();
+        }
+        RecoveryInspectorStatusText().Text(WideText(status));
+
+        auto const style = [](wchar_t const* key)
+        {
+            return Application::Current().Resources().Lookup(winrt::box_value(key)).as<Style>();
+        };
+
+        // View notes come first, in fixed source order, so a filtered, truncated
+        // or incomplete view is stated before any row is read.
+        for (auto const& note : projected->notesEn)
+        {
+            auto noteLine = TextBlock();
+            noteLine.Style(style(L"MayasabaMicroText"));
+            noteLine.TextWrapping(TextWrapping::Wrap);
+            noteLine.Foreground(Token(L"MayasabaMutedBrush"));
+            noteLine.Text(Utf16("View note: " + note));
+            RecoveryInspectorList().Children().Append(noteLine);
+        }
+
+        for (auto const& obligation : projected->obligations)
+        {
+            auto card = Border();
+            card.Style(style(L"MayasabaCardSurface"));
+            card.Padding(Thickness{ 12, 10, 12, 10 });
+            card.Margin(Thickness{ 0, 0, 0, 6 });
+            card.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            card.BorderBrush(obligation.operationBlocked || obligation.outcomeUnknown
+                ? Token(L"MayasabaAmberBrush")
+                : Token(L"MayasabaBorderBrush"));
+
+            auto body = StackPanel();
+            body.Spacing(2);
+
+            auto title = TextBlock();
+            title.Style(style(L"MayasabaSectionText"));
+            title.TextWrapping(TextWrapping::Wrap);
+            std::wstring titleText = Utf16(mayasaba::recovery::RecoverySourceName(obligation.source)).c_str();
+            titleText += L": ";
+            titleText += obligation.operationId.empty()
+                ? L"(no operation identity)"
+                : Utf16(obligation.operationId).c_str();
+            title.Text(WideText(titleText));
+            body.Children().Append(title);
+
+            auto addLine = [&](std::wstring const& text, Microsoft::UI::Xaml::Media::Brush const& brush)
+            {
+                auto line = TextBlock();
+                line.Style(style(L"MayasabaMicroText"));
+                line.TextWrapping(TextWrapping::Wrap);
+                line.IsTextSelectionEnabled(true);
+                line.Text(WideText(text));
+                if (brush) line.Foreground(brush);
+                body.Children().Append(line);
+            };
+
+            std::wstring identity = L"Project: ";
+            identity += obligation.projectId.empty() ? L"(not recorded)" : Utf16(obligation.projectId).c_str();
+            identity += L" · Owner: ";
+            identity += obligation.sourceOwner.empty() ? L"(not recorded)" : Utf16(obligation.sourceOwner).c_str();
+            identity += L" · Record: ";
+            identity += obligation.sourceRecordId.empty() ? L"(not recorded)" : Utf16(obligation.sourceRecordId).c_str();
+            identity += L" · Version: ";
+            identity += obligation.sourceRecordVersion.empty()
+                ? L"(not recorded)"
+                : Utf16(obligation.sourceRecordVersion).c_str();
+            addLine(identity, nullptr);
+
+            addLine(L"Durable state: " + std::wstring{ Utf16(obligation.durableStateEn).c_str() }, nullptr);
+            addLine(L"Physical state: " + std::wstring{ Utf16(obligation.physicalStateEn).c_str() }, nullptr);
+            addLine(L"Uncertainty: " + std::wstring{ Utf16(obligation.uncertaintyReasonEn).c_str() },
+                Token(L"MayasabaAmberBrush"));
+
+            std::wstring flags = L"Outcome unknown: ";
+            flags += obligation.outcomeUnknown ? L"yes" : L"no";
+            flags += L" · Operation blocked: ";
+            flags += obligation.operationBlocked ? L"yes" : L"no";
+            flags += obligation.outcomeUnknown
+                ? L". UNKNOWN is an evidence status, not a success or a failure."
+                : L".";
+            if (obligation.outcomeUnknown || obligation.operationBlocked)
+                addLine(flags, Token(L"MayasabaAmberBrush"));
+            else
+                addLine(flags, nullptr);
+
+            if (obligation.evidence.empty())
+            {
+                addLine(L"Available evidence: none recorded for this row.", nullptr);
+            }
+            else
+            {
+                addLine(L"Available evidence:", nullptr);
+                for (auto const& item : obligation.evidence)
+                    addLine(L"  " + std::wstring{ Utf16(item.labelEn).c_str() } + L": " +
+                        std::wstring{ Utf16(item.valueEn).c_str() }, nullptr);
+            }
+
+            if (obligation.action.permitted)
+            {
+                std::wstring action = L"Permitted next action: ";
+                action += Utf16(obligation.action.labelEn).c_str();
+                if (!obligation.action.ownerCommand.empty())
+                {
+                    action += L" (owner command ";
+                    action += Utf16(obligation.action.ownerCommand).c_str();
+                    action += L")";
+                }
+                action += L". ";
+                action += Utf16(obligation.action.consequencesEn).c_str();
+                addLine(action, Token(L"MayasabaMintBrush"));
+            }
+            else
+            {
+                addLine(L"No action offered: " +
+                    std::wstring{ Utf16(obligation.action.refusalReasonEn).c_str() }, nullptr);
+            }
+
+            for (auto const& note : obligation.notesEn)
+                addLine(L"Note: " + std::wstring{ Utf16(note).c_str() }, nullptr);
+
+            Automation::AutomationProperties::SetName(card,
+                Utf16(mayasaba::recovery::AccessibleObligationText(obligation)));
+
+            RecoveryInspectorList().Children().Append(card);
+        }
     }
 
     // Builds the source-linked detail for every currently listed item from the existing

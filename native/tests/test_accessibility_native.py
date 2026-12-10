@@ -144,6 +144,9 @@ CRITERIA = (
     ("C7", "dpi_layout"),
     ("C8", "command_palette"),
     ("C9", "diff_inspector"),
+    ("C10", "evidence_timeline_sheet"),
+    ("C11", "recovery_inspector_sheet"),
+    ("C12", "composer_keyboard_mode"),
 )
 
 VK_TAB = 0x09
@@ -1948,6 +1951,171 @@ def check_diff_inspector(win, cid, reg):
 
 
 # ---------------------------------------------------------------------------
+# Menu-opened read-only sheets (C10 evidence timeline, C11 recovery inspector)
+# ---------------------------------------------------------------------------
+def check_menu_sheet(win, cid, reg, label, menu_item_aid, panel_aid, status_aid):
+    foreground_ok, foreground_detail = establish_foreground(win)
+    observations = {"foreground": foreground_detail, "label": label}
+    if not foreground_ok:
+        reg.set(cid, "BLOCKED",
+                f"could not establish the OS foreground window ({foreground_detail})", observations)
+        return
+
+    def visible(aid):
+        element = H.find_by_aid(win, aid)
+        return element is not None and safe_visible(element)
+
+    more = H.find_by_aid(win, "MoreProjectActionsButton")
+    if more is None:
+        reg.set(cid, "FAIL", f"{label}: the more-actions button was not found", observations)
+        return
+    invoke_control(more)
+
+    deadline = time.time() + 3.0
+    item = None
+    while time.time() < deadline:
+        item = H.find_by_aid(win, menu_item_aid)
+        if item is not None:
+            break
+        time.sleep(0.05)
+    if item is None:
+        reg.set(cid, "FAIL", f"{label}: the menu item did not appear in the flyout", observations)
+        return
+    invoke_control(item)
+
+    deadline = time.time() + 6.0
+    opened = False
+    while time.time() < deadline:
+        if visible(panel_aid):
+            opened = True
+            break
+        time.sleep(0.05)
+    observations["opened"] = opened
+    if not opened:
+        reg.set(cid, "FAIL", f"{label}: the sheet did not open within 6 s", observations)
+        return
+
+    status = text_by_aid(win, status_aid) or ""
+    observations["status_text"] = status
+
+    H.send_key_to_window(win.handle, H.VK_ESCAPE)
+    deadline = time.time() + 4.0
+    closed = False
+    while time.time() < deadline:
+        if not visible(panel_aid):
+            closed = True
+            break
+        time.sleep(0.05)
+    observations["closed_by_escape"] = closed
+
+    problems = []
+    if not status.strip():
+        problems.append("the status line is empty")
+    if not closed:
+        problems.append("Escape did not close the sheet")
+    if problems:
+        reg.set(cid, "FAIL", f"{label}: " + "; ".join(problems), observations)
+    else:
+        reg.set(cid, "PASS",
+                f"{label}: the sheet opened from the more-actions menu, reported a status, and closed with Escape",
+                observations)
+
+
+# ---------------------------------------------------------------------------
+# Composer keyboard mode (C12)
+# ---------------------------------------------------------------------------
+def check_composer_keyboard_mode(win, cid, reg):
+    foreground_ok, foreground_detail = establish_foreground(win)
+    observations = {"foreground": foreground_detail}
+    if not foreground_ok:
+        reg.set(cid, "BLOCKED",
+                f"could not establish the OS foreground window ({foreground_detail})", observations)
+        return
+
+    composer = H.find_by_aid(win, "ComposerBox")
+    toggle = H.find_by_aid(win, "ComposerShortcutHintButton")
+    observations["composer_found"] = composer is not None
+    observations["toggle_found"] = toggle is not None
+    if composer is None or toggle is None:
+        reg.set(cid, "FAIL", "the composer or its keyboard-mode control was not found", observations)
+        return
+
+    name_before = element_name(toggle)
+    observations["mode_before"] = name_before
+    enter_sends_before = "Enter sends" in name_before
+
+    # Work in the accessibility mode (Enter inserts a newline) without losing
+    # the user's own setting: toggle once if needed and restore in finally.
+    changed_mode = False
+    try:
+        if enter_sends_before:
+            invoke_control(toggle)
+            changed_mode = True
+            deadline = time.time() + 2.0
+            while time.time() < deadline and element_name(toggle) == name_before:
+                time.sleep(0.05)
+        name_accessibility = element_name(toggle)
+        observations["mode_in_use"] = name_accessibility
+
+        set_text_value(composer, "mode probe")
+        try:
+            composer.set_focus()
+        except Exception as exc:  # noqa: BLE001
+            observations["composer_focus_error"] = f"{type(exc).__name__}: {exc}"
+        text_before = element_value(composer)
+        observations["text_before"] = text_before
+
+        # Enter must insert a newline, not submit.
+        H.send_key_to_window(win.handle, VK_RETURN)
+        deadline = time.time() + 2.0
+        text_after_enter = text_before
+        while time.time() < deadline:
+            text_after_enter = element_value(composer)
+            if len(text_after_enter) > len(text_before):
+                break
+            time.sleep(0.05)
+        observations["text_after_enter"] = text_after_enter
+        enter_inserted_newline = len(text_after_enter) > len(text_before)
+
+        # Ctrl+Enter must send: the composer clears once the send is adopted.
+        send_ctrl_key(VK_RETURN)
+        deadline = time.time() + 8.0
+        text_after_ctrl_enter = text_after_enter
+        while time.time() < deadline:
+            text_after_ctrl_enter = element_value(composer)
+            if not text_after_ctrl_enter:
+                break
+            time.sleep(0.1)
+        observations["text_after_ctrl_enter"] = text_after_ctrl_enter
+        ctrl_enter_sent = not text_after_ctrl_enter
+    finally:
+        if changed_mode:
+            try:
+                invoke_control(toggle)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            set_text_value(composer, "")
+        except Exception:  # noqa: BLE001
+            pass
+
+    observations["mode_restored"] = element_name(toggle) == name_before
+    problems = []
+    if not enter_inserted_newline:
+        problems.append("Enter did not insert a newline in the accessibility mode")
+    if not ctrl_enter_sent:
+        problems.append("Ctrl+Enter did not send in the accessibility mode")
+    if not observations["mode_restored"]:
+        problems.append("the keyboard mode was not restored")
+    if problems:
+        reg.set(cid, "FAIL", "composer keyboard mode: " + "; ".join(problems), observations)
+    else:
+        reg.set(cid, "PASS",
+                "in the Ctrl+Enter mode Enter inserted a newline and Ctrl+Enter sent the draft; the mode was restored",
+                observations)
+
+
+# ---------------------------------------------------------------------------
 # Phase drivers
 # ---------------------------------------------------------------------------
 def run_guarded(reg, cid, function, *args, **kwargs):
@@ -2104,6 +2272,11 @@ def run_selector_and_chat_phase(args, ctx, reg):
         run_guarded(reg, "C7", check_dpi, win, "C7", reg)
         run_guarded(reg, "C8", check_command_palette, win, "C8", reg)
         run_guarded(reg, "C9", check_diff_inspector, win, "C9", reg)
+        run_guarded(reg, "C10", check_menu_sheet, win, "C10", reg, "Evidence timeline",
+                    "EvidenceTimelineMenuItem", "EvidenceTimelinePanel", "EvidenceTimelineStatusText")
+        run_guarded(reg, "C11", check_menu_sheet, win, "C11", reg, "Recovery inspector",
+                    "RecoveryInspectorMenuItem", "RecoveryInspectorPanel", "RecoveryInspectorStatusText")
+        run_guarded(reg, "C12", check_composer_keyboard_mode, win, "C12", reg)
     finally:
         stop_app(proc, "Main")
 

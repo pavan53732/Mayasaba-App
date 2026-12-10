@@ -659,6 +659,22 @@
                                                         Click="OnShowDiffInspector"
                                                         AutomationProperties.AutomationId="DiffInspectorMenuItem"
                                                         AutomationProperties.Name="Open diff inspector"/>
+                                        <!-- Evidence timeline (UXE-07) opens a temporary read-only
+                                             sheet over Chat: the seven-step progression projected
+                                             from authoritative owner records for one subject. It is
+                                             not a route, a page or a fourth screen. -->
+                                        <MenuFlyoutItem Text="Evidence timeline"
+                                                        Click="OnShowEvidenceTimeline"
+                                                        AutomationProperties.AutomationId="EvidenceTimelineMenuItem"
+                                                        AutomationProperties.Name="Show evidence timeline"/>
+                                        <!-- Recovery inspector (UXE-10) opens a temporary read-only
+                                             sheet over Chat listing recovery obligations and the next
+                                             action an owning record permits. It authorizes nothing,
+                                             retries nothing and mutates nothing. -->
+                                        <MenuFlyoutItem Text="Recovery inspector"
+                                                        Click="OnShowRecoveryInspector"
+                                                        AutomationProperties.AutomationId="RecoveryInspectorMenuItem"
+                                                        AutomationProperties.Name="Open recovery inspector"/>
                                         <!-- Export is a contextual action over the bound project's
                                              recorded evidence. It opens the native folder picker and
                                              writes one bundle; it is not a route, a page or a screen. -->
@@ -1091,10 +1107,16 @@
                                                 CornerRadius="11" Padding="12,7"
                                                 Click="OnAttachFiles"
                                                 AutomationProperties.HelpText="Attach up to 50 files (max 100 MiB each, 500 MiB aggregate)."/>
-                                        <TextBlock x:Name="ComposerShortcutHint"
-                                                   Text="Enter to send · Shift+Enter for newline"
-                                                   VerticalAlignment="Center" FontSize="11"
-                                                   Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                        <!-- The active keyboard mode is always announced here, and
+                                             toggling it never submits the draft. -->
+                                        <Button x:Name="ComposerShortcutHintButton"
+                                                Click="OnToggleComposerKeyboardMode"
+                                                VerticalAlignment="Center" FontSize="11"
+                                                Padding="6,3" CornerRadius="8"
+                                                Style="{StaticResource MayasabaQuietAction}"
+                                                Content="Enter to send · Shift+Enter for newline"
+                                                AutomationProperties.AutomationId="ComposerShortcutHintButton"
+                                                AutomationProperties.Name="Keyboard mode: Enter sends, Shift+Enter inserts a newline. Activate to switch to Ctrl+Enter sends."/>
                                     </StackPanel>
                                     <Button x:Name="SendButton" Grid.Column="1" Content="Send →"
                                             Style="{StaticResource MayasabaPrimaryAction}"
@@ -1386,6 +1408,133 @@
                         <StackPanel x:Name="DiffInspectorList" Spacing="8"
                                     AutomationProperties.AutomationId="DiffInspectorList"
                                     AutomationProperties.Name="Diff inspector rows"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Evidence timeline (UXE-07). A temporary dismissible read-only sheet over
+                 the conversation, reached from the Chat header's more-actions menu and
+                 closed with Escape or its own Close button. It projects one subject's
+                 recorded progression from authoritative owner records; it is not a page,
+                 a route or a fourth screen, and it narrates nothing from agent prose.
+                 The sheet's grid has exactly one star row: the step list. On a short
+                 window the header, status and summary keep their content height and the
+                 list shrinks and scrolls, so no control is pushed out of reach. -->
+            <Border x:Name="EvidenceTimelinePanel" Grid.Row="1"
+                    VerticalAlignment="Stretch" HorizontalAlignment="Center"
+                    MaxWidth="860" Margin="18,10,18,10"
+                    Visibility="Collapsed" Canvas.ZIndex="25"
+                    Style="{StaticResource MayasabaCardSurface}"
+                    Padding="16"
+                    BorderBrush="{ThemeResource MayasabaBrandBrush}" BorderThickness="1.5"
+                    AutomationProperties.AutomationId="EvidenceTimelinePanel"
+                    AutomationProperties.Name="Evidence timeline">
+                <Grid RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE81C;" FontFamily="Segoe Fluent Icons" FontSize="15"
+                                      Foreground="{ThemeResource MayasabaBrandBrush}"/>
+                            <TextBlock Text="Evidence timeline" Style="{StaticResource MayasabaSectionText}"
+                                       AutomationProperties.HeadingLevel="Level2"/>
+                        </StackPanel>
+                        <Button x:Name="CloseEvidenceTimelineButton" Grid.Column="1"
+                                Click="OnCloseEvidenceTimeline" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="CloseEvidenceTimelineButton"
+                                AutomationProperties.Name="Close evidence timeline (Escape)">
+                            <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="EvidenceTimelineStatusText" Grid.Row="1" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.AutomationId="EvidenceTimelineStatusText"
+                               AutomationProperties.Name="Evidence timeline status"/>
+                    <TextBlock x:Name="EvidenceTimelineSummaryText" Grid.Row="2" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.AutomationId="EvidenceTimelineSummaryText"
+                               AutomationProperties.Name="Evidence timeline summary"/>
+                    <ScrollViewer x:Name="EvidenceTimelineScroller" Grid.Row="3"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.AutomationId="EvidenceTimelineScroller"
+                                  AutomationProperties.Name="Evidence timeline steps">
+                        <StackPanel x:Name="EvidenceTimelineList" Spacing="10"
+                                    AutomationProperties.AutomationId="EvidenceTimelineList"
+                                    AutomationProperties.Name="Evidence timeline step rows"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Recovery inspector (UXE-10). A temporary dismissible read-only sheet over
+                 the conversation, reached from the Chat header's more-actions menu and
+                 closed with Escape or its own Close button. It lists one bounded row group
+                 per recovery obligation from records the owning services already hold; it
+                 issues no command and converts no UNKNOWN outcome into a retry. It is not
+                 a page, a route or a fourth screen.
+                 The sheet's grid has exactly one star row: the obligation list. On a short
+                 window the header and status keep their content height and the list
+                 shrinks and scrolls, so no control is pushed out of reach. -->
+            <Border x:Name="RecoveryInspectorPanel" Grid.Row="1"
+                    VerticalAlignment="Stretch" HorizontalAlignment="Center"
+                    MaxWidth="900" Margin="18,10,18,10"
+                    Visibility="Collapsed" Canvas.ZIndex="26"
+                    Style="{StaticResource MayasabaCardSurface}"
+                    Padding="16"
+                    BorderBrush="{ThemeResource MayasabaBrandBrush}" BorderThickness="1.5"
+                    AutomationProperties.AutomationId="RecoveryInspectorPanel"
+                    AutomationProperties.Name="Recovery inspector">
+                <Grid RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE777;" FontFamily="Segoe Fluent Icons" FontSize="15"
+                                      Foreground="{ThemeResource MayasabaBrandBrush}"/>
+                            <TextBlock Text="Recovery inspector" Style="{StaticResource MayasabaSectionText}"
+                                       AutomationProperties.HeadingLevel="Level2"/>
+                        </StackPanel>
+                        <Button x:Name="CloseRecoveryInspectorButton" Grid.Column="1"
+                                Click="OnCloseRecoveryInspector" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="CloseRecoveryInspectorButton"
+                                AutomationProperties.Name="Close recovery inspector (Escape)">
+                            <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="RecoveryInspectorStatusText" Grid.Row="1" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.AutomationId="RecoveryInspectorStatusText"
+                               AutomationProperties.Name="Recovery inspector status"/>
+                    <ScrollViewer x:Name="RecoveryInspectorScroller" Grid.Row="2"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.AutomationId="RecoveryInspectorScroller"
+                                  AutomationProperties.Name="Recovery inspector obligations">
+                        <StackPanel x:Name="RecoveryInspectorList" Spacing="10"
+                                    AutomationProperties.AutomationId="RecoveryInspectorList"
+                                    AutomationProperties.Name="Recovery inspector obligation rows"/>
                     </ScrollViewer>
                 </Grid>
             </Border>
