@@ -750,6 +750,114 @@ namespace
         EXPECT(corruptCheck.status == VerificationStatus::SizeMismatch ||
                corruptCheck.status == VerificationStatus::DigestMismatch);
     }
+
+    // ------------------------------------------------------------------
+    // Test (f): UXE-03 capture happens at the authorized publication
+    //           boundary, before staging cleanup, with exact bytes
+    // ------------------------------------------------------------------
+    void TestDiffCaptureBeforeStagingCleanup()
+    {
+        TempDirGuard sandbox("diff_capture");
+        fs::path canonical = sandbox.root / "canonical";
+        fs::path staged = sandbox.root / "staged";
+        fs::path journals = sandbox.root / "journals";
+        fs::create_directories(canonical);
+        fs::create_directories(staged);
+        fs::create_directories(journals);
+
+        std::string const projId = NewUuid();
+        std::string const taskId = NewUuid();
+        std::string const attemptId = NewUuid();
+
+        std::string const baselineText = "The summary is ready.\nIt has two lines.\n";
+        std::string const proposedText = "The summary is ready.\nIt has two lines.\nA third line was added.\n";
+        WriteTextFile(canonical / "sample.txt", baselineText);
+        auto baseline = PublicationJournal::CaptureBaseline(projId, taskId, canonical, { "sample.txt" });
+        WriteTextFile(staged / "sample.txt", proposedText);
+
+        CollectionRequest creq;
+        creq.projectId = projId;
+        creq.taskId = taskId;
+        creq.attemptId = attemptId;
+        creq.fencingVersion = 1;
+        creq.workspaceRoot = staged;
+        creq.relativePaths = { "sample.txt" };
+        EvidenceManifest manifest = EvidenceEngine::CollectManifest(creq);
+
+        ValidationCriterion crit;
+        crit.criterionId = "CRIT-CAPTURE";
+        crit.oracleClass = OracleClass::DocumentStructure;
+        crit.applicableWorkKind = WorkKind::DocumentReport;
+        crit.targetRelativePaths = { "sample.txt" };
+        DocumentOracleSpec docSpec;
+        docSpec.requireEnglishOnly = true;
+        crit.documentSpec = docSpec;
+
+        AcceptanceEvidenceMatrix matrix = ValidationRepairEngine::EvaluateMatrix(
+            projId, taskId, attemptId, WorkKind::DocumentReport, staged, manifest, { crit });
+        EXPECT(matrix.allBlockingPassed());
+
+        std::string capturedBaseline;
+        std::string capturedProposed;
+        bool stagingExistedAtCapture = false;
+        bool canonicalUnchangedAtCapture = false;
+        int hookCalls = 0;
+
+        PublicationRequest pubReq;
+        pubReq.projectId = projId;
+        pubReq.taskId = taskId;
+        pubReq.attemptId = attemptId;
+        pubReq.fencingVersion = 1;
+        pubReq.canonicalRoot = canonical;
+        pubReq.stagedRoot = staged;
+        pubReq.journalRoot = journals;
+        pubReq.baseline = baseline;
+        pubReq.candidateRelativePaths = { "sample.txt" };
+        pubReq.validationMatrix = matrix;
+        pubReq.diffCapture = [&](DiffCaptureBoundary const& boundary) -> std::string
+        {
+            ++hookCalls;
+            // The staging tree has not been cleaned up yet, and the canonical
+            // baseline has not been overwritten yet.
+            stagingExistedAtCapture = fs::exists(staged / "sample.txt");
+            canonicalUnchangedAtCapture = ReadTextFile(canonical / "sample.txt") == baselineText;
+            EXPECT(boundary.files.size() == 1);
+            EXPECT(boundary.files[0].relativePath == "sample.txt");
+            if (boundary.files[0].baselineBytes) capturedBaseline = *boundary.files[0].baselineBytes;
+            if (boundary.files[0].proposedBytes) capturedProposed = *boundary.files[0].proposedBytes;
+            return {};
+        };
+
+        PublicationResult pub = PublicationJournal::PublishWithJournal(pubReq);
+        EXPECT(pub.published());
+        EXPECT(pub.diffCaptureDiagnosticEn.empty());
+        EXPECT(hookCalls == 1);
+        EXPECT(stagingExistedAtCapture);
+        EXPECT(canonicalUnchangedAtCapture);
+        EXPECT(capturedBaseline == baselineText);
+        EXPECT(capturedProposed == proposedText);
+
+        // Staging cleanup happens afterwards; the captured bytes do not depend
+        // on it and are not re-read from the workspace.
+        fs::remove_all(staged);
+        EXPECT(!fs::exists(staged));
+        EXPECT(capturedBaseline == baselineText);
+        EXPECT(capturedProposed == proposedText);
+
+        // A hook that reports a refusal is recorded and never changes the
+        // publication decision.
+        WriteTextFile(staged / "sample.txt", proposedText);
+        PublicationRequest second = pubReq;
+        second.publicationId = NewUuid();
+        second.baseline = PublicationJournal::CaptureBaseline(projId, taskId, canonical, { "sample.txt" });
+        second.diffCapture = [](DiffCaptureBoundary const&) -> std::string
+        {
+            return "Capture was intentionally skipped by the test.";
+        };
+        PublicationResult refusedHook = PublicationJournal::PublishWithJournal(second);
+        EXPECT(refusedHook.published());
+        EXPECT(refusedHook.diffCaptureDiagnosticEn == "Capture was intentionally skipped by the test.");
+    }
 }
 
 int main()
@@ -760,6 +868,7 @@ int main()
     Run("M5-C", "Concurrent user edit triggers ConflictDetected and preserves both files", TestConcurrentUserEditConflictPreservation);
     Run("M5-D", "Injected mid-publication interrupt recovers cleanly via rollback and resume", TestMidPublicationInterruptAndRecovery);
     Run("M5-E", "Successful publication verifies post-publication SHA-256 bytes and emits DeliverySummary", TestVerifiedPublicationAndDeliveryCard);
+    Run("M5-F", "Diff capture happens at the publication boundary before staging cleanup", TestDiffCaptureBeforeStagingCleanup);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

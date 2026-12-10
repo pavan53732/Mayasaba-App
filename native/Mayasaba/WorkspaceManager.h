@@ -15,9 +15,11 @@
 #include "PolicyEngine.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mayasaba::workspace
@@ -96,6 +98,8 @@ namespace mayasaba::workspace
         policy::ErrorCode errorCode{ policy::ErrorCode::None };
         std::string messageEn;
         std::vector<PublicationJournalEntry> entries;
+        // What the UXE-03 capture hook reported. Never a publication verdict.
+        std::string diffCaptureDiagnosticEn;
     };
 
     struct WorkspaceRecord
@@ -175,6 +179,21 @@ namespace mayasaba::workspace
 
         bool CleanupStagingWorkspace(std::string const& workspaceId, std::string& outErrorEn);
 
+        // UXE-03 capture hook. Invoked at the authorized publication boundary,
+        // after the staging diff is verified and before any canonical file is
+        // mutated, so the exact baseline (canonical) and proposed (staging)
+        // bytes are still readable. It returns a diagnostic (empty on success)
+        // and never changes the publication decision.
+        using DiffCaptureHook = std::function<std::string(WorkspaceRecord const&, StagingDiffReport const&)>;
+        void SetDiffCaptureHook(DiffCaptureHook hook) { diffCaptureHook_ = std::move(hook); }
+
+        // UXE-03 pre-cleanup guard. Invoked immediately before a staging
+        // workspace would be removed. A non-empty refusal keeps the staging
+        // workspace intact, so content that has not been captured yet cannot be
+        // destroyed by cleanup.
+        using StagingCleanupGuard = std::function<std::string(WorkspaceRecord const&)>;
+        void SetStagingCleanupGuard(StagingCleanupGuard guard) { stagingCleanupGuard_ = std::move(guard); }
+
     private:
         struct ProjectBinding
         {
@@ -185,5 +204,7 @@ namespace mayasaba::workspace
 
         std::map<std::string, ProjectBinding> bindings_;
         std::map<std::string, WorkspaceRecord> workspaces_;
+        DiffCaptureHook diffCaptureHook_;
+        StagingCleanupGuard stagingCleanupGuard_;
     };
 }

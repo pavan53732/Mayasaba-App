@@ -54,6 +54,12 @@ namespace winrt::Mayasaba::implementation
         void OnCloseProject(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnReopen(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnDiagnostics(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // UXE-12 project evidence export. A contextual action from the header's
+        // more-actions menu, not a route: it asks for a destination folder with the
+        // native picker, loads the project's owner records on the serial store lane,
+        // assembles the bundle there and writes it without replacing an existing file.
+        void OnExportProjectEvidence(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        winrt::fire_and_forget ExportProjectEvidenceAsync(std::string projectId, uint64_t gen);
         void OnExit(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnFolderKeyDown(IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
         void OnToggleCreateFolder(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -510,6 +516,10 @@ namespace winrt::Mayasaba::implementation
         // completion that lands afterwards paints nothing.
         bool councilComparisonOpen_{false};
         uint64_t councilComparisonGeneration_{0};
+        // Evidence export generation. Incremented when an export starts, so a
+        // completion that lands after a newer export, a project change or a closing
+        // window is discarded: it neither writes nor paints.
+        std::atomic_uint64_t evidenceExportGeneration_{0};
 
         // Drop handling guard and production ingestion coordinator
         // Guards retrieval only (GetStorageItemsAsync). The ingestion reservation that

@@ -651,4 +651,12 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A flyout restores focus to its opener after a click handler runs.** A handler that wants focus in the surface it opens must move it on the next dispatcher turn, and a detail sheet must be collapsed whenever the bound project changes so it can never describe another project's records.
 - **The provider enforces a concurrent-request limit for subagents.** Launching four at once produced a 429 that killed one before it started; resume the failed agent once a slot frees instead of relaunching it into the same limit.
 
+### 17.20 Durable rules from the diff-content and export work (2026-12-10)
+
+- **A managed-storage path can exceed MAX_PATH even when the final path fits.** A temporary sibling name (`<hash>.dcz.tmp-<operation>`) pushed a path to 283 characters; `CreateFileW` then failed with `ERROR_PATH_NOT_FOUND`, which reads exactly like a missing directory. Use the `\\?\` long-path form for every file operation in managed storage, and normalize separators first (`make_preferred`) because the prefix disables normalization and refuses a path containing `/`.
+- **A directory restriction must verify the current user can still access what it just restricted.** After setting a protected DACL, probe the directory with the access the writer needs; a self-lockout is a defect to report immediately, not a later mysterious write failure.
+- **In a C++20 coroutine, `return;` is a non-conforming extension (`C3773`); use `co_return;`.** A coroutine body can be hundreds of lines long, so check every early exit in it.
+- **The English-only gate is a word list, so test prose must use ordinary recognized English.** "beta" was refused as unrecognized, failing a test for a reason unrelated to what it tested.
+- **Fix the first failing assertion before reading later ones.** Earlier failures can change the state that later cases depend on, and a crash in a later case says nothing until the earlier ones pass.
+
 

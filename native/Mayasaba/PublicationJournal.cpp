@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -636,6 +637,16 @@ namespace mayasaba::publication
             }
         }
 
+        std::optional<std::string> ReadExactFile(fs::path const& path)
+        {
+            std::ifstream f(path, std::ios::binary);
+            if (!f.is_open()) return std::nullopt;
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            if (f.bad()) return std::nullopt;
+            return ss.str();
+        }
+
         DeliverySummary BuildDeliverySummary(PublicationResult const& pub,
                                              validation::AcceptanceEvidenceMatrix const* matrix)
         {
@@ -1098,6 +1109,70 @@ namespace mayasaba::publication
             return finalize(PublicationDisposition::InterruptedUnknown,
                             "Failed to persist INTEGRATION_VERIFIED journal state: " + saveErr);
         }
+
+        // UXE-03 capture boundary: the publication is authorized (validation
+        // passed, no concurrent edit) and nothing in the canonical root has been
+        // mutated yet, so this is the last point where the exact baseline and
+        // proposed bytes both exist. A hook failure is recorded and never
+        // changes the publication decision.
+        if (request.diffCapture)
+        {
+            DiffCaptureBoundary boundary;
+            boundary.publicationId = journal.publicationId;
+            boundary.projectId = request.projectId;
+            boundary.taskId = request.taskId;
+            boundary.attemptId = request.attemptId;
+            boundary.fencingVersion = request.fencingVersion;
+            boundary.canonicalRoot = request.canonicalRoot;
+            boundary.stagedRoot = request.stagedRoot;
+
+            for (auto const& entry : journal.files)
+            {
+                DiffCaptureFile file;
+                file.relativePath = entry.relativePath;
+                file.baselineSha256 = entry.baselineSha256;
+                file.proposedSha256 = entry.candidateSha256;
+                file.baselineIdentity = entry.baselineIdentity;
+                file.baselineByteSize = entry.baselineByteSize;
+                file.proposedByteSize = entry.candidateByteSize;
+
+                if (entry.baselineExisted)
+                {
+                    // Only bytes that still match the recorded baseline digest are
+                    // offered; a mismatch means the baseline moved and the caller
+                    // must not be handed different content under the old hash.
+                    auto bytes = ReadExactFile(request.canonicalRoot / evidence::Utf8ToPath(entry.relativePath));
+                    if (bytes && (entry.baselineSha256.empty() ||
+                                  mayasaba::Sha256Hex(*bytes).value_or(std::string{}) == entry.baselineSha256))
+                    {
+                        file.baselineBytes = std::move(*bytes);
+                    }
+                }
+                {
+                    auto bytes = ReadExactFile(request.stagedRoot / evidence::Utf8ToPath(entry.relativePath));
+                    if (bytes && (entry.candidateSha256.empty() ||
+                                  mayasaba::Sha256Hex(*bytes).value_or(std::string{}) == entry.candidateSha256))
+                    {
+                        file.proposedBytes = std::move(*bytes);
+                    }
+                }
+                boundary.files.push_back(std::move(file));
+            }
+
+            try
+            {
+                res.diffCaptureDiagnosticEn = request.diffCapture(boundary);
+            }
+            catch (std::exception const& ex)
+            {
+                res.diffCaptureDiagnosticEn = std::string("Diff capture did not complete: ") + ex.what();
+            }
+            catch (...)
+            {
+                res.diffCaptureDiagnosticEn = "Diff capture did not complete: an unknown failure occurred.";
+            }
+        }
+
         if (request.faultInjection == FaultInjectionPoint::AfterIntegrationVerified)
         {
             return finalize(PublicationDisposition::InterruptedUnknown,

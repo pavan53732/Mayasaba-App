@@ -7789,3 +7789,48 @@ All runs used isolated store copies or private temporary directories; the produc
 - UXE-08 has no research engine or research records in native code; only citation-bearing evidence exists.
 - UXE-07, UXE-10 and UXE-12 have no UI wiring yet; UXE-06 has no dependency-gated execution in the workflow (the workflow still marks the first task READY without consulting the Task/DAG Engine).
 - Live three-CLI evidence is unavailable on this machine (D-11 tie / missing pin); the signed MSI lifecycle and I8 release matrix remain external.
+
+## 43. UXE-03 durable diff content and UXE-12 export UI (2026-12-10)
+
+Artifact identity for this section:
+
+- `Mayasaba.exe` SHA-256 `5874CE7FE3CDB06F746493937754AECFFE572140331C3C65E2DB8D4156CBEB8A`
+- `MainWindow.xbf` SHA-256 `D0F2CBE835C755F025D5C7795401A8BBE3E896A9973E0A9332B9AFF7664513A8`
+- Source commit: the commit this section is published with. The harness records `git rev-parse HEAD`, which is the last commit, not the working tree; rely on the executable and XBF hashes.
+
+All runs used isolated store copies or private temporary directories; the production store was not opened.
+
+### 43.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `diff_content_tests.exe` (new) | exit 0, `DC-A`..`DC-M` 13/13: capture with verified read, within-project dedup, hash verification and integrity failure, three policies with unknown-policy refusal, per-file/publication/project limits, sensitive and binary exclusion, project isolation and reclamation, protected content under pressure, idempotent re-capture, crash recovery of a pending capture, historical migration, exact-hash fallback, cross-project reference ownership |
+| `validation_pub_tests.exe` | exit 0, 6/6 including new `M5-F` (capture at the publication boundary sees intact staging and an unchanged baseline, and captured bytes survive staging cleanup) |
+| All 27 `native/tests` projects | build exit 0 |
+| Every native test executable (23) | exit 0 |
+| `validate_contract_registry.py` / `test_harness_oracles.py` | 124 checks PASS / 0 failures |
+| `test_accessibility_native.py` | **12 PASS, 2 INCONCLUSIVE, 0 FAIL** (C8 command palette PASS) |
+| `test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed by the window) |
+
+### 43.2 Product corrections in this section
+
+1. **Managed-storage paths exceeded MAX_PATH.** The temporary sibling of a managed blob (`<hash>.dcz.tmp-<operation>`) produced a 283-character path, and `CreateFileW` refused it with `ERROR_PATH_NOT_FOUND` even though the parent existed. Every file operation in `DiffContentStore` now uses the `\\?\` long-path form, and `LongPath` normalizes separators first because the prefix disables normalization (a mixed `\`/`/` path was refused).
+2. **The directory restriction could not prove it had not locked out its own user.** After applying the protected DACL the code now opens the directory with the access the writer needs and fails closed with the Win32 code if that fails.
+3. **The blob writer reported a mapped `errno` instead of the Win32 cause.** It now uses `CreateFileW`/`WriteFile` and reports the real Win32 error, deletes a partially written file, and handles long paths.
+
+### 43.3 Oracle corrections (test code only)
+
+- `M5-F` used the words "alpha/beta/gamma"; the product's English-only gate refused "beta" as unrecognized. The test now uses ordinary English prose so it measures capture, not the language gate.
+- `diff_content_tests` was written before the long-path defect was known; once the product was corrected it passes unchanged.
+
+### 43.4 Implemented
+
+- **UXE-03 content layer:** `DiffContentStore` captures exact baseline/proposed bytes at the authorized proposal/publication boundary before staging cleanup, verifies supplied digests, stores project-scoped immutable content-addressed blobs (LZNT1 compressed when smaller, DPAPI user-scoped encryption) with within-project dedup, enforces per-file/publication/project/global limits and three project policies, excludes sensitive and binary paths, binds references to publication/task/attempt/CLI/revision/hash/size/retention, reads only after re-verifying the digest, supports exact-hash fallback, migrates historical hash-only publications as metadata-only, and reclaims only through the existing cleanup journal while protecting content needed by pending approvals, active publications, unresolved recovery or current acceptance evidence. `Storage` owns the SQLite authority and every mutation follows the section 11 protocol.
+- **UXE-12 UI:** the "Export project evidence..." more-actions entry opens the native folder picker, loads owner records on the serial background lane, assembles and writes the bundle atomically without overwriting an existing file, and reports the written path, per-section completeness and an explicit not-certified statement when applicable. A superseded completion neither writes nor paints.
+
+### 43.5 Remaining limitations
+
+- UXE-03 has no UI (diff inspector sheet) yet; UXE-07/UXE-10 projections have no UI wiring.
+- UXE-08 has no research engine or research records in native code.
+- Dependency-gated execution in the workflow is not yet enabled (dependencies are materialized, but the workflow still marks the first task READY without consulting the Task/DAG Engine).
+- Live three-CLI evidence is unavailable on this machine (D-11 tie / missing pin); the signed MSI lifecycle and I8 release matrix remain external.

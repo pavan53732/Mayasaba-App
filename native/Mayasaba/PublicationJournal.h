@@ -23,6 +23,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -198,6 +200,37 @@ namespace mayasaba::publication
         std::string detailsJson; // Canonical mayasaba-jcs-1 inspectable payload
     };
 
+    // UXE-03 capture boundary. One entry per candidate file, carrying the exact
+    // bytes the publication was authorized against.
+    struct DiffCaptureFile
+    {
+        std::string relativePath;
+        std::optional<std::string> baselineBytes; // absent when the file did not exist
+        std::optional<std::string> proposedBytes;
+        std::string baselineSha256;
+        std::string proposedSha256;
+        std::string baselineIdentity;
+        std::uint64_t baselineByteSize{ 0 };
+        std::uint64_t proposedByteSize{ 0 };
+    };
+
+    struct DiffCaptureBoundary
+    {
+        std::string publicationId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::string cliId; // empty: the controller owns the publication boundary
+        std::uint64_t fencingVersion{ 0 };
+        std::filesystem::path canonicalRoot;
+        std::filesystem::path stagedRoot;
+        std::vector<DiffCaptureFile> files;
+    };
+
+    // Returns a diagnostic (empty on success). Throwing is caught by the
+    // publication path and recorded the same way.
+    using DiffCaptureHook = std::function<std::string(DiffCaptureBoundary const&)>;
+
     struct PublicationRequest
     {
         std::string publicationId; // Auto-assigned UUID if empty
@@ -213,6 +246,15 @@ namespace mayasaba::publication
         validation::AcceptanceEvidenceMatrix validationMatrix;
         bool strictMtimeCheck{ false };
         FaultInjectionPoint faultInjection{ FaultInjectionPoint::None };
+
+        // UXE-03 capture boundary. Invoked once after concurrent-edit detection
+        // succeeds and before any canonical file is mutated (and therefore
+        // before a staging workspace could be cleaned up). It receives the exact
+        // baseline bytes still present in the canonical root and the exact
+        // proposed bytes in the staging root, both re-verified against their
+        // recorded digests. The hook is read-only with respect to publication:
+        // its diagnostic is recorded but never changes the publication decision.
+        DiffCaptureHook diffCapture;
     };
 
     struct PublicationResult
@@ -222,6 +264,9 @@ namespace mayasaba::publication
         std::vector<FileConflict> conflicts;
         DeliverySummary deliverySummary;
         std::string diagnosticEn;
+        // What the UXE-03 capture hook reported. Empty when no hook was supplied
+        // or when it completed silently; never a publication verdict.
+        std::string diffCaptureDiagnosticEn;
 
         bool published() const noexcept { return disposition == PublicationDisposition::Published; }
     };

@@ -651,6 +651,13 @@
                                                         Click="OnShowCouncilComparison"
                                                         AutomationProperties.AutomationId="CouncilComparisonMenuItem"
                                                         AutomationProperties.Name="Show council comparison"/>
+                                        <!-- Export is a contextual action over the bound project's
+                                             recorded evidence. It opens the native folder picker and
+                                             writes one bundle; it is not a route, a page or a screen. -->
+                                        <MenuFlyoutItem Text="Export project evidence..."
+                                                        Click="OnExportProjectEvidence"
+                                                        AutomationProperties.AutomationId="ExportProjectEvidenceMenuItem"
+                                                        AutomationProperties.Name="Export project evidence"/>
                                         <MenuFlyoutItem Text="CLI diagnostics" Click="OnDiagnostics"/>
                                         <MenuFlyoutItem Text="Close Project" Click="OnCloseProject"/>
                                     </MenuFlyout>

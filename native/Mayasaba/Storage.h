@@ -1724,6 +1724,122 @@ namespace mayasaba
                                                                std::filesystem::path const& restoreTargetPath);
         static int SchemaVersion() noexcept { return 7; }
 
+        // ------------------------------------------------------------------
+        // UXE-03 durable diff-content metadata and references.
+        //
+        // DiffContentStore owns the content bytes as managed blobs. These rows are
+        // the SQLite authority for what a publication captured and where its
+        // verified bytes live; they are not a second workspace or publication
+        // authority. A reference is immutable: re-capturing the same
+        // (publication, path, role) with different content is a conflict, never a
+        // silent overwrite. Nothing here authorizes, publishes or reverts a
+        // workspace file.
+        // ------------------------------------------------------------------
+        struct DiffContentBlobRecord
+        {
+            std::string projectId;
+            std::string contentHash;   // lowercase hex SHA-256 of the plaintext
+            std::string storedPath;    // managed blob (compressed and DPAPI-encrypted)
+            std::uint64_t plaintextSize{0};
+            std::uint64_t storedSize{0};
+            std::string compression{"NONE"};
+            std::string encryption{"DPAPI_USER"};
+            std::string createdAtUtc;
+            std::string lastVerifiedAtUtc;
+        };
+
+        struct DiffContentReferenceRecord
+        {
+            std::string refId;
+            std::string publicationId;
+            std::string projectId;
+            std::string taskId;
+            std::string attemptId;
+            std::string cliId;         // originating CLI; empty when the controller captured
+            std::string relativePath;  // canonical project-relative path
+            std::string fileIdentity;  // Win32 volume serial + file index observed at capture
+            std::string revision;      // revision identity recorded by the capture boundary
+            std::string role;          // BASELINE or PROPOSED
+            std::string contentHash;
+            std::uint64_t contentSize{0};
+            std::string retentionClass; // DURABLE, TEMPORARY or METADATA_ONLY
+            std::string state;          // AVAILABLE, TEMPORARY, METADATA_ONLY, MISSING, ...
+            std::string limitationEn;
+            std::string expiresAtUtc;   // empty means no expiry
+            bool protectedContent{false};
+            std::string createdAtUtc;
+            std::string updatedAtUtc;
+        };
+
+        struct DiffContentCaptureRecord
+        {
+            std::string operationId;
+            std::string publicationId;
+            std::string projectId;
+            std::string state;    // PENDING, COMMITTED, FAILED or UNKNOWN
+            std::string reasonEn;
+            std::string createdAtUtc;
+            std::string updatedAtUtc;
+        };
+
+        // A diff-content identity is immutable. This is thrown when an existing
+        // operation or reference identity conflicts with the request, so a
+        // caller can tell a deterministic refusal (a retry cannot succeed
+        // unchanged) from a transient store failure (a retry can).
+        struct DiffContentConflict : std::runtime_error
+        {
+            using std::runtime_error::runtime_error;
+        };
+
+        void SetDiffContentPolicy(std::string const& projectId, std::string const& policy);
+        std::string DiffContentPolicy(std::string const& projectId);
+
+        // Records the intent to capture one publication before any blob is written.
+        // Idempotent: a second call with the same operation identity returns the
+        // recorded row unchanged, so a retry cannot create a second capture.
+        DiffContentCaptureRecord BeginDiffContentCapture(std::string const& operationId,
+                                                          std::string const& publicationId,
+                                                          std::string const& projectId);
+        // Commits blobs and immutable references together. A reference identity
+        // that already exists with different content refuses the whole commit.
+        void CommitDiffContentCapture(std::string const& operationId,
+                                      std::vector<DiffContentBlobRecord> const& blobs,
+                                      std::vector<DiffContentReferenceRecord> const& references);
+        void FailDiffContentCapture(std::string const& operationId, std::string const& reasonEn);
+        std::optional<DiffContentCaptureRecord> GetDiffContentCapture(std::string const& operationId);
+
+        std::optional<DiffContentBlobRecord> GetDiffContentBlob(std::string const& projectId,
+                                                               std::string const& contentHash);
+        std::vector<DiffContentBlobRecord> LoadDiffContentBlobs(std::string const& projectId);
+        std::optional<DiffContentReferenceRecord> GetDiffContentReference(std::string const& refId);
+        std::vector<DiffContentReferenceRecord> LoadDiffContentReferences(std::string const& projectId,
+                                                                          std::string const& publicationId = "");
+        void UpdateDiffContentReferenceState(std::string const& refId, std::string const& state,
+                                             std::string const& limitationEn);
+        void SetDiffContentReferenceProtection(std::string const& refId, bool protectedContent);
+        void MarkDiffContentBlobVerified(std::string const& projectId, std::string const& contentHash,
+                                         std::string const& atUtc);
+        std::uint64_t DiffContentProjectBytes(std::string const& projectId);
+        std::uint64_t DiffContentGlobalBytes();
+        int DiffContentBlobReferenceCount(std::string const& projectId, std::string const& contentHash);
+
+        struct DiffContentReclaimOutcome
+        {
+            std::uint64_t removedBlobs{0};
+            std::uint64_t removedBytes{0};
+            std::uint64_t retainedBlobs{0};
+            std::uint64_t examinedBlobs{0};
+            bool dryRun{false};
+            bool complete{false};
+            std::string reasonEn;
+        };
+        // Reclaims managed blobs that no protected or unexpired reference needs.
+        // Deletion follows the cleanup contract: durable intent, identity-checked
+        // removal, then a recorded outcome. Protected content is never eligible.
+        DiffContentReclaimOutcome ReclaimDiffContent(std::string const& projectId, bool dryRun);
+
+        std::vector<PublicationJournalStorageRecord> LoadAllPublicationJournals();
+
 
         // Testing hooks for race and concurrency verification
         void SetInspectionFileHashedHookForTesting(std::function<void()> hook) { inspectionFileHashedHook_ = std::move(hook); }
@@ -2099,6 +2215,11 @@ namespace mayasaba
         // cleaned it AND the bytes are still gone, so re-staging the same path and
         // admitting it is allowed, and no pre-existing record is affected.
         void RefuseCleanedPathAdmission_locked(std::string const& status, std::string const& stagedPath);
+        // A PENDING diff-content capture at open belongs to a process that no longer
+        // exists. It is marked UNKNOWN (never COMMITTED) so a retry with the same
+        // operation identity can complete it; content-addressed blobs already written
+        // are reused, and an uncompressed leftover is reclaimable after its grace.
+        void RecoverDiffContentCaptures();
         int PathReferenceMatch(std::string const& a, std::string const& b, bool forceFailure = false) const;
         // Establishes the transaction state after a failed mutation; quarantines the store
         // when the rollback cannot be proven.

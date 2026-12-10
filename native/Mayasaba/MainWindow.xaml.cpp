@@ -6,6 +6,8 @@
 #include "HeaderLayoutBudget.h"
 #include "RetentionPolicy.h"
 #include "CouncilComparisonProjection.h"
+#include "EvidenceExport.h"
+#include "EvidenceEngine.h"
 #if __has_include("MainWindow.g.cpp")
 #include "MainWindow.g.cpp"
 #endif
@@ -15,6 +17,7 @@
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Microsoft.UI.Input.h>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <coroutine>
 #include <cwctype>
@@ -6124,6 +6127,308 @@ namespace winrt::Mayasaba::implementation
         report += L"\nThese are bounded, non-mutating observations. No working session was launched, "
                   L"no provider setting was read or changed, and nothing here confines a process.";
         ShowNotice(hstring{ report }, true);
+    }
+
+    // ----------------------------------------------------------------------
+    // UXE-12 project evidence export
+    // ----------------------------------------------------------------------
+    namespace
+    {
+        // Deterministic for a given project and capture time: the project id names
+        // the source and the canonical UTC timestamp names the capture, so the same
+        // inputs always produce the same name and no random value is involved. A
+        // ':' is not legal in a Windows file name, so it is replaced. The writer is
+        // asked for MustNotExist, so a repeated export in the same millisecond is
+        // refused rather than overwriting the earlier bundle.
+        std::wstring EvidenceExportFileName(std::string const& projectId, std::string const& requestedAtUtc)
+        {
+            std::string id;
+            id.reserve(projectId.size());
+            for (char ch : projectId)
+            {
+                unsigned char const byte = static_cast<unsigned char>(ch);
+                id.push_back((std::isalnum(byte) != 0 || ch == '-' || ch == '_') ? ch : '_');
+            }
+            std::string stamp = requestedAtUtc;
+            for (auto& ch : stamp)
+            {
+                unsigned char const byte = static_cast<unsigned char>(ch);
+                if (std::isalnum(byte) == 0 && ch != '-' && ch != '_' && ch != '.')
+                    ch = '-';
+            }
+            return L"mayasaba-evidence-" + std::wstring{ Utf16(id).c_str() } + L"-" +
+                std::wstring{ Utf16(stamp).c_str() } + L".json";
+        }
+
+        // One precise recovery line per registered refusal. A generic "Retry" is
+        // never offered for an unresolved material side effect.
+        std::wstring EvidenceExportRecovery(std::string const& code)
+        {
+            using namespace mayasaba::evidence::exporting;
+            if (code == export_error::DestinationExists)
+                return L"Choose a different destination folder or export again a moment later; the existing file was not changed.";
+            if (code == export_error::StagingFileExists)
+                return L"Inspect and remove the leftover .mayasaba-partial file in the destination folder, then retry.";
+            if (code == export_error::UnknownPhysicalOutcome)
+                return L"Inspect the destination and any .mayasaba-partial file before retrying; the physical outcome is unresolved and nothing was certified.";
+            if (code == export_error::ProjectNotFound || code == export_error::ProjectIdentityMismatch)
+                return L"Return to project selection, reopen the project, and retry.";
+            if (code == export_error::DestinationUnavailable || code == export_error::DestinationPathRequired)
+                return L"Choose a writable destination folder and retry.";
+            return L"No existing file was replaced. Retry from the more-actions menu; if it fails again, check that the destination folder is writable.";
+        }
+    }
+
+    void MainWindow::OnExportProjectEvidence(IInspectable const&, RoutedEventArgs const&)
+    {
+        // Refusals are decided before anything is opened or written. A bound project
+        // and a usable store are the action's preconditions, not a new gate on Chat.
+        if (activeProject_.empty())
+        {
+            ++evidenceExportGeneration_;
+            ShowNotice(L"No project is bound, so there is nothing to export. Open or create a project first.", true);
+            return;
+        }
+        if (!storage_)
+        {
+            ++evidenceExportGeneration_;
+            ShowNotice(L"The project store is unavailable, so project evidence cannot be read or written.", true);
+            return;
+        }
+
+        // The menu flyout closes after this handler returns. Starting the picker on
+        // the next dispatcher turn keeps the native dialog from opening underneath a
+        // flyout that is still being dismissed.
+        auto const projectId = activeProject_;
+        auto const gen = selectorGeneration_.load();
+        auto weakThis = get_weak();
+        auto queue = DispatcherQueue();
+        if (!queue.TryEnqueue([weakThis, projectId, gen]()
+            {
+                if (auto self = weakThis.get())
+                    self->ExportProjectEvidenceAsync(projectId, gen);
+            }))
+        {
+            ShowNotice(L"The export could not be started because the window is shutting down.", true);
+        }
+    }
+
+    winrt::fire_and_forget MainWindow::ExportProjectEvidenceAsync(std::string projectId, uint64_t gen)
+    {
+        using namespace mayasaba::evidence::exporting;
+        auto keepAlive = get_strong();
+        auto ui = DispatcherQueue();
+        uint64_t const seq = ++evidenceExportGeneration_;
+
+        // Only the destination directory is chosen here. The picker writes nothing,
+        // and a cancelled picker leaves every record and byte exactly as it was.
+        winrt::hstring folder;
+        try
+        {
+            folder = co_await PickFolderDialogAsync();
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            if (!windowClosed_ && seq == evidenceExportGeneration_.load())
+                ShowNotice(L"The folder picker failed, so no export was written: " + e.message(), true);
+            co_return;
+        }
+        if (folder.empty())
+        {
+            if (windowClosed_) co_return;
+            if (seq == evidenceExportGeneration_.load())
+                ShowNotice(L"No destination folder was selected, so no export was written.");
+            co_return;
+        }
+        if (windowClosed_ || activeProject_ != projectId ||
+            selectorGeneration_.load() != gen || seq != evidenceExportGeneration_.load())
+        {
+            co_return;
+        }
+
+        ExportRequest request;
+        request.projectId = projectId;
+        request.sections = AllExportSections();
+        request.destination = ExportDestination::WriteFile;
+        request.requestedAtUtc = mayasaba::evidence::CurrentUtcTimestampMs();
+        request.destinationPath = std::filesystem::path{ std::wstring{ folder.c_str() } } /
+            EvidenceExportFileName(projectId, request.requestedAtUtc);
+
+        DestinationExpectation expectation;
+        expectation.mode = DestinationExpectation::Mode::MustNotExist;
+
+        ShowNotice(L"Assembling the project evidence export...");
+
+        EvidenceSource source;
+        // Engineering requests have no project-scoped listing in Storage. The
+        // section stays unloaded on purpose, so the manifest reports it MISSING
+        // rather than "empty and complete".
+        source.engineeringRequests.loaded = false;
+        source.engineeringRequests.reasonEn =
+            "No project-scoped engineering-request listing is available from the project store.";
+
+        ExportResult assembled;
+        WriteOutcome written;
+        std::string loadFailure;
+
+        try
+        {
+            co_await selectorQueue_.Background();
+
+            // Every read is a project-scoped Storage loader; the export module is
+            // handed already-loaded records and never queries the store itself.
+            auto loadSection = [](auto& section, char const* name, auto&& loader)
+            {
+                try
+                {
+                    section.records = loader();
+                    section.loaded = true;
+                    section.complete = true;
+                    section.reasonEn.clear();
+                }
+                catch (std::exception const& e)
+                {
+                    section.records.clear();
+                    section.loaded = false;
+                    section.reasonEn = std::string{ name } +
+                        " could not be read from the project store: " + e.what();
+                }
+            };
+
+            try
+            {
+                auto project = storage_->Project(projectId);
+                if (project)
+                {
+                    source.project.loaded = true;
+                    source.project.records.push_back(*project);
+                }
+                else
+                {
+                    source.project.reasonEn = "The project record was not found in the project store.";
+                }
+            }
+            catch (std::exception const& e)
+            {
+                source.project.reasonEn = std::string{
+                    "The project record could not be read from the project store: " } + e.what();
+            }
+
+            loadSection(source.requirements, "Requirements", [&] { return storage_->ListRequirements(projectId); });
+            loadSection(source.decisions, "Decisions", [&] { return storage_->ListDecisions(projectId); });
+            loadSection(source.councilDecisionPoints, "Council decision points", [&] { return storage_->ListCouncilDecisionPoints(projectId); });
+            loadSection(source.tasks, "Tasks", [&] { return storage_->LoadTasks(projectId); });
+            loadSection(source.leases, "Leases", [&] { return storage_->LoadLeases(projectId); });
+            loadSection(source.validationVerdicts, "Validation verdicts", [&] { return storage_->LoadValidationVerdicts(projectId); });
+            loadSection(source.publicationJournal, "Publication journal", [&] { return storage_->LoadPublicationJournals(projectId); });
+            loadSection(source.deliverySummaries, "Delivery summaries", [&] { return storage_->LoadDeliverySummaries(projectId); });
+            loadSection(source.evidenceManifests, "Evidence manifests", [&] { return storage_->LoadEvidenceManifests(projectId); });
+            loadSection(source.workRequests, "Work requests", [&] { return storage_->ListWorkRequests(projectId); });
+
+            try
+            {
+                // Contribution carries no project identity of its own, so the bound
+                // project is stated per row and the assembler excludes anything foreign.
+                auto contributions = storage_->Contributions(projectId);
+                source.contributions.loaded = true;
+                source.contributions.complete = true;
+                source.contributions.records.reserve(contributions.size());
+                for (auto& contribution : contributions)
+                    source.contributions.records.push_back(ScopedContribution{ projectId, std::move(contribution) });
+            }
+            catch (std::exception const& e)
+            {
+                source.contributions.records.clear();
+                source.contributions.loaded = false;
+                source.contributions.reasonEn =
+                    std::string{ "Saved contributions could not be read from the project store: " } + e.what();
+            }
+
+            // A newer export or a project change while the records were loading
+            // supersedes this one: it must not write a file for a project the
+            // window no longer shows.
+            if (selectorGeneration_.load() != gen || seq != evidenceExportGeneration_.load())
+                co_return;
+
+            assembled = AssembleExport(request, source);
+            if (assembled.ok)
+                written = WriteExportBundle(assembled.bundle, request, expectation);
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            loadFailure = winrt::to_string(e.message());
+        }
+        catch (std::exception const& e)
+        {
+            loadFailure = e.what();
+        }
+
+        if (!co_await resume_foreground(ui))
+            co_return;
+        if (windowClosed_ || activeProject_ != projectId ||
+            selectorGeneration_.load() != gen || seq != evidenceExportGeneration_.load())
+        {
+            co_return;
+        }
+
+        if (!loadFailure.empty())
+        {
+            ShowNotice(L"The project evidence export stopped before writing [" + Utf16(loadFailure) +
+                L"]. No existing file was replaced. Retry from the more-actions menu.", true);
+            co_return;
+        }
+
+        if (!assembled.ok)
+        {
+            std::wstring message = L"The project evidence bundle was refused [" +
+                std::wstring{ Utf16(assembled.errorCode).c_str() } + L"]: " +
+                std::wstring{ Utf16(assembled.errorEn).c_str() } + L"\nRecovery: " +
+                EvidenceExportRecovery(assembled.errorCode);
+            ShowNotice(winrt::hstring{ message }, true);
+            co_return;
+        }
+
+        if (!written.ok)
+        {
+            std::wstring message = L"The project evidence bundle was assembled but not written [" +
+                std::wstring{ Utf16(written.errorCode).c_str() } + L"]: " +
+                std::wstring{ Utf16(written.errorEn).c_str() };
+            if (!written.noteEn.empty())
+            {
+                message += L" ";
+                message += Utf16(written.noteEn).c_str();
+            }
+            message += L"\nRecovery: " + EvidenceExportRecovery(written.errorCode);
+            ShowNotice(winrt::hstring{ message }, true);
+            co_return;
+        }
+
+        std::wstring message = L"Evidence export written to " + written.destinationPath.wstring() +
+            L" (" + std::to_wstring(written.writtenBytes) + L" bytes, SHA-256 " +
+            std::wstring{ Utf16(written.writtenSha256).c_str() } + L").\nSections: ";
+        bool firstSection = true;
+        for (auto const& section : assembled.bundle.sections)
+        {
+            if (!firstSection) message += L"; ";
+            firstSection = false;
+            message += std::wstring{ Utf16(std::string{ ExportSectionName(section.section) }).c_str() };
+            message += L" ";
+            message += std::wstring{ Utf16(std::string{ CompletenessName(section.completeness) }).c_str() };
+            if (section.completeness != SectionCompleteness::Complete && !section.reasonEn.empty())
+                message += L" (" + std::wstring{ Utf16(section.reasonEn).c_str() } + L")";
+        }
+        if (assembled.bundle.certified)
+        {
+            message += L"\nEvery requested section is complete; the bundle is certified as a complete record.";
+        }
+        else
+        {
+            message += L"\nThe bundle is not certified: " + std::wstring{
+                Utf16(assembled.bundle.certificationReasonEn.empty()
+                    ? std::string{ "not every requested section is complete." }
+                    : assembled.bundle.certificationReasonEn).c_str() };
+        }
+        ShowNotice(winrt::hstring{ message });
     }
     // Explicit in-app exit for the whole application. The current draft is flushed first
     // so a confirmed Exit never loses the newest composer text; Close() then runs the same

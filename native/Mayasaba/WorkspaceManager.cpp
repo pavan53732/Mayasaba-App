@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
@@ -953,6 +954,26 @@ namespace mayasaba::workspace
             return pub;
         }
 
+        // UXE-03 capture boundary: the staged diff is verified and nothing in the
+        // canonical root has been mutated yet, so baseline and proposed bytes both
+        // still exist. A hook failure is recorded and never changes the
+        // publication decision.
+        if (diffCaptureHook_)
+        {
+            try
+            {
+                pub.diffCaptureDiagnosticEn = diffCaptureHook_(rec, diff);
+            }
+            catch (std::exception const& ex)
+            {
+                pub.diffCaptureDiagnosticEn = std::string("Diff capture did not complete: ") + ex.what();
+            }
+            catch (...)
+            {
+                pub.diffCaptureDiagnosticEn = "Diff capture did not complete: an unknown failure occurred.";
+            }
+        }
+
         // 2. Snapshot canonical project root BEFORE touching any file to detect concurrent edits (B6).
         WorkspaceSnapshot currentCanonical;
         std::string canonErr;
@@ -1136,6 +1157,29 @@ namespace mayasaba::workspace
         {
             outErrorEn = "Unknown staging workspace ID.";
             return false;
+        }
+        // The guard runs before the bytes are touched: a refusal keeps the
+        // staging workspace so uncaptured content cannot be destroyed.
+        if (stagingCleanupGuard_)
+        {
+            std::string refusal;
+            try
+            {
+                refusal = stagingCleanupGuard_(it->second);
+            }
+            catch (std::exception const& ex)
+            {
+                refusal = std::string("Staging cleanup guard failed: ") + ex.what();
+            }
+            catch (...)
+            {
+                refusal = "Staging cleanup guard failed: an unknown failure occurred.";
+            }
+            if (!refusal.empty())
+            {
+                outErrorEn = refusal;
+                return false;
+            }
         }
         PathValidationResult check = ValidateDirectoryRoot(it->second.stagingRoot);
         if (check.valid)

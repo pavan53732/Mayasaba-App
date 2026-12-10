@@ -142,6 +142,7 @@
     <ClInclude Include="EvidenceEngine.h" />
     <ClInclude Include="ValidationRepairEngine.h" />
     <ClInclude Include="PublicationJournal.h" />
+    <ClInclude Include="DiffContentStore.h" />
     <ClInclude Include="CouncilEngine.h" />
     <ClInclude Include="ContextSynchronizer.h" />
     <ClInclude Include="PlanSyncService.h" />
@@ -181,6 +182,9 @@
     <ClCompile Include="EvidenceEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="ValidationRepairEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="PublicationJournal.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <!-- Diff content is DPAPI/ACL-facing and pch-free so the native tests can
+         link it without any WinUI header. -->
+    <ClCompile Include="DiffContentStore.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="CouncilEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="ContextSynchronizer.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="PlanSyncService.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

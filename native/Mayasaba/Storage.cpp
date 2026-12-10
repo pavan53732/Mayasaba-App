@@ -4848,6 +4848,47 @@ namespace mayasaba
                  "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
             Exec("CREATE INDEX IF NOT EXISTS delivery_summaries_lookup ON delivery_summaries(project_id, task_id, publication_id, disposition, created_at_utc);");
 
+            // ------------------------------------------------------------------
+            // UXE-03 durable diff-content metadata. Additive tables within the
+            // current compatibility version: an older build ignores them, and the
+            // version is not raised for them. The content bytes themselves are
+            // managed blobs under the attachment tree, so the existing capacity
+            // ledger, scope scan and cleanup fencing already account for them.
+            // ------------------------------------------------------------------
+            Exec("CREATE TABLE IF NOT EXISTS diff_content_policies("
+                 "project_id TEXT PRIMARY KEY, policy TEXT NOT NULL,"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+
+            Exec("CREATE TABLE IF NOT EXISTS diff_content_blobs("
+                 "project_id TEXT NOT NULL, content_hash TEXT NOT NULL, stored_path TEXT NOT NULL,"
+                 "plaintext_size INTEGER NOT NULL, stored_size INTEGER NOT NULL,"
+                 "compression TEXT NOT NULL DEFAULT 'NONE', encryption TEXT NOT NULL DEFAULT 'DPAPI_USER',"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "last_verified_at_utc TEXT NOT NULL DEFAULT '',"
+                 "PRIMARY KEY(project_id, content_hash));");
+            Exec("CREATE INDEX IF NOT EXISTS diff_content_blobs_path ON diff_content_blobs(stored_path);");
+
+            Exec("CREATE TABLE IF NOT EXISTS diff_content_refs("
+                 "ref_id TEXT PRIMARY KEY, publication_id TEXT NOT NULL, project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '',"
+                 "cli_id TEXT NOT NULL DEFAULT '', relative_path TEXT NOT NULL DEFAULT '',"
+                 "file_identity TEXT NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT '',"
+                 "role TEXT NOT NULL, content_hash TEXT NOT NULL DEFAULT '', content_size INTEGER NOT NULL DEFAULT 0,"
+                 "retention_class TEXT NOT NULL, state TEXT NOT NULL, limitation_en TEXT NOT NULL DEFAULT '',"
+                 "expires_at_utc TEXT NOT NULL DEFAULT '', protected INTEGER NOT NULL DEFAULT 0,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(publication_id, relative_path, role));");
+            Exec("CREATE INDEX IF NOT EXISTS diff_content_refs_project ON diff_content_refs(project_id, publication_id);");
+            Exec("CREATE INDEX IF NOT EXISTS diff_content_refs_hash ON diff_content_refs(project_id, content_hash);");
+
+            Exec("CREATE TABLE IF NOT EXISTS diff_content_capture_ops("
+                 "operation_id TEXT PRIMARY KEY, publication_id TEXT NOT NULL, project_id TEXT NOT NULL,"
+                 "state TEXT NOT NULL, reason_en TEXT NOT NULL DEFAULT '',"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS diff_content_capture_ops_publication ON diff_content_capture_ops(publication_id);");
+
             Exec("PRAGMA user_version=7;");
             Exec("COMMIT;");
             if (!backupPathForManifest.empty())
@@ -4856,6 +4897,7 @@ namespace mayasaba
             }
             ReconcileCrashOperations();
             RecoverInterruptedCleanups();
+            RecoverDiffContentCaptures();
             EvaluateCleanup("STARTUP");
             RunScheduledMaintenance();
             openSchemaPhase_ = false;
@@ -13843,6 +13885,726 @@ namespace mayasaba
         int rc{};
         while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
             out.push_back(ReadApplicationReceiptRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    // ----------------------------------------------------------------------
+    // UXE-03 durable diff-content metadata and references.
+    //
+    // These entry points follow AGENTS.md section 11: every mutation admits
+    // through AdmitWrite_locked before preparing a statement, owns one
+    // BEGIN IMMEDIATE, and establishes the physical transaction state after a
+    // failure with RollbackAfterFailure_locked instead of assuming a rollback.
+    // ----------------------------------------------------------------------
+    namespace
+    {
+        std::string DiffColumnText(sqlite3_stmt* statement, int column)
+        {
+            auto const* ptr = sqlite3_column_text(statement, column);
+            int const length = sqlite3_column_bytes(statement, column);
+            if (!ptr || length <= 0) return {};
+            return { reinterpret_cast<char const*>(ptr), static_cast<std::size_t>(length) };
+        }
+
+        char const* const kDiffBlobColumns =
+            "project_id,content_hash,stored_path,plaintext_size,stored_size,compression,encryption,"
+            "created_at_utc,last_verified_at_utc";
+
+        Storage::DiffContentBlobRecord ReadDiffBlobRow(sqlite3_stmt* s)
+        {
+            Storage::DiffContentBlobRecord r;
+            r.projectId = DiffColumnText(s, 0);
+            r.contentHash = DiffColumnText(s, 1);
+            r.storedPath = DiffColumnText(s, 2);
+            r.plaintextSize = static_cast<std::uint64_t>(sqlite3_column_int64(s, 3));
+            r.storedSize = static_cast<std::uint64_t>(sqlite3_column_int64(s, 4));
+            r.compression = DiffColumnText(s, 5);
+            r.encryption = DiffColumnText(s, 6);
+            r.createdAtUtc = DiffColumnText(s, 7);
+            r.lastVerifiedAtUtc = DiffColumnText(s, 8);
+            return r;
+        }
+
+        char const* const kDiffReferenceColumns =
+            "ref_id,publication_id,project_id,task_id,attempt_id,cli_id,relative_path,file_identity,"
+            "revision,role,content_hash,content_size,retention_class,state,limitation_en,expires_at_utc,"
+            "protected,created_at_utc,updated_at_utc";
+
+        Storage::DiffContentReferenceRecord ReadDiffReferenceRow(sqlite3_stmt* s)
+        {
+            Storage::DiffContentReferenceRecord r;
+            r.refId = DiffColumnText(s, 0);
+            r.publicationId = DiffColumnText(s, 1);
+            r.projectId = DiffColumnText(s, 2);
+            r.taskId = DiffColumnText(s, 3);
+            r.attemptId = DiffColumnText(s, 4);
+            r.cliId = DiffColumnText(s, 5);
+            r.relativePath = DiffColumnText(s, 6);
+            r.fileIdentity = DiffColumnText(s, 7);
+            r.revision = DiffColumnText(s, 8);
+            r.role = DiffColumnText(s, 9);
+            r.contentHash = DiffColumnText(s, 10);
+            r.contentSize = static_cast<std::uint64_t>(sqlite3_column_int64(s, 11));
+            r.retentionClass = DiffColumnText(s, 12);
+            r.state = DiffColumnText(s, 13);
+            r.limitationEn = DiffColumnText(s, 14);
+            r.expiresAtUtc = DiffColumnText(s, 15);
+            r.protectedContent = sqlite3_column_int(s, 16) != 0;
+            r.createdAtUtc = DiffColumnText(s, 17);
+            r.updatedAtUtc = DiffColumnText(s, 18);
+            return r;
+        }
+
+        char const* const kDiffCaptureColumns =
+            "operation_id,publication_id,project_id,state,reason_en,created_at_utc,updated_at_utc";
+
+        Storage::DiffContentCaptureRecord ReadDiffCaptureRow(sqlite3_stmt* s)
+        {
+            Storage::DiffContentCaptureRecord r;
+            r.operationId = DiffColumnText(s, 0);
+            r.publicationId = DiffColumnText(s, 1);
+            r.projectId = DiffColumnText(s, 2);
+            r.state = DiffColumnText(s, 3);
+            r.reasonEn = DiffColumnText(s, 4);
+            r.createdAtUtc = DiffColumnText(s, 5);
+            r.updatedAtUtc = DiffColumnText(s, 6);
+            return r;
+        }
+    }
+
+    void Storage::RecoverDiffContentCaptures()
+    {
+        std::lock_guard lock(mutex_);
+        BeginRecoveryTransaction_locked();
+        try
+        {
+            // A PENDING capture at open cannot still be running: the process that
+            // owned it is gone. It is marked UNKNOWN rather than COMMITTED because
+            // the commit transaction is the only proof that all references exist,
+            // and it never ran. A retry with the same operation identity is safe
+            // because blobs are content-addressed and references are immutable.
+            Statement q(db_, "UPDATE diff_content_capture_ops SET state='UNKNOWN',"
+                             "reason_en='The process ended before this capture committed; content may be partially stored. "
+                             "Retry the capture with the same operation identity to reuse verified bytes.',"
+                             "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='PENDING';");
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::SetDiffContentPolicy(std::string const& projectId, std::string const& policy)
+    {
+        if (projectId.empty())
+            throw std::runtime_error("A project identity is required to store a diff-content policy.");
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "INSERT INTO diff_content_policies(project_id,policy,updated_at_utc) VALUES(?1,?2,"
+                             "strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                             "ON CONFLICT(project_id) DO UPDATE SET policy=excluded.policy,updated_at_utc=excluded.updated_at_utc;");
+            Bind(q.value, 1, projectId);
+            Bind(q.value, 2, policy);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::string Storage::DiffContentPolicy(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT policy FROM diff_content_policies WHERE project_id=?1;");
+        Bind(q.value, 1, projectId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return {};
+        Check(rc, db_);
+        return Text(q.value, 0);
+    }
+
+    Storage::DiffContentCaptureRecord Storage::BeginDiffContentCapture(
+        std::string const& operationId,
+        std::string const& publicationId,
+        std::string const& projectId)
+    {
+        if (operationId.empty() || publicationId.empty() || projectId.empty())
+            throw std::runtime_error(
+                "A diff-content capture needs an operation identity, a publication identity and a project identity.");
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            {
+                Statement q(db_, "INSERT INTO diff_content_capture_ops(operation_id,publication_id,project_id,state) "
+                                 "VALUES(?1,?2,?3,'PENDING') ON CONFLICT(operation_id) DO NOTHING;");
+                Bind(q.value, 1, operationId);
+                Bind(q.value, 2, publicationId);
+                Bind(q.value, 3, projectId);
+                Check(sqlite3_step(q.value), db_);
+            }
+            DiffContentCaptureRecord record;
+            {
+                Statement q(db_, (std::string("SELECT ") + kDiffCaptureColumns +
+                                  " FROM diff_content_capture_ops WHERE operation_id=?1;").c_str());
+                Bind(q.value, 1, operationId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                record = ReadDiffCaptureRow(q.value);
+            }
+            if (record.publicationId != publicationId || record.projectId != projectId)
+                throw DiffContentConflict(
+                    "That operation identity is already bound to a different publication or project, so it cannot "
+                    "be reused. Nothing was changed.");
+            Exec("COMMIT;");
+            return record;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::CommitDiffContentCapture(
+        std::string const& operationId,
+        std::vector<DiffContentBlobRecord> const& blobs,
+        std::vector<DiffContentReferenceRecord> const& references)
+    {
+        if (operationId.empty())
+            throw std::runtime_error("A capture commit needs an operation identity.");
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            bool alreadyCommitted = false;
+            std::string failedReason;
+            {
+                Statement q(db_, "SELECT state,reason_en FROM diff_content_capture_ops WHERE operation_id=?1;");
+                Bind(q.value, 1, operationId);
+                int const rc = sqlite3_step(q.value);
+                if (rc == SQLITE_DONE)
+                    throw std::runtime_error(
+                        "No capture intent was recorded for this operation, so references cannot be committed.");
+                Check(rc, db_);
+                std::string const state = Text(q.value, 0);
+                alreadyCommitted = state == "COMMITTED";
+                if (state == "FAILED") failedReason = Text(q.value, 1);
+            }
+            if (!failedReason.empty())
+            {
+                throw DiffContentConflict(failedReason);
+            }
+            if (alreadyCommitted)
+            {
+                // Idempotent replay: the references are already durable. The read
+                // statement above is finalized before the COMMIT, which would
+                // otherwise be refused while a statement is still in progress.
+                Exec("COMMIT;");
+                return;
+            }
+
+            for (auto const& blob : blobs)
+            {
+                if (blob.projectId.empty() || blob.contentHash.empty() || blob.storedPath.empty())
+                    throw std::runtime_error("A diff-content blob record is incomplete.");
+                Statement q(db_, "INSERT INTO diff_content_blobs(project_id,content_hash,stored_path,plaintext_size,"
+                                 "stored_size,compression,encryption,last_verified_at_utc) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) "
+                                 "ON CONFLICT(project_id,content_hash) DO UPDATE SET stored_path=excluded.stored_path,"
+                                 "plaintext_size=excluded.plaintext_size,stored_size=excluded.stored_size,"
+                                 "compression=excluded.compression,encryption=excluded.encryption,"
+                                 "last_verified_at_utc=excluded.last_verified_at_utc;");
+                Bind(q.value, 1, blob.projectId);
+                Bind(q.value, 2, blob.contentHash);
+                Bind(q.value, 3, blob.storedPath);
+                sqlite3_bind_int64(q.value, 4, static_cast<sqlite3_int64>(blob.plaintextSize));
+                sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(blob.storedSize));
+                Bind(q.value, 6, blob.compression);
+                Bind(q.value, 7, blob.encryption);
+                Bind(q.value, 8, blob.lastVerifiedAtUtc);
+                Check(sqlite3_step(q.value), db_);
+            }
+
+            for (auto const& ref : references)
+            {
+                if (ref.refId.empty() || ref.publicationId.empty() || ref.projectId.empty() ||
+                    ref.role.empty() || ref.retentionClass.empty() || ref.state.empty())
+                    throw std::runtime_error("A diff-content reference record is incomplete.");
+
+                // Immutability: an existing identity must describe exactly the same
+                // content. A different project owner or a different hash is a conflict,
+                // not an update, so the whole commit is refused.
+                {
+                    Statement q(db_, "SELECT project_id,content_hash FROM diff_content_refs "
+                                     "WHERE publication_id=?1 AND relative_path=?2 AND role=?3;");
+                    Bind(q.value, 1, ref.publicationId);
+                    Bind(q.value, 2, ref.relativePath);
+                    Bind(q.value, 3, ref.role);
+                    int const rc = sqlite3_step(q.value);
+                    if (rc == SQLITE_ROW)
+                    {
+                        std::string const owner = Text(q.value, 0);
+                        std::string const hash = Text(q.value, 1);
+                        if (owner != ref.projectId || hash != ref.contentHash)
+                            throw DiffContentConflict(
+                                "A reference for this publication, path and role already exists with different "
+                                "content or a different project owner. Diff-content references are immutable; "
+                                "nothing was changed.");
+                        continue;
+                    }
+                    Check(rc, db_);
+                }
+
+                Statement q(db_, "INSERT INTO diff_content_refs(ref_id,publication_id,project_id,task_id,attempt_id,"
+                                 "cli_id,relative_path,file_identity,revision,role,content_hash,content_size,"
+                                 "retention_class,state,limitation_en,expires_at_utc,protected,created_at_utc,updated_at_utc) "
+                                 "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,"
+                                 "strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));");
+                Bind(q.value, 1, ref.refId);
+                Bind(q.value, 2, ref.publicationId);
+                Bind(q.value, 3, ref.projectId);
+                Bind(q.value, 4, ref.taskId);
+                Bind(q.value, 5, ref.attemptId);
+                Bind(q.value, 6, ref.cliId);
+                Bind(q.value, 7, ref.relativePath);
+                Bind(q.value, 8, ref.fileIdentity);
+                Bind(q.value, 9, ref.revision);
+                Bind(q.value, 10, ref.role);
+                Bind(q.value, 11, ref.contentHash);
+                sqlite3_bind_int64(q.value, 12, static_cast<sqlite3_int64>(ref.contentSize));
+                Bind(q.value, 13, ref.retentionClass);
+                Bind(q.value, 14, ref.state);
+                Bind(q.value, 15, ref.limitationEn);
+                Bind(q.value, 16, ref.expiresAtUtc);
+                sqlite3_bind_int(q.value, 17, ref.protectedContent ? 1 : 0);
+                Check(sqlite3_step(q.value), db_);
+            }
+
+            {
+                Statement q(db_, "UPDATE diff_content_capture_ops SET state='COMMITTED',reason_en='',"
+                                 "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE operation_id=?1;");
+                Bind(q.value, 1, operationId);
+                Check(sqlite3_step(q.value), db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::FailDiffContentCapture(std::string const& operationId, std::string const& reasonEn)
+    {
+        if (operationId.empty()) return;
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "UPDATE diff_content_capture_ops SET state='FAILED',reason_en=?2,"
+                             "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                             "WHERE operation_id=?1 AND state!='COMMITTED';");
+            Bind(q.value, 1, operationId);
+            Bind(q.value, 2, reasonEn);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<Storage::DiffContentCaptureRecord> Storage::GetDiffContentCapture(
+        std::string const& operationId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kDiffCaptureColumns +
+                          " FROM diff_content_capture_ops WHERE operation_id=?1;").c_str());
+        Bind(q.value, 1, operationId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadDiffCaptureRow(q.value);
+    }
+
+    std::optional<Storage::DiffContentBlobRecord> Storage::GetDiffContentBlob(
+        std::string const& projectId, std::string const& contentHash)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kDiffBlobColumns +
+                          " FROM diff_content_blobs WHERE project_id=?1 AND content_hash=?2;").c_str());
+        Bind(q.value, 1, projectId);
+        Bind(q.value, 2, contentHash);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadDiffBlobRow(q.value);
+    }
+
+    std::vector<Storage::DiffContentBlobRecord> Storage::LoadDiffContentBlobs(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<DiffContentBlobRecord> out;
+        Statement q(db_, (std::string("SELECT ") + kDiffBlobColumns +
+                          " FROM diff_content_blobs WHERE project_id=?1 ORDER BY created_at_utc,content_hash;").c_str());
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW) out.push_back(ReadDiffBlobRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    std::optional<Storage::DiffContentReferenceRecord> Storage::GetDiffContentReference(
+        std::string const& refId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, (std::string("SELECT ") + kDiffReferenceColumns +
+                          " FROM diff_content_refs WHERE ref_id=?1;").c_str());
+        Bind(q.value, 1, refId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadDiffReferenceRow(q.value);
+    }
+
+    std::vector<Storage::DiffContentReferenceRecord> Storage::LoadDiffContentReferences(
+        std::string const& projectId, std::string const& publicationId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<DiffContentReferenceRecord> out;
+        Statement q(db_, publicationId.empty()
+            ? (std::string("SELECT ") + kDiffReferenceColumns +
+               " FROM diff_content_refs WHERE project_id=?1 ORDER BY created_at_utc,publication_id,relative_path,role;").c_str()
+            : (std::string("SELECT ") + kDiffReferenceColumns +
+               " FROM diff_content_refs WHERE project_id=?1 AND publication_id=?2 "
+               "ORDER BY created_at_utc,relative_path,role;").c_str());
+        Bind(q.value, 1, projectId);
+        if (!publicationId.empty()) Bind(q.value, 2, publicationId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW) out.push_back(ReadDiffReferenceRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::UpdateDiffContentReferenceState(std::string const& refId, std::string const& state,
+                                                  std::string const& limitationEn)
+    {
+        if (refId.empty()) return;
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "UPDATE diff_content_refs SET state=?2,limitation_en=?3,"
+                             "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ref_id=?1;");
+            Bind(q.value, 1, refId);
+            Bind(q.value, 2, state);
+            Bind(q.value, 3, limitationEn);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::SetDiffContentReferenceProtection(std::string const& refId, bool protectedContent)
+    {
+        if (refId.empty()) return;
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "UPDATE diff_content_refs SET protected=?2,"
+                             "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ref_id=?1;");
+            Bind(q.value, 1, refId);
+            sqlite3_bind_int(q.value, 2, protectedContent ? 1 : 0);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::MarkDiffContentBlobVerified(std::string const& projectId, std::string const& contentHash,
+                                              std::string const& atUtc)
+    {
+        if (projectId.empty() || contentHash.empty()) return;
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "UPDATE diff_content_blobs SET last_verified_at_utc=?3 "
+                             "WHERE project_id=?1 AND content_hash=?2;");
+            Bind(q.value, 1, projectId);
+            Bind(q.value, 2, contentHash);
+            Bind(q.value, 3, atUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::uint64_t Storage::DiffContentProjectBytes(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT COALESCE(SUM(plaintext_size),0) FROM diff_content_blobs WHERE project_id=?1;");
+        Bind(q.value, 1, projectId);
+        Check(sqlite3_step(q.value), db_);
+        return static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+    }
+
+    std::uint64_t Storage::DiffContentGlobalBytes()
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT COALESCE(SUM(plaintext_size),0) FROM diff_content_blobs;");
+        Check(sqlite3_step(q.value), db_);
+        return static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+    }
+
+    int Storage::DiffContentBlobReferenceCount(std::string const& projectId, std::string const& contentHash)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT COUNT(*) FROM diff_content_refs WHERE project_id=?1 AND content_hash=?2;");
+        Bind(q.value, 1, projectId);
+        Bind(q.value, 2, contentHash);
+        Check(sqlite3_step(q.value), db_);
+        return sqlite3_column_int(q.value, 0);
+    }
+
+    Storage::DiffContentReclaimOutcome Storage::ReclaimDiffContent(std::string const& projectId, bool dryRun)
+    {
+        std::lock_guard lock(mutex_);
+        DiffContentReclaimOutcome outcome;
+        outcome.dryRun = dryRun;
+
+        std::string nowUtc;
+        {
+            Statement q(db_, "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Check(sqlite3_step(q.value), db_);
+            nowUtc = Text(q.value, 0);
+        }
+
+        // Eligibility is one rule, used identically by the listing and by the
+        // per-object re-check that precedes a durable removal intent:
+        //   - no reference is protected, unexpired, or attached to a publication
+        //     whose journal is not terminal (active publication / unresolved recovery);
+        //   - the blob has references that all became reclaimable, or it is an
+        //     unreferenced orphan older than the staging grace, so a capture that is
+        //     still writing cannot be mistaken for garbage.
+        char const* const kEligibility =
+            " NOT EXISTS (SELECT 1 FROM diff_content_refs r WHERE r.project_id=b.project_id AND r.content_hash=b.content_hash AND ("
+            "  r.protected=1 OR r.expires_at_utc='' OR r.expires_at_utc > ?3 OR EXISTS("
+            "   SELECT 1 FROM publication_journals p WHERE p.publication_id=r.publication_id "
+            "   AND p.state NOT IN ('PUBLISHED','ROLLED_BACK','CONFLICT_DETECTED'))))"
+            " AND (EXISTS (SELECT 1 FROM diff_content_refs any_ref WHERE any_ref.project_id=b.project_id AND any_ref.content_hash=b.content_hash)"
+            "      OR b.created_at_utc <= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days'))";
+
+        struct Candidate
+        {
+            std::string projectId;
+            std::string contentHash;
+            std::string storedPath;
+            std::uint64_t storedSize{0};
+        };
+        std::vector<Candidate> candidates;
+        {
+            std::string sql = std::string("SELECT b.project_id,b.content_hash,b.stored_path,b.stored_size "
+                                          "FROM diff_content_blobs b WHERE (?1='' OR b.project_id=?1) AND") + kEligibility +
+                              " ORDER BY b.created_at_utc,b.project_id,b.content_hash;";
+            Statement q(db_, sql.c_str());
+            Bind(q.value, 1, projectId);
+            Bind(q.value, 3, nowUtc);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                Candidate c;
+                c.projectId = Text(q.value, 0);
+                c.contentHash = Text(q.value, 1);
+                c.storedPath = Text(q.value, 2);
+                c.storedSize = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3));
+                candidates.push_back(std::move(c));
+            }
+            Check(rc, db_);
+        }
+        outcome.examinedBlobs = candidates.size();
+
+        if (dryRun)
+        {
+            outcome.removedBlobs = candidates.size();
+            for (auto const& c : candidates) outcome.removedBytes += c.storedSize;
+            outcome.complete = true;
+            outcome.reasonEn = "Dry run: no bytes were removed.";
+            return outcome;
+        }
+        if (candidates.empty())
+        {
+            outcome.complete = true;
+            outcome.reasonEn = "No diff-content blob was eligible for reclamation.";
+            return outcome;
+        }
+
+        for (auto const& cand : candidates)
+        {
+            bool absent = false;
+            bool present = false;
+            StagedObjectIdentity identity;
+
+            // PHASE 1 - eligibility and durable intent with NO physical effect.
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                bool eligible = false;
+                {
+                    std::string sql = std::string("SELECT 1 FROM diff_content_blobs b WHERE b.project_id=?1 AND b.content_hash=?2 AND")
+                                      + kEligibility + ";";
+                    Statement q(db_, sql.c_str());
+                    Bind(q.value, 1, cand.projectId);
+                    Bind(q.value, 2, cand.contentHash);
+                    Bind(q.value, 3, nowUtc);
+                    int const rc = sqlite3_step(q.value);
+                    Check(rc, db_);
+                    eligible = (rc == SQLITE_ROW);
+                }
+                if (eligible)
+                {
+                    std::string observeReason;
+                    StagedPresence const presence = ObserveStagedPresence(cand.storedPath, &observeReason);
+                    if (presence == StagedPresence::Absent)
+                    {
+                        // Confirmed gone: retire the row without a physical effect, so no
+                        // removal intent is required for a deletion that does not happen.
+                        Statement d(db_, "DELETE FROM diff_content_blobs WHERE project_id=?1 AND content_hash=?2;");
+                        Bind(d.value, 1, cand.projectId);
+                        Bind(d.value, 2, cand.contentHash);
+                        Check(sqlite3_step(d.value), db_);
+                        absent = true;
+                    }
+                    else if (presence == StagedPresence::Present)
+                    {
+                        identity = CaptureStagedObjectIdentity(cand.storedPath);
+                        RecordCleanupIntent_locked(cand.projectId, cand.storedPath, "PENDING",
+                            "Bounded diff-content retention reclamation.");
+                        present = true;
+                    }
+                    // Unknown: the row and the bytes stay; a later pass can settle it.
+                }
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+
+            if (absent)
+            {
+                ++outcome.removedBlobs;
+                continue;
+            }
+            if (!present)
+            {
+                ++outcome.retainedBlobs;
+                continue;
+            }
+
+            // PHASE 2 - the irreversible step, identity-checked against the object
+            // whose eligibility was established.
+            std::uint64_t const actualSize = CaptureStagedFileSize(cand.storedPath);
+            std::string removeReason;
+            bool const removed = RemoveVerifiedManagedFile_locked(cand.storedPath, identity, &removeReason);
+            if (!removed)
+            {
+                ResolveCleanup(cand.projectId, cand.storedPath, "UNCERTAIN",
+                    "Diff-content reclamation could not remove the object: " + removeReason);
+                ++outcome.retainedBlobs;
+                continue;
+            }
+
+            AccountManagedRemoval_locked(actualSize, CleanupStorageClass::StagedAttachment);
+
+            // PHASE 3 - record the observed outcome and retire the row.
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                {
+                    // The statement is finalized before COMMIT: a statement still
+                    // alive at COMMIT can make SQLite refuse the commit.
+                    Statement d(db_, "DELETE FROM diff_content_blobs WHERE project_id=?1 AND content_hash=?2;");
+                    Bind(d.value, 1, cand.projectId);
+                    Bind(d.value, 2, cand.contentHash);
+                    Check(sqlite3_step(d.value), db_);
+                }
+                ResolveCleanupIntent_locked(cand.projectId, cand.storedPath, "DELETED",
+                    "The diff-content blob was removed after every reference became reclaimable.");
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+            ++outcome.removedBlobs;
+            outcome.removedBytes += actualSize;
+        }
+
+        outcome.complete = true;
+        outcome.reasonEn = "Reclaimed " + std::to_string(outcome.removedBlobs) +
+                           " diff-content blob(s); protected and unexpired content was retained.";
+        return outcome;
+    }
+
+    std::vector<PublicationJournalStorageRecord> Storage::LoadAllPublicationJournals()
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<PublicationJournalStorageRecord> out;
+        Statement q(db_,
+            "SELECT publication_id, project_id, task_id, attempt_id, fencing_version, state, "
+            "journal_directory, payload_json, created_at_utc, updated_at_utc "
+            "FROM publication_journals ORDER BY created_at_utc ASC, publication_id ASC;");
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            PublicationJournalStorageRecord r;
+            r.publicationId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.taskId = Text(q.value, 2);
+            r.attemptId = Text(q.value, 3);
+            r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 4));
+            r.state = Text(q.value, 5);
+            r.journalDirectory = Text(q.value, 6);
+            r.payloadJson = Text(q.value, 7);
+            r.createdAtUtc = Text(q.value, 8);
+            r.updatedAtUtc = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
         Check(rc, db_);
         return out;
     }
