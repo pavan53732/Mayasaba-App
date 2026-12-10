@@ -640,10 +640,17 @@
                             <Button x:Name="ReopenButton" Content="Reopen Project" Click="OnReopen"
                                     Visibility="Collapsed"
                                     Style="{StaticResource MayasabaPrimaryAction}"/>
-                            <Button Content="•••" AutomationProperties.Name="More project actions"
+                            <Button x:Name="MoreProjectActionsButton" Content="•••" AutomationProperties.Name="More project actions"
+                                    AutomationProperties.AutomationId="MoreProjectActionsButton"
                                     Style="{StaticResource MayasabaSecondaryAction}">
                                 <Button.Flyout>
                                     <MenuFlyout>
+                                        <!-- Council comparison opens a temporary sheet over Chat; it is
+                                             not a route, a page or a fourth screen. -->
+                                        <MenuFlyoutItem Text="Council comparison"
+                                                        Click="OnShowCouncilComparison"
+                                                        AutomationProperties.AutomationId="CouncilComparisonMenuItem"
+                                                        AutomationProperties.Name="Show council comparison"/>
                                         <MenuFlyoutItem Text="CLI diagnostics" Click="OnDiagnostics"/>
                                         <MenuFlyoutItem Text="Close Project" Click="OnCloseProject"/>
                                     </MenuFlyout>
@@ -1201,6 +1208,71 @@
                                   AutomationProperties.Name="Action Center source detail entries">
                         <StackPanel x:Name="ActionCenterDetailsList" Spacing="10"
                                     AutomationProperties.AutomationId="ActionCenterDetailsList"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Council comparison detail (UXE-05). A temporary dismissible sheet over
+                 the conversation, reached from the Chat header's more-actions menu and
+                 closed with Escape or its own Close button. Every row is a read-only
+                 projection of the latest recorded Council Engine round for the bound
+                 project; it is not a page, a route, a fourth screen or a second owner
+                 of the records. It occupies the conversation row only, so the header
+                 that opened it (and the project identity it shows) stays visible. -->
+            <Border x:Name="CouncilComparisonPanel" Grid.Row="1"
+                    VerticalAlignment="Stretch" HorizontalAlignment="Center"
+                    MaxWidth="760" Margin="18,10,18,10"
+                    Visibility="Collapsed" Canvas.ZIndex="23"
+                    Style="{StaticResource MayasabaCardSurface}"
+                    Padding="16"
+                    BorderBrush="{ThemeResource MayasabaBrandBrush}" BorderThickness="1.5"
+                    AutomationProperties.AutomationId="CouncilComparisonPanel"
+                    AutomationProperties.Name="Council comparison">
+                <Grid RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE9CE;" FontFamily="Segoe Fluent Icons" FontSize="15"
+                                      Foreground="{ThemeResource MayasabaBrandBrush}"/>
+                            <TextBlock Text="Council comparison" Style="{StaticResource MayasabaSectionText}"
+                                       AutomationProperties.HeadingLevel="Level2"/>
+                        </StackPanel>
+                        <Button x:Name="CloseCouncilComparisonButton" Grid.Column="1"
+                                Click="OnCloseCouncilComparison" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="CloseCouncilComparisonButton"
+                                AutomationProperties.Name="Close council comparison (Escape)">
+                            <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="CouncilComparisonStatusText" Grid.Row="1" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.AutomationId="CouncilComparisonStatusText"
+                               AutomationProperties.Name="Council comparison status"/>
+                    <TextBlock x:Name="CouncilComparisonSummaryText" Grid.Row="2" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.AutomationId="CouncilComparisonSummaryText"
+                               AutomationProperties.Name="Council comparison summary"/>
+                    <ScrollViewer x:Name="CouncilComparisonScroller" Grid.Row="3"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.AutomationId="CouncilComparisonScroller"
+                                  AutomationProperties.Name="Council comparison entries">
+                        <StackPanel x:Name="CouncilComparisonList" Spacing="10"
+                                    AutomationProperties.AutomationId="CouncilComparisonList"
+                                    AutomationProperties.Name="Council comparison rows"/>
                     </ScrollViewer>
                 </Grid>
             </Border>

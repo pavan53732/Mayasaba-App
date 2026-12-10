@@ -2,6 +2,7 @@
 #include "DeliveryContract.h"
 #include <filesystem>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -507,6 +508,27 @@ namespace mayasaba
         std::uint64_t expiresAtActiveMs{0};
         std::uint64_t maxExpiresAtActiveMs{0};
         std::string lastErrorEn;
+    };
+
+    // Upper bound on rows returned per table by one task-graph read. A read that
+    // reaches it reports complete=false instead of truncating silently, so a
+    // dependency view can state that it is incomplete rather than infer a
+    // missing task from a bounded list. 10,000 rows is far above any real
+    // project's task count while still bounding memory and statement time.
+    constexpr std::size_t kTaskGraphRowBound = 10000;
+
+    // One project-scoped read of the durable task graph: every task row and
+    // every lease row for a single project, taken from one SQLite read
+    // transaction so a lease cannot be read against a task list that does not
+    // contain its task. Rows are ordered deterministically. `complete` is
+    // false only when a table reached kTaskGraphRowBound.
+    struct TaskGraphSnapshot
+    {
+        std::string projectId;
+        std::vector<TaskRecord> tasks;
+        std::vector<LeaseRecord> leases;
+        bool complete{true};
+        std::string incompleteReasonEn;
     };
 
     // ------------------------------------------------------------------
@@ -1591,6 +1613,11 @@ namespace mayasaba
         void UpsertLease(LeaseRecord const& lease);
         std::optional<LeaseRecord> GetLease(std::string const& leaseId);
         std::vector<LeaseRecord> LoadLeases(std::string const& projectId);
+        // Read-only. Returns only this project's task and lease rows, in one
+        // bounded read (see TaskGraphSnapshot). It writes nothing and grants no
+        // lease authority; a caller may display it but only the Task/DAG Engine
+        // and Policy Engine decide admission.
+        TaskGraphSnapshot LoadTaskGraph(std::string const& projectId);
         void SetProjectApprovedEpoch(std::string const& projectId, std::uint64_t approvedEpoch);
 
         // ------------------------------------------------------------------

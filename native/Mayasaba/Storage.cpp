@@ -10839,6 +10839,85 @@ namespace mayasaba
         return out;
     }
 
+    TaskGraphSnapshot Storage::LoadTaskGraph(std::string const& projectId)
+    {
+        if (projectId.empty())
+            throw std::runtime_error("LoadTaskGraph requires a non-empty projectId");
+
+        std::lock_guard lock(mutex_);
+        TaskGraphSnapshot out;
+        out.projectId = projectId;
+
+        // One deferred read transaction around both statements. Each statement
+        // in WAL mode reads its own snapshot, so without the transaction a
+        // lease committed between them could be read beside a task list that
+        // does not contain its task -- and the projection would then report a
+        // dependency as MISSING from a torn read rather than from the store.
+        // A read transaction takes no write lock and mutates nothing.
+        Exec("BEGIN DEFERRED;");
+        try
+        {
+            {
+                Statement q(db_,
+                    "SELECT task_id, project_id, approved_epoch, graph_revision, task_contract_digest, state, "
+                    "assigned_cli, record_version, created_at_utc, updated_at_utc, work_request_id, snapshot_digest, "
+                    "dependencies_json, read_scope_json, write_scope_json, forbidden_paths_json, allowed_capabilities_json, "
+                    "blocking_criteria_json, write_capable, max_active_duration_ms, attempt_sequence, active_attempt_id, "
+                    "active_lease_id, minimum_valid_fencing_version, last_error_en "
+                    "FROM tasks WHERE project_id=?1 ORDER BY created_at_utc ASC, task_id ASC LIMIT ?2;");
+                Bind(q.value, 1, projectId);
+                // Read one past the bound so truncation is observable instead of assumed.
+                sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(kTaskGraphRowBound + 1));
+                int rc{};
+                while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+                    out.tasks.push_back(ReadTaskRow(q.value));
+                Check(rc, db_);
+            }
+            {
+                Statement q(db_,
+                    "SELECT lease_id, project_id, task_id, attempt_id, cli_key, session_id, approved_epoch, "
+                    "fencing_version, state, consumed_active_ms, created_at_utc, updated_at_utc, record_version, "
+                    "renew_count, fenced, issued_at_active_ms, expires_at_active_ms, max_expires_at_active_ms, last_error_en "
+                    "FROM leases WHERE project_id=?1 ORDER BY created_at_utc ASC, lease_id ASC LIMIT ?2;");
+                Bind(q.value, 1, projectId);
+                sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(kTaskGraphRowBound + 1));
+                int rc{};
+                while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+                    out.leases.push_back(ReadLeaseRow(q.value));
+                Check(rc, db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            // A read transaction holds no durable effect, but leaving it open
+            // would make every later statement on this connection join it. The
+            // shared cleanup proves the rollback instead of assuming it, and
+            // quarantines the connection if the transaction survived.
+            RollbackAfterFailure_locked();
+            throw;
+        }
+
+        std::string incomplete;
+        if (out.tasks.size() > kTaskGraphRowBound)
+        {
+            out.tasks.resize(kTaskGraphRowBound);
+            incomplete += "task rows";
+        }
+        if (out.leases.size() > kTaskGraphRowBound)
+        {
+            out.leases.resize(kTaskGraphRowBound);
+            incomplete += incomplete.empty() ? "lease rows" : " and lease rows";
+        }
+        if (!incomplete.empty())
+        {
+            out.complete = false;
+            out.incompleteReasonEn = "The task graph read reached its " + std::to_string(kTaskGraphRowBound) +
+                "-row bound for " + incomplete + "; this snapshot is incomplete and must not be read as the whole project.";
+        }
+        return out;
+    }
+
     FencingWatermarkRecord Storage::UpsertFencingWatermark(FencingWatermarkRecord const& watermark)
     {
         if (watermark.scopeKey.empty() || watermark.projectId.empty())

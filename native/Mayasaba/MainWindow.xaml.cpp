@@ -5,6 +5,7 @@
 #include "NavigationRecovery.h"
 #include "HeaderLayoutBudget.h"
 #include "RetentionPolicy.h"
+#include "CouncilComparisonProjection.h"
 #if __has_include("MainWindow.g.cpp")
 #include "MainWindow.g.cpp"
 #endif
@@ -954,6 +955,7 @@ namespace winrt::Mayasaba::implementation
         ActionCenterStatusText().Text(L"");
         ShowActionCenterDetailsButton().Visibility(Visibility::Collapsed);
         CollapseActionCenterDetails();
+        CollapseCouncilComparison();
 
         RefreshRecentProjects();
         motion_.Enter(FolderStack(), 10, 0);
@@ -1081,6 +1083,9 @@ namespace winrt::Mayasaba::implementation
         ActionCenterStatusText().Text(L"");
         ShowActionCenterDetailsButton().Visibility(Visibility::Collapsed);
         CollapseActionCenterDetails();
+        // The council sheet is bound to a project, so a new bound project
+        // supersedes it and any load still running for the previous one.
+        CollapseCouncilComparison();
 
         // Convert the page to timeline entries. Storage now returns oldest-first,
 // matching timeline presentation order (oldest at top).
@@ -6172,6 +6177,14 @@ namespace winrt::Mayasaba::implementation
                 CloseCommandPalette();
                 return;
             }
+            // The Council comparison sheet is a temporary overlay above the
+            // conversation, so it closes before the surfaces beneath it.
+            if (councilComparisonOpen_)
+            {
+                e.Handled(true);
+                CloseCouncilComparison();
+                return;
+            }
             // The Action Center detail is the topmost dismissible surface when open, so it
             // is closed first, exactly like the attachment preview.
             if (actionCenterDetailsOpen_)
@@ -7457,6 +7470,322 @@ namespace winrt::Mayasaba::implementation
         ActionCenterDetailsPanel().Visibility(Visibility::Collapsed);
         ActionCenterDetailsList().Children().Clear();
         ActionCenterDetailsSummaryText().Text(L"");
+    }
+
+    // ------------------------------------------------------------------
+    // Council comparison (UXE-05)
+    //
+    // A temporary dismissible sheet over the conversation. It projects the
+    // latest recorded Council Engine round for the bound project through
+    // CouncilComparisonProjection.h; it never proposes, critiques, synthesizes,
+    // binds a decision or infers participation from a missing record.
+    // ------------------------------------------------------------------
+
+    void MainWindow::OnShowCouncilComparison(IInspectable const&, RoutedEventArgs const&)
+    {
+        councilComparisonOpen_ = true;
+        CouncilComparisonList().Children().Clear();
+        CouncilComparisonSummaryText().Text(L"");
+        CouncilComparisonPanel().Visibility(Visibility::Visible);
+
+        // The menu flyout that invoked this closes after the handler returns and
+        // restores focus to its owning button, so focus is moved into the sheet on
+        // the next dispatcher turn. A weak reference keeps a closed window from
+        // being kept alive by the queued callback.
+        auto focusSheet = [weakThis = get_weak(), queue = DispatcherQueue()]()
+        {
+            queue.TryEnqueue([weakThis]()
+            {
+                if (auto self = weakThis.get())
+                    self->CloseCouncilComparisonButton().Focus(FocusState::Programmatic);
+            });
+        };
+
+        if (activeProject_.empty())
+        {
+            // Supersede any load that could still be running for a previous binding.
+            ++councilComparisonGeneration_;
+            CouncilComparisonStatusText().Text(
+                L"No project is bound, so there are no council records to show.");
+            focusSheet();
+            return;
+        }
+        if (!storage_)
+        {
+            ++councilComparisonGeneration_;
+            CouncilComparisonStatusText().Text(
+                L"The project store is unavailable, so council records cannot be read.");
+            focusSheet();
+            return;
+        }
+
+        CouncilComparisonStatusText().Text(L"Loading council records...");
+        // Store reads run on the serial lane; only the resulting text touches XAML.
+        LoadCouncilComparisonAsync(activeProject_, selectorGeneration_.load());
+        // Focus enters the sheet. The conversation behind it is untouched, so its
+        // reading position survives.
+        focusSheet();
+    }
+
+    void MainWindow::OnCloseCouncilComparison(IInspectable const&, RoutedEventArgs const&)
+    {
+        CloseCouncilComparison();
+    }
+
+    // Parameterless close so Escape and the Close button share one path and cannot
+    // diverge.
+    void MainWindow::CloseCouncilComparison()
+    {
+        councilComparisonOpen_ = false;
+        // A load still running for this sheet must not paint into it after it closed.
+        ++councilComparisonGeneration_;
+        CouncilComparisonPanel().Visibility(Visibility::Collapsed);
+        // Focus returns to the control that opened the sheet so keyboard position is
+        // not lost. The menu item itself is gone with its closed flyout, so the
+        // owning menu button is the stable opener.
+        MoreProjectActionsButton().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::CollapseCouncilComparison()
+    {
+        councilComparisonOpen_ = false;
+        ++councilComparisonGeneration_;
+        CouncilComparisonPanel().Visibility(Visibility::Collapsed);
+        CouncilComparisonList().Children().Clear();
+        CouncilComparisonSummaryText().Text(L"");
+        CouncilComparisonStatusText().Text(L"");
+    }
+
+    winrt::fire_and_forget MainWindow::LoadCouncilComparisonAsync(std::string projectId, uint64_t gen)
+    {
+        auto keepAlive = get_strong();
+        auto ui = DispatcherQueue();
+        uint64_t const seq = ++councilComparisonGeneration_;
+
+        std::optional<mayasaba::ui::CouncilComparisonView> projected;
+        std::string statusMessage;
+        std::uint32_t shownRoundNumber{0};
+        std::uint32_t recordedCurrentRound{0};
+        std::string latestPointId;
+        bool pointTerminal{false};
+        int pointTerminalOutcome{0};
+
+        try
+        {
+            co_await selectorQueue_.Background();
+
+            auto const points = storage_->ListCouncilDecisionPoints(projectId);
+            if (points.empty())
+            {
+                statusMessage = "No council rounds are recorded for this project.";
+            }
+            else
+            {
+                // The query orders by project point ordinal, but select the maximum
+                // explicitly so this does not silently depend on that ordering.
+                auto const* latestPoint = &points.front();
+                for (auto const& point : points)
+                {
+                    if (point.projectPointOrdinal >= latestPoint->projectPointOrdinal)
+                        latestPoint = &point;
+                }
+                latestPointId = latestPoint->decisionPointId;
+                recordedCurrentRound = latestPoint->currentRoundNumber;
+                pointTerminal = latestPoint->terminal;
+                pointTerminalOutcome = latestPoint->terminalOutcome;
+
+                auto const rounds = storage_->ListCouncilRoundsForPoint(latestPoint->decisionPointId);
+                if (rounds.empty())
+                {
+                    statusMessage = "The latest council decision point has no recorded rounds.";
+                }
+                else
+                {
+                    auto const* latestRound = &rounds.front();
+                    for (auto const& round : rounds)
+                    {
+                        if (round.roundNumber >= latestRound->roundNumber) latestRound = &round;
+                    }
+                    shownRoundNumber = latestRound->roundNumber;
+
+                    // SqliteCouncilRepository::GetRound delegates to
+                    // Storage::GetCouncilRound and is the owner-authorized decoder for
+                    // the stored round payload. There is no public deserializer, and
+                    // re-implementing the payload grammar here would duplicate the
+                    // Council Engine's representation.
+                    mayasaba::council::SqliteCouncilRepository repository{ *storage_ };
+                    auto const round = repository.GetRound(latestRound->roundId);
+                    if (!round || round->roundId.empty())
+                    {
+                        // The decoder returns an empty record rather than throwing on a
+                        // malformed payload, so an empty identity is the failure signal.
+                        statusMessage = "The latest council round record exists but its recorded payload could not be decoded.";
+                    }
+                    else if (round->projectId != projectId)
+                    {
+                        // Fail closed rather than show another project's round.
+                        statusMessage = "The latest council round record belongs to a different project, so it was not shown.";
+                    }
+                    else if (round->roundId != latestRound->roundId)
+                    {
+                        // The stored row and its payload disagree about identity; showing
+                        // either would be a guess.
+                        statusMessage = "The latest council round record's payload names a different round, so it was not shown.";
+                    }
+                    else
+                    {
+                        // Projection only. It reads the owner record and decides how
+                        // to present it; it binds nothing.
+                        projected = mayasaba::ui::ProjectCouncilRound(*round);
+                    }
+                }
+            }
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            statusMessage = "Council records could not be read: " + winrt::to_string(e.message());
+        }
+        catch (std::exception const& e)
+        {
+            statusMessage = std::string{ "Council records could not be read: " } + e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        // A superseded load, a closed sheet, a window that is closing or a different
+        // bound project all discard this completion silently and truthfully: the
+        // sheet never describes records it no longer represents.
+        if (windowClosed_ || !councilComparisonOpen_ || seq != councilComparisonGeneration_ ||
+            activeProject_ != projectId || selectorGeneration_.load() != gen)
+        {
+            co_return;
+        }
+
+        CouncilComparisonList().Children().Clear();
+        if (!statusMessage.empty())
+        {
+            CouncilComparisonStatusText().Text(Utf16(statusMessage));
+            CouncilComparisonSummaryText().Text(L"");
+            co_return;
+        }
+        if (!projected.has_value())
+        {
+            // Defensive: every path above either sets a message or a projection.
+            CouncilComparisonStatusText().Text(L"No council round could be projected.");
+            CouncilComparisonSummaryText().Text(L"");
+            co_return;
+        }
+
+        std::wstring status = L"Latest decision point ";
+        status += Utf16(latestPointId).c_str();
+        status += L" · showing recorded round ";
+        status += std::to_wstring(shownRoundNumber);
+        status += L".";
+        if (recordedCurrentRound != shownRoundNumber)
+        {
+            status += L" The decision point records round ";
+            status += std::to_wstring(recordedCurrentRound);
+            status += L" as current.";
+        }
+        if (pointTerminal)
+        {
+            status += L" The decision point is terminal: ";
+            if (pointTerminalOutcome >= 0 && pointTerminalOutcome <= 5)
+            {
+                status += Utf16(mayasaba::council::ExternalRoundOutcomeText(
+                    static_cast<mayasaba::council::ExternalRoundOutcome>(pointTerminalOutcome))).c_str();
+            }
+            else
+            {
+                // Never map an unreadable stored value onto a named outcome.
+                status += L"unreadable outcome value ";
+                status += std::to_wstring(pointTerminalOutcome);
+            }
+            status += L".";
+        }
+        CouncilComparisonStatusText().Text(
+            winrt::hstring{ status.c_str(), static_cast<std::uint32_t>(status.size()) });
+
+        RenderCouncilComparison(*projected);
+    }
+
+    void MainWindow::RenderCouncilComparison(mayasaba::ui::CouncilComparisonView const& view)
+    {
+        std::wstring summary = Utf16(view.summaryEn).c_str();
+        summary += view.structurallyComplete
+            ? L" Every required proposal, critique, synthesis and non-chair review is recorded."
+            : L" This round is not structurally complete: rows marked MISSING state exactly what is absent, and no result is inferred from an absent record.";
+        if (!view.contextDigest.empty())
+        {
+            summary += L" Context digest: ";
+            summary += Utf16(view.contextDigest).c_str();
+            summary += L".";
+        }
+        CouncilComparisonSummaryText().Text(
+            winrt::hstring{ summary.c_str(), static_cast<std::uint32_t>(summary.size()) });
+
+        std::string currentSection;
+        for (auto const& entry : view.rows)
+        {
+            if (entry.section != currentSection)
+            {
+                currentSection = entry.section;
+                auto heading = TextBlock();
+                heading.Style(Application::Current().Resources().Lookup(
+                    winrt::box_value(L"MayasabaSectionText")).as<Style>());
+                heading.TextWrapping(TextWrapping::Wrap);
+                heading.Margin(Thickness{ 0, 8, 0, 0 });
+                heading.Text(Utf16(currentSection));
+                CouncilComparisonList().Children().Append(heading);
+            }
+
+            auto row = StackPanel();
+            row.Spacing(2);
+
+            auto label = TextBlock();
+            label.Style(Application::Current().Resources().Lookup(
+                winrt::box_value(L"MayasabaBodyText")).as<Style>());
+            label.TextWrapping(TextWrapping::Wrap);
+            label.Text(Utf16(entry.label));
+            row.Children().Append(label);
+
+            auto value = TextBlock();
+            value.Style(Application::Current().Resources().Lookup(
+                winrt::box_value(L"MayasabaMicroText")).as<Style>());
+            value.TextWrapping(TextWrapping::Wrap);
+            value.Text(Utf16(entry.value));
+            row.Children().Append(value);
+
+            auto meta = TextBlock();
+            meta.Style(Application::Current().Resources().Lookup(
+                winrt::box_value(L"MayasabaMicroText")).as<Style>());
+            meta.TextWrapping(TextWrapping::Wrap);
+            std::wstring metaText = L"State: ";
+            metaText += Utf16(entry.state).c_str();
+            if (!entry.sourceId.empty())
+            {
+                metaText += L" · Source record: ";
+                metaText += Utf16(entry.sourceId).c_str();
+            }
+            else
+            {
+                metaText += L" · Source record: not recorded";
+            }
+            meta.Text(winrt::hstring{ metaText.c_str(), static_cast<std::uint32_t>(metaText.size()) });
+            meta.Foreground(
+                entry.state == "PRESENT" ? Token(L"MayasabaMutedBrush")
+                : (entry.state == "MISSING" || entry.state == "INCOMPLETE")
+                    ? Token(L"MayasabaAmberBrush")
+                    : Token(L"MayasabaDangerBrush"));
+            row.Children().Append(meta);
+
+            // Announce the row as one unit so a screen reader reads the projection
+            // rather than three unrelated fragments.
+            Automation::AutomationProperties::SetName(row,
+                Utf16(entry.section) + L": " + Utf16(entry.label) + L". State " +
+                Utf16(entry.state) + L".");
+
+            CouncilComparisonList().Children().Append(row);
+        }
     }
 
     // Builds the source-linked detail for every currently listed item from the existing

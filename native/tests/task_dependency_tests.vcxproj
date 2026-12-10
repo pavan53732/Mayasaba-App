@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- UXE-06 Task Dependency View suite.
+     The task/DAG and policy sources match task_workspace_tests.vcxproj. Storage.cpp and its
+     own link dependencies are added because TD-11/TD-12 exercise the new LoadTaskGraph
+     read against a real SQLite store; storage_tests.vcxproj proves that source set links. -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals"><ProjectGuid>{3B7C2D94-6E18-4A0F-8C51-9D2E74A1B603}</ProjectGuid><WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType><PlatformToolset>v143</PlatformToolset><CharacterSet>Unicode</CharacterSet></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup><OutDir>$(MSBuildProjectDirectory)\bin\</OutDir><IntDir>$(MSBuildProjectDirectory)\obj\task_dependency_tests\</IntDir><TrackFileAccess>false</TrackFileAccess></PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>..\Mayasaba;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>winsqlite3.lib;shell32.lib;ole32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <StackReserveSize>8388608</StackReserveSize>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="task_dependency_tests.cpp" />
+    <ClCompile Include="..\Mayasaba\Storage.cpp" />
+    <ClCompile Include="..\Mayasaba\ProjectRoot.cpp" />
+    <ClCompile Include="..\Mayasaba\AttachmentService.cpp" />
+    <ClCompile Include="..\Mayasaba\CanonicalJson.cpp" />
+    <ClCompile Include="..\Mayasaba\DeliveryContract.cpp" />
+    <ClCompile Include="..\Mayasaba\Sha256Hex.cpp" />
+    <ClCompile Include="..\Mayasaba\RetentionPolicy.cpp" />
+    <ClCompile Include="..\Mayasaba\TaskDagEngine.cpp" />
+    <ClCompile Include="..\Mayasaba\PolicyEngine.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

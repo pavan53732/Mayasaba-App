@@ -642,4 +642,13 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A `SendInput` INPUT union must be declared at its full native size.** Declaring only `KEYBDINPUT` makes `sizeof(INPUT)` too small on x64 and SendInput delivers nothing; pad the union to the largest member and record the call's return value. Posted `WM_KEYDOWN` also does not update modifier state, so shortcut probes with Ctrl need real input.
 - **Adding a criterion to a verdict harness means registering its id in the harness's criteria list as well as writing the check.** An unregistered id raises `KeyError` inside `run_guarded` and silently reports nothing.
 
+### 17.19 Durable rules from the UXE projection batch (2026-12-10)
+
+- **A pure projection over owner records must state absence and never infer it.** A missing proposal, critique, review or evidence step is an explicit row with its owning service named; a shorter list that a reader could mistake for a complete record is a defect.
+- **A diff's elision is part of its structure.** Trailing and leading unchanged runs become their own explicit elided rows, so a test asserts the number of *changed* hunks and the presence of elision markers, not the total hunk count.
+- **A projection test that includes `Storage.h` without linking `Storage.cpp` only works while it uses no non-inline symbol.** Once it exercises a real query (task graph, receipts) it must link `Storage.cpp` and its proven dependency set, otherwise the query test is fake.
+- **The workflow still creates only `taskContracts.front()` and marks it `READY` without consulting dependency readiness.** Dependencies are now materialized into the durable task row, but gating execution on the Task/DAG Engine is a workflow change that remains open and is recorded rather than silently fixed.
+- **A flyout restores focus to its opener after a click handler runs.** A handler that wants focus in the surface it opens must move it on the next dispatcher turn, and a detail sheet must be collapsed whenever the bound project changes so it can never describe another project's records.
+- **The provider enforces a concurrent-request limit for subagents.** Launching four at once produced a 429 that killed one before it started; resume the failed agent once a slot frees instead of relaunching it into the same limit.
+
 

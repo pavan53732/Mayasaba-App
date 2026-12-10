@@ -7742,3 +7742,50 @@ All runs used isolated store copies or private temporary directories; the produc
 - Live three-CLI evidence is unavailable on this machine (D-11 tie / missing pin).
 - A signed MSI and a live per-machine install lifecycle need administrator elevation and a trusted code-signing certificate.
 - Real per-CLI containment proof and the Windows release matrix (I8) remain open.
+
+## 42. UXE capability batch: council comparison UI, task dependencies, timeline, recovery, export and diff engine (2026-12-10)
+
+Artifact identity for this section:
+
+- `Mayasaba.exe` SHA-256 `2F2EC2F2931096B12640F8A2A784636391FEA42CBD3628E86E6231A7C6ED2772`
+- `MainWindow.xbf` SHA-256 `CEDF36F2DE018616C1AD30B3873CE5E25ACF56E852790F230ADA63318F507F19`
+- Source commit: the commit this section is published with. The harness records `git rev-parse HEAD`, which is the last commit, not the working tree; rely on the executable and XBF hashes.
+
+All runs used isolated store copies or private temporary directories; the production store was not opened.
+
+### 42.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `task_dependency_tests.exe` (new) | exit 0, `TD-01`..`TD-12`: canonical lossless dependency materialization, refusal instead of an empty list, strict bounded parsing, unresolved/missing dependency not eligible, resolved dependency eligible, project-scoped projection with foreign rows stated, absence stated, lease/attempt details only when authorized, determinism and bounds, accessible linear rows plus graph edges, bounded `LoadTaskGraph` against a real store, durable cycle rejected and no cycle participant eligible |
+| `evidence_export_tests.exe` (new) | exit 0, 12 groups: determinism, field-classified redaction of every sensitive class, project isolation, explicit missing sections, partial not certified, unloaded records refused, project/domain mismatch, oversized refusal, atomic write with destination expectations, interrupted write leaves no file, undecided destination, tampered bundle refused |
+| `evidence_timeline_tests.exe` (new) | exit 0, 22 checks: seven steps always projected, complete chain, empty chain states every absence, one missing owner blocks at its step, a recorded blocker is UNKNOWN and overrides delivery, identity preserved, source links, bounded text, determinism |
+| `native_diff_projection_tests.exe` (new) | exit 0, 24 checks: identical content, modification with line numbers, added/deleted files, digest mismatch refused without a diff, binary refused, explicit elision, bounded LCS with an explicit limited state, case-insensitive bounded search, unavailable content metadata-only, determinism |
+| `recovery_inspector_tests.exe` (new) | exit 0, `R-01`..`R-12`: one group per recovery source, UNKNOWN never converted to a retry, BLOCKED and UNKNOWN independent, project isolation, determinism, bounds, empty input states absence |
+| `council_comparison_tests.exe` | exit 0, 83 checks |
+| `command_palette_tests.exe` | exit 0, 108 checks |
+| `mcf_tests`, `evidence_grammar_tests`, `council_tests`, `storage_tests`, `task_workspace_tests`, `validation_pub_tests`, `turn_orchestration_tests`, `workflow_integration_tests`, `execution_tests`, `gateway_tests`, `layout_budget_tests`, `root_isolation_tests`, `canonical_vectors`, `perf_benchmarks`, `verify_ac_ai` | all exit 0 |
+| `validate_contract_registry.py` / `test_harness_oracles.py` | 124 checks PASS / 0 failures |
+| `test_accessibility_native.py` | **12 PASS, 2 INCONCLUSIVE, 0 FAIL** |
+| `test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop, 20 reduced-motion setting not observed by the window; criterion 23 PASS on this run) |
+
+### 42.2 Implemented
+
+- **UXE-05:** a temporary Council comparison sheet in Chat, opened from the more-actions menu, closed by Escape or its button. It loads the latest decision point and round on the serial background lane with a generation guard, projects through `CouncilComparisonProjection.h`, collapses whenever the bound project changes, and states missing participants instead of hiding them.
+- **UXE-06:** plan dependency edges are materialized into the durable task row (canonical sorted form matching the contract digest, refusing rather than writing an empty list), and `Storage::LoadTaskGraph` returns the project's tasks and leases in one bounded read transaction. `TaskDependencyProjection.h` provides the accessible linear row set as the primary representation with graph edges as a companion.
+- **UXE-07:** `EvidenceTimelineProjection.h` projects the seven-step chain from actual owner records, keeping event, observed and commit times distinct.
+- **UXE-10:** `RecoveryInspectorProjection.h` projects recovery obligations from directory-operation, cleanup-journal, publication-journal, handoff, task/lease and Action Center records, preserving UNKNOWN and BLOCKED as separate facts and offering only actions the owner record demonstrates.
+- **UXE-12:** `EvidenceExport.h/.cpp` assembles a deterministic, field-classified, default-deny redacted export bundle with a manifest, explicit omissions and per-section completeness, and writes it atomically with destination expectations.
+- **UXE-03 (partial):** `NativeDiffProjection.h` implements the bounded line diff (LCS with an explicit limited state), digest verification before any diff, binary refusal, explicit elision and search.
+
+### 42.3 Oracle corrections (test code only)
+
+- The diff test originally asserted one total hunk; trailing elision is a separate explicit hunk by design, so it now asserts one *changed* hunk plus elision markers.
+- The timeline projection was written against guessed field names and corrected to the actual owner records (`status`, `disposition`, `cliKey`, `allBlockingPassed`, `summaryId`) while compiling.
+
+### 42.4 Remaining limitations
+
+- UXE-03 durable content retention, the content-addressed store and its UI are not implemented; only the pure diff engine exists.
+- UXE-08 has no research engine or research records in native code; only citation-bearing evidence exists.
+- UXE-07, UXE-10 and UXE-12 have no UI wiring yet; UXE-06 has no dependency-gated execution in the workflow (the workflow still marks the first task READY without consulting the Task/DAG Engine).
+- Live three-CLI evidence is unavailable on this machine (D-11 tie / missing pin); the signed MSI lifecycle and I8 release matrix remain external.

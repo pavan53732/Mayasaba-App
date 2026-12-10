@@ -26,6 +26,10 @@
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 
+// UXE-05. Only the projection view crosses into the window header; the
+// projection itself is included by the implementation file.
+namespace mayasaba::ui { struct CouncilComparisonView; }
+
 namespace winrt::Mayasaba::implementation
 {
     struct MainWindow : MainWindowT<MainWindow>
@@ -96,6 +100,23 @@ namespace winrt::Mayasaba::implementation
         void CollapseActionCenterDetails();
         void OnMoreActionCenterItems(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnActionCenterItemClick(IInspectable const&, Microsoft::UI::Xaml::Controls::ItemClickEventArgs const&);
+        // Council comparison (UXE-05). A temporary sheet over Chat reached from the
+        // header's more-actions menu. Its rows are a read-only projection of the
+        // latest recorded Council Engine round; opening it binds nothing.
+        void OnShowCouncilComparison(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnCloseCouncilComparison(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Shared close path for the Close button and Escape.
+        void CloseCouncilComparison();
+        // Collapses and forgets the sheet, and supersedes any load still running.
+        // Used wherever the bound project changes, so it can never describe records
+        // that belong to another project.
+        void CollapseCouncilComparison();
+        // Builds the sectioned rows from the projection's read-only view.
+        void RenderCouncilComparison(mayasaba::ui::CouncilComparisonView const& view);
+        // Resolves the latest decision point and round off the UI thread on the
+        // serial store lane, projects there, and paints only on the UI thread.
+        // A generation counter discards a superseded completion.
+        winrt::fire_and_forget LoadCouncilComparisonAsync(std::string projectId, uint64_t gen);
         // Revalidates the selected item against its owning record before routing it, then
         // routes on the UI thread. The revalidation reads SQLite, so it must not run on the
         // UI thread; the routing itself must, because it drives existing UI entry points.
@@ -483,6 +504,12 @@ namespace winrt::Mayasaba::implementation
         // True while the source-linked detail is expanded. It survives a refresh so a
         // controller refresh does not close what the reader opened.
         bool actionCenterDetailsOpen_{false};
+
+        // Council comparison sheet state. The generation is incremented when a load
+        // starts and again whenever the sheet closes or the project changes, so a
+        // completion that lands afterwards paints nothing.
+        bool councilComparisonOpen_{false};
+        uint64_t councilComparisonGeneration_{0};
 
         // Drop handling guard and production ingestion coordinator
         // Guards retrieval only (GetStorageItemsAsync). The ingestion reservation that

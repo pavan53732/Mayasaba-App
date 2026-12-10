@@ -2,6 +2,7 @@
 #include "CanonicalJson.h"
 #include "NativeIds.h"
 #include "Sha256Hex.h"
+#include "TaskDependencyProjection.h"
 
 #include <windows.h>
 
@@ -1407,6 +1408,26 @@ namespace mayasaba::orchestrator
         taskRow.forbiddenPathsJson = "[\".git\"]";
         taskRow.writeCapable = true;
         taskRow.minimumValidFencingVersion = 1;
+
+        // The authorized plan revision is the only source of dependency edges.
+        // `draft` is the same revision that produced taskContractDigest above,
+        // so the stored list and the stored digest describe one plan. No edge is
+        // added, dropped or reordered: ApplyPlanDependencies records the plan's
+        // distinct identities in the canonical sorted form the digest was
+        // computed over. A plan identity that cannot be recorded refuses the
+        // materialization rather than writing "[]" as if there were no edges.
+        auto const dependencyMaterialization = taskview::ApplyPlanDependencies(taskRow, draft.dependencyTaskIds);
+        if (!dependencyMaterialization.applied)
+        {
+            run.phase = "BLOCKED";
+            run.blockedReasonEn = dependencyMaterialization.problemEn;
+            run.updatedAtUtc = decisions::UtcTimestampNow();
+            storage_.UpsertWorkflowRun(run);
+            out.errorEn = dependencyMaterialization.problemEn;
+            out.run = run;
+            return out;
+        }
+
         storage_.UpsertTask(taskRow);
 
         return ExecuteTaskAttemptAndDeliver(project, run, req, taskRow, detections, perInvocationBudget);
