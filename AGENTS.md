@@ -658,5 +658,7 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **In a C++20 coroutine, `return;` is a non-conforming extension (`C3773`); use `co_return;`.** A coroutine body can be hundreds of lines long, so check every early exit in it.
 - **The English-only gate is a word list, so test prose must use ordinary recognized English.** "beta" was refused as unrecognized, failing a test for a reason unrelated to what it tested.
 - **Fix the first failing assertion before reading later ones.** Earlier failures can change the state that later cases depend on, and a crash in a later case says nothing until the earlier ones pass.
+- **A batch wrapper whose toolchain path contains `(x86)` cannot put that path inside an `if (...)` block.** cmd.exe ends the block at the `)`, producing a misleading "was unexpected at this time" error; use `goto` labels instead. Batch files also need CRLF line endings.
+- **If the VS 18 Enterprise toolchain is unavailable, the app cannot be built; test projects can.** The v145/XAML app build needs VS 18 (the VS 2022 BuildTools instance fails with `MSB8036` even with an explicit SDK version). Plain v143 test projects build with the 2022 BuildTools through `C:\Users\pavan\bin\mayasaba-build-2022.cmd`. Report the app build as blocked rather than substituting a different toolchain.
 
 

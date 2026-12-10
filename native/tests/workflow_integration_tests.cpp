@@ -2,9 +2,11 @@
 #include "WorkflowCoordinator.h"
 #include "NativeIds.h"
 #include "Sha256Hex.h"
+#include "TaskDependencyProjection.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -190,6 +192,39 @@ namespace
         assert(!storage.LoadPublicationJournals(project.id).empty());
         assert(storage.LoadPublicationJournals(project.id).front().state == "PUBLISHED");
         assert(!storage.LoadDeliverySummaries(project.id).empty());
+
+        // Dependency-gated execution: every TaskContract of the authorized
+        // revision is materialized before anything runs, and the delivered task
+        // is the plan's task.
+        //
+        // RECORDED LIMIT, not a pass: this revision holds exactly one task
+        // contract because ApprovePlanAndExecute drafts one, and an intra-plan
+        // dependency cannot be expressed end-to-end at all -- PlanSyncService
+        // mints each draft's taskId during authorization, so a later draft has
+        // no identity to name an earlier one. Multi-task materialization and
+        // eligibility order are covered at the Task/DAG Engine level by
+        // task_dependency_tests.cpp.
+        auto const authorizedReq = wf.GetEngineeringRequest(planOut.requestId);
+        assert(authorizedReq.has_value() && authorizedReq->graphRevision.has_value());
+        auto const& planTasks = authorizedReq->graphRevision->taskContracts;
+        assert(!planTasks.empty());
+
+        auto const durableTasks = storage.LoadTasks(project.id);
+        assert(durableTasks.size() == planTasks.size());
+        for (auto const& planTask : planTasks)
+        {
+            auto const it = std::find_if(durableTasks.begin(), durableTasks.end(),
+                [&](TaskRecord const& row) { return row.taskId == planTask.taskId; });
+            assert(it != durableTasks.end() && "Every plan task must be materialized as a durable TaskRecord");
+            assert(it->state == "COMPLETED");
+            assert(it->graphRevision == planTask.graphRevision);
+            assert(it->taskContractDigest == planTask.contractDigest);
+
+            TaskRecord materialized;
+            assert(mayasaba::taskview::ApplyPlanDependencies(materialized, planTask.dependencyTaskIds).applied);
+            assert(it->dependenciesJson == materialized.dependenciesJson);
+        }
+        assert(execOut.taskId == planTasks.front().taskId);
 
         std::cout << "[W-1] PASSED\n";
     }

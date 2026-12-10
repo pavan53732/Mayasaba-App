@@ -1389,48 +1389,412 @@ namespace mayasaba::orchestrator
             return out;
         }
 
-        // Materialize durable TaskRecord from PlanSync TaskContractDraft.
-        auto const& draft = req.graphRevision->taskContracts.front();
-        TaskRecord taskRow;
-        taskRow.taskId = draft.taskId;
-        taskRow.projectId = project.id;
-        taskRow.approvedEpoch = project.approvedEpoch;
-        taskRow.graphRevision = draft.graphRevision;
-        taskRow.taskContractDigest = draft.contractDigest;
-        taskRow.state = "READY";
-        taskRow.assignedCli = gateway::CliKey(draft.assignedCli);
-        taskRow.recordVersion = 1;
-        taskRow.createdAtUtc = decisions::UtcTimestampNow();
-        taskRow.updatedAtUtc = taskRow.createdAtUtc;
-        taskRow.workRequestId = req.workRequestId;
-        taskRow.snapshotDigest = barrier.contextDigest;
-        taskRow.writeScopeJson = "[\".\"]";
-        taskRow.forbiddenPathsJson = "[\".git\"]";
-        taskRow.writeCapable = true;
-        taskRow.minimumValidFencingVersion = 1;
+        return ExecutePlanTaskGraph(project, run, req, barrier.contextDigest, detections, perInvocationBudget);
+    }
 
-        // The authorized plan revision is the only source of dependency edges.
-        // `draft` is the same revision that produced taskContractDigest above,
-        // so the stored list and the stored digest describe one plan. No edge is
-        // added, dropped or reordered: ApplyPlanDependencies records the plan's
-        // distinct identities in the canonical sorted form the digest was
-        // computed over. A plan identity that cannot be recorded refuses the
-        // materialization rather than writing "[]" as if there were no edges.
-        auto const dependencyMaterialization = taskview::ApplyPlanDependencies(taskRow, draft.dependencyTaskIds);
-        if (!dependencyMaterialization.applied)
+    WorkflowOutcome WorkflowCoordinator::ExecutePlanTaskGraph(
+        ProjectRecord const& project,
+        WorkflowRunRecord& run,
+        plansync::EngineeringRequestRecord const& req,
+        std::string const& planSnapshotDigest,
+        std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections,
+        std::chrono::milliseconds perInvocationBudget)
+    {
+        WorkflowOutcome out;
+        out.workflowId = run.workflowId;
+        out.requestId = req.requestId;
+
+        auto block = [&](std::string const& reason) -> WorkflowOutcome
         {
             run.phase = "BLOCKED";
-            run.blockedReasonEn = dependencyMaterialization.problemEn;
+            run.blockedReasonEn = reason;
             run.updatedAtUtc = decisions::UtcTimestampNow();
             storage_.UpsertWorkflowRun(run);
-            out.errorEn = dependencyMaterialization.problemEn;
+            out.ok = false;
+            out.phase = run.phase;
+            out.errorEn = reason;
             out.run = run;
             return out;
+        };
+
+        if (!req.graphRevision.has_value() || req.graphRevision->taskContracts.empty())
+        {
+            return block("The authorized plan revision contains no task contracts; nothing was executed.");
+        }
+        auto const& drafts = req.graphRevision->taskContracts;
+
+        // ------------------------------------------------------------------
+        // 1. Materialize EVERY task contract of the authorized revision
+        //    before executing any of them.
+        // ------------------------------------------------------------------
+        std::vector<TaskRecord> taskRows;
+        taskRows.reserve(drafts.size());
+        for (auto const& draft : drafts)
+        {
+            if (auto const existing = storage_.GetTask(draft.taskId))
+            {
+                // A resumed or retried run already has a durable row. Keep its
+                // attempt, lease and fencing fields: rematerializing would erase
+                // the checkpoint this run resumes from, and its dependency list
+                // was written from the same authorized revision.
+                taskRows.push_back(*existing);
+                continue;
+            }
+
+            TaskRecord taskRow;
+            taskRow.taskId = draft.taskId;
+            taskRow.projectId = project.id;
+            taskRow.approvedEpoch = project.approvedEpoch;
+            taskRow.graphRevision = draft.graphRevision;
+            taskRow.taskContractDigest = draft.contractDigest;
+            // Nothing is READY merely because it was materialized. The
+            // Task/DAG Engine's dependency evaluation below is what promotes a
+            // task, so a first task that depends on another cannot run first.
+            taskRow.state = "WAITING_DEPENDENCY";
+            taskRow.assignedCli = gateway::CliKey(draft.assignedCli);
+            taskRow.recordVersion = 1;
+            taskRow.createdAtUtc = decisions::UtcTimestampNow();
+            taskRow.updatedAtUtc = taskRow.createdAtUtc;
+            taskRow.workRequestId = req.workRequestId;
+            taskRow.snapshotDigest = planSnapshotDigest;
+            taskRow.writeScopeJson = "[\".\"]";
+            taskRow.forbiddenPathsJson = "[\".git\"]";
+            taskRow.writeCapable = true;
+            taskRow.minimumValidFencingVersion = 1;
+
+            // The authorized plan revision is the only source of dependency
+            // edges. `draft` is the same revision that produced
+            // taskContractDigest above, so the stored list and the stored digest
+            // describe one plan. No edge is added, dropped or reordered:
+            // ApplyPlanDependencies records the plan's distinct identities in
+            // the canonical sorted form the digest was computed over. A plan
+            // identity that cannot be recorded refuses the materialization
+            // rather than writing "[]" as if there were no edges.
+            auto const dependencyMaterialization = taskview::ApplyPlanDependencies(taskRow, draft.dependencyTaskIds);
+            if (!dependencyMaterialization.applied)
+            {
+                return block(dependencyMaterialization.problemEn);
+            }
+
+            storage_.UpsertTask(taskRow);
+            taskRows.push_back(std::move(taskRow));
         }
 
-        storage_.UpsertTask(taskRow);
+        // ------------------------------------------------------------------
+        // 2. Register the whole revision with the Task/DAG Engine and validate
+        //    it as one graph BEFORE any execution. A cycle, a self edge or a
+        //    dependency on a task this revision does not contain is refused
+        //    here, with every task still untouched.
+        //
+        //    The engine is rebuilt from durable state for this call rather than
+        //    reusing one that carries tasks from an earlier plan: a refused
+        //    cyclic plan must not poison every later attempt in the session.
+        // ------------------------------------------------------------------
+        tasks::TaskDagEngine planEngine;
+        for (std::size_t i = 0; i < drafts.size(); ++i)
+        {
+            auto const& row = taskRows[i];
+            auto const& draft = drafts[i];
 
-        return ExecuteTaskAttemptAndDeliver(project, run, req, taskRow, detections, perInvocationBudget);
+            // A durably COMPLETED task is delivered work, not outstanding work.
+            // Registering it would let the engine hand it back as eligible and
+            // re-execute it. Its dependents already had the satisfied edge
+            // removed below, so leaving it out of the engine graph is complete.
+            if (row.state == "COMPLETED") continue;
+
+            auto const parsed = taskview::ParseDependencyList(row.dependenciesJson);
+            if (!parsed.readable)
+            {
+                return block("Task " + row.taskId + " dependencies cannot be read: " + parsed.problemEn);
+            }
+
+            // An edge to a durably COMPLETED task is already satisfied and is
+            // not given to the engine as outstanding work. Keeping it would
+            // make the engine wait on, or even re-run, delivered work. Every
+            // other edge stays and is decided by the engine alone.
+            std::vector<std::string> outstandingDependencies;
+            for (auto const& dependencyId : parsed.taskIds)
+            {
+                auto const dependencyRow = storage_.GetTask(dependencyId);
+                if (dependencyRow && dependencyRow->projectId == project.id &&
+                    dependencyRow->state == "COMPLETED")
+                {
+                    continue;
+                }
+                outstandingDependencies.push_back(dependencyId);
+            }
+
+            tasks::TaskContract tc;
+            tc.taskId = row.taskId;
+            tc.workRequestId = row.workRequestId;
+            tc.projectId = project.id;
+            tc.approvedEpoch = project.approvedEpoch;
+            tc.graphRevision = row.graphRevision;
+            tc.snapshotDigest = row.snapshotDigest;
+            tc.assignedCli = ToPolicyCli(CliFromKey(row.assignedCli));
+            tc.dependencies = outstandingDependencies;
+            tc.writeScope = { L"." };
+            tc.forbiddenPaths = { L".git" };
+            // The engine requires at least one acceptance criterion before it
+            // authorizes a task; the plan's oracles are that criterion set.
+            tc.blockingCriteriaIds = draft.acceptanceOracles;
+            tc.writeCapable = true;
+
+            if (!planEngine.GetTask(tc.taskId))
+            {
+                auto const created = planEngine.CreateTask(tc);
+                if (!created.ok)
+                {
+                    return block("The Task/DAG Engine refused task " + row.taskId + ": " + created.messageEn);
+                }
+            }
+        }
+
+        for (auto const& row : taskRows)
+        {
+            if (row.state == "COMPLETED") continue;
+            auto const engineTask = planEngine.GetTask(row.taskId);
+            if (!engineTask)
+            {
+                return block("Task " + row.taskId + " is not registered with the Task/DAG Engine.");
+            }
+            if (engineTask->state == tasks::TaskState::Proposed)
+            {
+                auto const authorized =
+                    planEngine.AuthorizeTask(row.taskId, engineTask->recordVersion, project.approvedEpoch);
+                if (!authorized.ok)
+                {
+                    return block("The Task/DAG Engine refused to authorize task " + row.taskId + ": " +
+                        authorized.messageEn);
+                }
+            }
+        }
+
+        auto const dag = planEngine.ValidateDag(project.id);
+        if (!dag.valid)
+        {
+            return block("The authorized plan's task graph is invalid and nothing was executed: " + dag.messageEn);
+        }
+
+        // ------------------------------------------------------------------
+        // 3. Execute in the order the Engine's eligibility decides.
+        //
+        // Eligibility is the engine's READY state, produced by
+        // EvaluateTaskDependencies from COMPLETED dependencies over a validated
+        // acyclic graph, filtered by SelectParallelEligibleTasks for holds,
+        // active leases and write-scope conflicts. List position is never used
+        // to decide *whether* a task may run; among tasks the engine reports
+        // eligible, the plan's declaration order is only the deterministic tie
+        // break, so two runs over the same plan pick the same next task.
+        // ------------------------------------------------------------------
+        std::vector<std::string> const planOrder = [&drafts] {
+            std::vector<std::string> ids;
+            ids.reserve(drafts.size());
+            for (auto const& draft : drafts) ids.push_back(draft.taskId);
+            return ids;
+        }();
+
+        std::size_t executedThisRun = 0;
+        std::string lastExecutedTaskId;
+        WorkflowOutcome lastExecuted;
+
+        while (true)
+        {
+            std::vector<std::string> outstanding;
+            for (auto const& row : taskRows)
+            {
+                if (row.state != "COMPLETED") outstanding.push_back(row.taskId);
+            }
+            if (outstanding.empty()) break;
+
+            // Ask the engine for the dependency verdict of every outstanding
+            // task and record it on the durable row.
+            std::vector<std::string> waitingOn;
+            for (auto& row : taskRows)
+            {
+                if (row.state == "COMPLETED") continue;
+
+                auto engineTask = planEngine.GetTask(row.taskId);
+                if (!engineTask)
+                {
+                    return block("Task " + row.taskId + " is not registered with the Task/DAG Engine.");
+                }
+                if (engineTask->state != tasks::TaskState::Completed)
+                {
+                    auto const evaluated = planEngine.EvaluateTaskDependencies(row.taskId);
+                    if (!evaluated.ok)
+                    {
+                        return block("The Task/DAG Engine could not evaluate task " + row.taskId + ": " +
+                            evaluated.messageEn);
+                    }
+                    engineTask = planEngine.GetTask(row.taskId);
+                }
+                if (!engineTask)
+                {
+                    return block("Task " + row.taskId + " disappeared from the Task/DAG Engine.");
+                }
+                if (engineTask->state == tasks::TaskState::Completed) continue;
+
+                std::string const engineState = tasks::TaskStateName(engineTask->state);
+                if (row.state != engineState)
+                {
+                    row.state = engineState;
+                    row.updatedAtUtc = decisions::UtcTimestampNow();
+                    storage_.UpsertTask(row);
+                }
+                if (engineTask->state == tasks::TaskState::WaitingDependency)
+                {
+                    waitingOn.push_back(row.taskId);
+                }
+            }
+
+            auto const eligible = planEngine.SelectParallelEligibleTasks(project.id);
+            std::string nextTaskId;
+            for (auto const& planTaskId : planOrder)
+            {
+                if (std::find(eligible.begin(), eligible.end(), planTaskId) != eligible.end())
+                {
+                    nextTaskId = planTaskId;
+                    break;
+                }
+            }
+            if (nextTaskId.empty())
+            {
+                std::string reason = "No task of the authorized plan is eligible to execute while " +
+                    std::to_string(outstanding.size()) + " task(s) remain.";
+                if (!waitingOn.empty())
+                {
+                    reason += " Waiting on dependencies:";
+                    for (auto const& taskId : waitingOn)
+                    {
+                        std::string dependenciesText;
+                        for (auto const& row : taskRows)
+                        {
+                            if (row.taskId != taskId) continue;
+                            auto const deps = taskview::ParseDependencyList(row.dependenciesJson);
+                            for (auto const& dependencyId : deps.taskIds)
+                            {
+                                if (!dependenciesText.empty()) dependenciesText += ", ";
+                                dependenciesText += dependencyId;
+                            }
+                        }
+                        reason += " " + taskId + " (WAITING_DEPENDENCY on " +
+                            (dependenciesText.empty() ? std::string("unrecorded dependencies") : dependenciesText) + ")";
+                    }
+                    reason += ".";
+                }
+                return block(reason);
+            }
+
+            // Stop/cancel is honored between tasks: no task starts after Stop.
+            if (!orchestrator_.IsProjectStarted(project.id))
+            {
+                return block("Stop was requested between plan tasks; task " + nextTaskId +
+                    " and the tasks after it were not executed.");
+            }
+
+            TaskRecord* row = nullptr;
+            for (auto& candidate : taskRows)
+            {
+                if (candidate.taskId == nextTaskId) row = &candidate;
+            }
+            if (row == nullptr)
+            {
+                return block("Eligible task " + nextTaskId + " has no materialized durable row.");
+            }
+
+            // Lease admission through the Task/DAG Engine: this is the
+            // authority check that turns eligibility into a grant, and it is
+            // what keeps a not-yet-ready task from running.
+            auto const sessionIds = ResolveSessionIds(storage_, project.id);
+            gateway::Cli const assignedCli = CliFromKey(row->assignedCli);
+            tasks::LeaseAdmissionContext leaseContext;
+            leaseContext.projectId = project.id;
+            leaseContext.currentApprovedEpoch = project.approvedEpoch;
+            leaseContext.currentGraphRevision = req.graphRevision->graphRevision;
+            leaseContext.currentSnapshotDigest = row->snapshotDigest;
+            leaseContext.sessionId = sessionIds[static_cast<std::size_t>(assignedCli)];
+            leaseContext.projectOpen = !project.closed;
+            leaseContext.startPermissionActive = true;
+            leaseContext.stopHold = false;
+            leaseContext.paused = false;
+            leaseContext.contextApplied = true;
+            leaseContext.barrierSatisfied = true;
+            leaseContext.confinementProven = true;
+            leaseContext.nowActiveMs = NowActiveMs();
+            leaseContext.leaseDurationMs = 3600000ULL;
+
+            auto const engineLease = planEngine.RequestAndGrantLease(nextTaskId, leaseContext);
+            if (!engineLease.ok || !engineLease.lease.has_value())
+            {
+                return block("The Task/DAG Engine refused to grant a lease for task " + nextTaskId + ": " +
+                    engineLease.messageEn);
+            }
+
+            row->state = "READY";
+            row->lastErrorEn.clear();
+            row->updatedAtUtc = decisions::UtcTimestampNow();
+            storage_.UpsertTask(*row);
+
+            // The existing attempt/lease/delivery path is used unchanged; the
+            // engine lease above is the dependency-scheduling authority, and the
+            // storage lease inside the attempt remains the execution authority.
+            run.active = true;
+            WorkflowOutcome const attempt =
+                ExecuteTaskAttemptAndDeliver(project, run, req, *row, detections, perInvocationBudget);
+
+            std::string const engineDiagnostic = attempt.ok
+                ? "Task attempt verified and delivered."
+                : (attempt.errorEn.empty() ? attempt.messageEn : attempt.errorEn);
+            auto const engineResult = planEngine.SubmitAttemptResult(
+                nextTaskId,
+                engineLease.lease->attemptId,
+                engineLease.lease->leaseId,
+                engineLease.lease->fencingVersion,
+                project.approvedEpoch,
+                NowActiveMs(),
+                attempt.ok,
+                attempt.ok,
+                engineDiagnostic);
+
+            if (!attempt.ok)
+            {
+                // The execution path already recorded the failure on the task and
+                // run rows. Return it unchanged; dependent tasks stay waiting.
+                return attempt;
+            }
+            if (!engineResult.ok)
+            {
+                return block("Task " + nextTaskId + " was delivered, but the Task/DAG Engine could not confirm " +
+                    "completion: " + engineResult.messageEn + " Dependent tasks were not executed.");
+            }
+
+            ++executedThisRun;
+            lastExecutedTaskId = nextTaskId;
+            lastExecuted = attempt;
+        }
+
+        // ------------------------------------------------------------------
+        // 4. One run identity, an aggregate outcome.
+        // ------------------------------------------------------------------
+        run.phase = "DELIVERED";
+        run.active = false;
+        run.blockedReasonEn.clear();
+        run.updatedAtUtc = decisions::UtcTimestampNow();
+        storage_.UpsertWorkflowRun(run);
+
+        out.ok = true;
+        out.delivered = true;
+        out.phase = run.phase;
+        out.taskId = lastExecutedTaskId;
+        out.run = run;
+        out.deliverySummary = lastExecuted.deliverySummary;
+        out.messageEn = "All " + std::to_string(taskRows.size()) +
+            " plan task(s) are COMPLETED; " + std::to_string(executedThisRun) +
+            " executed in this run" +
+            (lastExecutedTaskId.empty() ? "." : ", last executed task: " + lastExecutedTaskId + ".") +
+            (lastExecuted.messageEn.empty() ? "" : " " + lastExecuted.messageEn);
+        return out;
     }
 
     WorkflowOutcome WorkflowCoordinator::ExecuteTaskAttemptAndDeliver(
@@ -1892,6 +2256,18 @@ namespace mayasaba::orchestrator
             return ExecuteBarrierAndTask(*projOpt, run, *reqOpt, detections, perInvocationBudget);
         }
 
+        // Resume through the dependency-gated plan loop when the run has an
+        // authorized graph revision. It considers every task of the revision,
+        // never re-executes a COMPLETED row, and re-admits the interrupted task
+        // with a fresh fenced attempt in dependency order. The barrier was
+        // released before the interruption, so it is not re-run here.
+        if (reqOpt->graphRevision.has_value())
+        {
+            return ExecutePlanTaskGraph(
+                *projOpt, run, *reqOpt, targetTask->snapshotDigest, detections, perInvocationBudget);
+        }
+
+        // Legacy runs without a graph revision keep the single-task path.
         // Ensure task is READY for fresh fenced attempt.
         targetTask->state = "READY";
         targetTask->lastErrorEn.clear();

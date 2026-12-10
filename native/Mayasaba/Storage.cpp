@@ -4889,6 +4889,55 @@ namespace mayasaba
                  "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
             Exec("CREATE INDEX IF NOT EXISTS diff_content_capture_ops_publication ON diff_content_capture_ops(publication_id);");
 
+            // ------------------------------------------------------------------
+            // UXE-08 research records. Additive tables within the current
+            // compatibility version: an older build ignores them, and the version
+            // is not raised for them. They are durable records only; the research
+            // engine that would produce them does not exist yet.
+            // ------------------------------------------------------------------
+            Exec("CREATE TABLE IF NOT EXISTS research_sessions("
+                 "session_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "question_id TEXT NOT NULL,"
+                 "question_en TEXT NOT NULL DEFAULT '',"
+                 "authorized_scope_digest TEXT NOT NULL DEFAULT '',"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "participating_clis TEXT NOT NULL DEFAULT '',"
+                 "state TEXT NOT NULL,"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS research_sessions_project ON research_sessions(project_id, created_at_utc);");
+            Exec("CREATE INDEX IF NOT EXISTS research_sessions_question ON research_sessions(project_id, question_id);");
+
+            Exec("CREATE TABLE IF NOT EXISTS research_findings("
+                 "finding_id TEXT PRIMARY KEY,"
+                 "session_id TEXT NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "producing_cli TEXT NOT NULL,"
+                 "claim_en TEXT NOT NULL,"
+                 "freshness_utc TEXT NOT NULL DEFAULT '',"
+                 "verification_state TEXT NOT NULL,"
+                 "contradiction_finding_id TEXT NOT NULL DEFAULT '',"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS research_findings_project ON research_findings(project_id, session_id, finding_id);");
+
+            Exec("CREATE TABLE IF NOT EXISTS research_finding_sources("
+                 "finding_id TEXT NOT NULL,"
+                 "ordinal INTEGER NOT NULL,"
+                 "project_id TEXT NOT NULL,"
+                 "title TEXT NOT NULL DEFAULT '',"
+                 "origin TEXT NOT NULL DEFAULT '',"
+                 "path_or_url TEXT NOT NULL DEFAULT '',"
+                 "start_line INTEGER NOT NULL DEFAULT 0,"
+                 "end_line INTEGER NOT NULL DEFAULT 0,"
+                 "sha256 TEXT NOT NULL DEFAULT '',"
+                 "verified INTEGER NOT NULL DEFAULT 0,"
+                 "accessed_at_utc TEXT NOT NULL DEFAULT '',"
+                 "PRIMARY KEY(finding_id, ordinal));");
+            Exec("CREATE INDEX IF NOT EXISTS research_finding_sources_project ON research_finding_sources(project_id, finding_id);");
+
             Exec("PRAGMA user_version=7;");
             Exec("COMMIT;");
             if (!backupPathForManifest.empty())
@@ -12079,6 +12128,440 @@ namespace mayasaba
             out.push_back(std::move(r));
         }
         Check(rc, db_);
+        return out;
+    }
+
+    // ----------------------------------------------------------------------
+    // UXE-08 research records.
+    //
+    // These methods record what an authorized research operation would have
+    // produced. They neither run, authorize nor simulate research, and they
+    // never mark a citation verified: `verified` is stored exactly as the
+    // caller recorded it from an actual verification observation.
+    // ----------------------------------------------------------------------
+    namespace
+    {
+        // Bounded sizes for research records (AGENTS.md §11).
+        constexpr std::size_t kMaxResearchIdBytes = 256;
+        constexpr std::size_t kMaxResearchQuestionBytes = 8000;
+        constexpr std::size_t kMaxResearchClaimBytes = 16000;
+        constexpr std::size_t kMaxResearchDigestBytes = 256;
+        constexpr std::size_t kMaxResearchStateBytes = 64;
+        constexpr std::size_t kMaxResearchCliKeyBytes = 64;
+        constexpr std::size_t kMaxResearchSourceTitleBytes = 500;
+        constexpr std::size_t kMaxResearchSourceOriginBytes = 200;
+        constexpr std::size_t kMaxResearchPathOrUrlBytes = 4096;
+        constexpr std::size_t kMaxResearchTimestampBytes = 40;
+        constexpr std::size_t kMaxResearchSourcesPerFinding = 64;
+        constexpr std::size_t kMaxResearchParticipatingClis = 16;
+
+        void RequireBoundedResearchField(std::string_view value, std::size_t limit, char const* field)
+        {
+            if (value.size() > limit)
+                throw std::runtime_error(std::string(field) + " exceeds the bounded size of " +
+                                         std::to_string(limit) + " bytes");
+            if (value.find('\0') != std::string_view::npos)
+                throw std::runtime_error(std::string(field) + " contains an embedded NUL");
+        }
+
+        bool IsLowercaseSha256(std::string_view value)
+        {
+            if (value.size() != 64) return false;
+            for (char c : value)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            return true;
+        }
+
+        // CLI keys are registered technical identities (letters, digits and
+        // hyphens). They are joined with commas in one TEXT cell, so a key that
+        // could contain the separator is refused instead of encoded.
+        void ValidateResearchCliKey(std::string_view cli)
+        {
+            if (cli.empty()) throw std::runtime_error("A research participant CLI key is empty");
+            RequireBoundedResearchField(cli, kMaxResearchCliKeyBytes, "participating CLI key");
+            for (char c : cli)
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+                    throw std::runtime_error("A research participant CLI key contains an unsupported character");
+        }
+
+        std::string JoinResearchCliKeys(std::vector<std::string> const& clis)
+        {
+            std::string out;
+            for (std::size_t i = 0; i < clis.size(); ++i)
+            {
+                if (i) out.push_back(',');
+                out += clis[i];
+            }
+            return out;
+        }
+
+        std::vector<std::string> SplitResearchCliKeys(std::string const& text)
+        {
+            std::vector<std::string> out;
+            std::size_t start = 0;
+            while (start < text.size())
+            {
+                auto const comma = text.find(',', start);
+                auto const end = comma == std::string::npos ? text.size() : comma;
+                if (end > start) out.push_back(text.substr(start, end - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            return out;
+        }
+
+        void ValidateResearchSession(ResearchSessionStorageRecord const& s)
+        {
+            if (s.sessionId.empty() || s.projectId.empty() || s.questionId.empty() || s.state.empty())
+                throw std::runtime_error(
+                    "Invalid ResearchSessionStorageRecord: sessionId, projectId, questionId and state are required");
+            RequireBoundedResearchField(s.sessionId, kMaxResearchIdBytes, "sessionId");
+            RequireBoundedResearchField(s.projectId, kMaxResearchIdBytes, "projectId");
+            RequireBoundedResearchField(s.questionId, kMaxResearchIdBytes, "questionId");
+            RequireBoundedResearchField(s.questionEn, kMaxResearchQuestionBytes, "questionEn");
+            RequireBoundedResearchField(s.authorizedScopeDigest, kMaxResearchDigestBytes, "authorizedScopeDigest");
+            RequireBoundedResearchField(s.contextDigest, kMaxResearchDigestBytes, "contextDigest");
+            RequireBoundedResearchField(s.state, kMaxResearchStateBytes, "state");
+            RequireBoundedResearchField(s.createdAtUtc, kMaxResearchTimestampBytes, "createdAtUtc");
+            RequireBoundedResearchField(s.updatedAtUtc, kMaxResearchTimestampBytes, "updatedAtUtc");
+            if (s.participatingClis.size() > kMaxResearchParticipatingClis)
+                throw std::runtime_error("A research session records more participating CLIs than the bounded maximum");
+            for (auto const& cli : s.participatingClis) ValidateResearchCliKey(cli);
+        }
+
+        void ValidateResearchFinding(ResearchFindingStorageRecord const& f)
+        {
+            if (f.findingId.empty() || f.sessionId.empty() || f.projectId.empty() || f.producingCli.empty() ||
+                f.claimEn.empty() || f.verificationState.empty())
+                throw std::runtime_error(
+                    "Invalid ResearchFindingStorageRecord: findingId, sessionId, projectId, producingCli, "
+                    "claimEn and verificationState are required");
+            RequireBoundedResearchField(f.findingId, kMaxResearchIdBytes, "findingId");
+            RequireBoundedResearchField(f.sessionId, kMaxResearchIdBytes, "sessionId");
+            RequireBoundedResearchField(f.projectId, kMaxResearchIdBytes, "projectId");
+            ValidateResearchCliKey(f.producingCli);
+            RequireBoundedResearchField(f.claimEn, kMaxResearchClaimBytes, "claimEn");
+            RequireBoundedResearchField(f.freshnessUtc, kMaxResearchTimestampBytes, "freshnessUtc");
+            RequireBoundedResearchField(f.verificationState, kMaxResearchStateBytes, "verificationState");
+            RequireBoundedResearchField(f.contradictionFindingId, kMaxResearchIdBytes, "contradictionFindingId");
+            if (f.contradictionFindingId == f.findingId)
+                throw std::runtime_error("A research finding cannot record itself as its own contradiction");
+            if (f.sources.size() > kMaxResearchSourcesPerFinding)
+                throw std::runtime_error("A research finding records more source citations than the bounded maximum");
+            for (auto const& source : f.sources)
+            {
+                RequireBoundedResearchField(source.title, kMaxResearchSourceTitleBytes, "source title");
+                RequireBoundedResearchField(source.origin, kMaxResearchSourceOriginBytes, "source origin");
+                RequireBoundedResearchField(source.pathOrUrl, kMaxResearchPathOrUrlBytes, "source path or URL identity");
+                RequireBoundedResearchField(source.accessedAtUtc, kMaxResearchTimestampBytes, "source accessedAtUtc");
+                if (!source.sha256.empty() && !IsLowercaseSha256(source.sha256))
+                    throw std::runtime_error("A source citation sha256 is not 64 lowercase hexadecimal characters");
+                if (source.startLine == 0 && source.endLine != 0)
+                    throw std::runtime_error("A source citation records an end line without a start line");
+                if (source.startLine != 0 && source.endLine < source.startLine)
+                    throw std::runtime_error("A source citation line range ends before it starts");
+            }
+        }
+    }
+
+    void Storage::SaveResearchSession(ResearchSessionStorageRecord const& s)
+    {
+        ValidateResearchSession(s);
+        std::lock_guard lock(mutex_);
+        // Admission before any statement is prepared (AGENTS.md §11).
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            {
+                Statement existing(db_,
+                    "SELECT project_id, question_id, question_en, authorized_scope_digest, approved_epoch, "
+                    "context_digest FROM research_sessions WHERE session_id=?1;");
+                Bind(existing.value, 1, s.sessionId);
+                int const rc = sqlite3_step(existing.value);
+                if (rc == SQLITE_ROW)
+                {
+                    bool const sameIdentity =
+                        Text(existing.value, 0) == s.projectId &&
+                        Text(existing.value, 1) == s.questionId &&
+                        Text(existing.value, 2) == s.questionEn &&
+                        Text(existing.value, 3) == s.authorizedScopeDigest &&
+                        static_cast<std::uint64_t>(sqlite3_column_int64(existing.value, 4)) == s.approvedEpoch &&
+                        Text(existing.value, 5) == s.contextDigest;
+                    if (!sameIdentity)
+                        throw std::runtime_error(
+                            "A research session with id '" + s.sessionId +
+                            "' already exists with a different project, question or authorization identity; "
+                            "nothing was recorded.");
+                }
+                else Check(rc, db_);
+            }
+            Statement q(db_,
+                "INSERT INTO research_sessions(session_id, project_id, question_id, question_en, "
+                "authorized_scope_digest, approved_epoch, context_digest, participating_clis, state, "
+                "created_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,"
+                "CASE WHEN ?10='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?10 END,"
+                "CASE WHEN ?11='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?11 END) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "participating_clis=excluded.participating_clis, state=excluded.state, "
+                "updated_at_utc=excluded.updated_at_utc;");
+            Bind(q.value, 1, s.sessionId);
+            Bind(q.value, 2, s.projectId);
+            Bind(q.value, 3, s.questionId);
+            Bind(q.value, 4, s.questionEn);
+            Bind(q.value, 5, s.authorizedScopeDigest);
+            sqlite3_bind_int64(q.value, 6, static_cast<sqlite3_int64>(s.approvedEpoch));
+            Bind(q.value, 7, s.contextDigest);
+            Bind(q.value, 8, JoinResearchCliKeys(s.participatingClis));
+            Bind(q.value, 9, s.state);
+            Bind(q.value, 10, s.createdAtUtc);
+            Bind(q.value, 11, s.updatedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<ResearchSessionStorageRecord> Storage::GetResearchSession(std::string const& projectId,
+                                                                            std::string const& sessionId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT session_id, project_id, question_id, question_en, authorized_scope_digest, approved_epoch, "
+            "context_digest, participating_clis, state, created_at_utc, updated_at_utc "
+            "FROM research_sessions WHERE project_id=?1 AND session_id=?2;");
+        Bind(q.value, 1, projectId);
+        Bind(q.value, 2, sessionId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        ResearchSessionStorageRecord r;
+        r.sessionId = Text(q.value, 0);
+        r.projectId = Text(q.value, 1);
+        r.questionId = Text(q.value, 2);
+        r.questionEn = Text(q.value, 3);
+        r.authorizedScopeDigest = Text(q.value, 4);
+        r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 5));
+        r.contextDigest = Text(q.value, 6);
+        r.participatingClis = SplitResearchCliKeys(Text(q.value, 7));
+        r.state = Text(q.value, 8);
+        r.createdAtUtc = Text(q.value, 9);
+        r.updatedAtUtc = Text(q.value, 10);
+        return r;
+    }
+
+    std::vector<ResearchSessionStorageRecord> Storage::LoadResearchSessions(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ResearchSessionStorageRecord> out;
+        Statement q(db_,
+            "SELECT session_id, project_id, question_id, question_en, authorized_scope_digest, approved_epoch, "
+            "context_digest, participating_clis, state, created_at_utc, updated_at_utc "
+            "FROM research_sessions WHERE project_id=?1 ORDER BY created_at_utc ASC, session_id ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ResearchSessionStorageRecord r;
+            r.sessionId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.questionId = Text(q.value, 2);
+            r.questionEn = Text(q.value, 3);
+            r.authorizedScopeDigest = Text(q.value, 4);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 5));
+            r.contextDigest = Text(q.value, 6);
+            r.participatingClis = SplitResearchCliKeys(Text(q.value, 7));
+            r.state = Text(q.value, 8);
+            r.createdAtUtc = Text(q.value, 9);
+            r.updatedAtUtc = Text(q.value, 10);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return out;
+    }
+
+    void Storage::SaveResearchFinding(ResearchFindingStorageRecord const& f)
+    {
+        ValidateResearchFinding(f);
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            {
+                Statement existing(db_,
+                    "SELECT project_id, session_id, producing_cli, claim_en "
+                    "FROM research_findings WHERE finding_id=?1;");
+                Bind(existing.value, 1, f.findingId);
+                int const rc = sqlite3_step(existing.value);
+                if (rc == SQLITE_ROW)
+                {
+                    bool const sameIdentity =
+                        Text(existing.value, 0) == f.projectId &&
+                        Text(existing.value, 1) == f.sessionId &&
+                        Text(existing.value, 2) == f.producingCli &&
+                        Text(existing.value, 3) == f.claimEn;
+                    if (!sameIdentity)
+                        throw std::runtime_error(
+                            "A research finding with id '" + f.findingId +
+                            "' already exists with a different project, session, producer or claim; "
+                            "nothing was recorded.");
+                }
+                else Check(rc, db_);
+            }
+            {
+                Statement q(db_,
+                    "INSERT INTO research_findings(finding_id, session_id, project_id, producing_cli, claim_en, "
+                    "freshness_utc, verification_state, contradiction_finding_id, created_at_utc, updated_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,"
+                    "CASE WHEN ?9='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?9 END,"
+                    "CASE WHEN ?10='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?10 END) "
+                    "ON CONFLICT(finding_id) DO UPDATE SET "
+                    "freshness_utc=excluded.freshness_utc, verification_state=excluded.verification_state, "
+                    "contradiction_finding_id=excluded.contradiction_finding_id, updated_at_utc=excluded.updated_at_utc;");
+                Bind(q.value, 1, f.findingId);
+                Bind(q.value, 2, f.sessionId);
+                Bind(q.value, 3, f.projectId);
+                Bind(q.value, 4, f.producingCli);
+                Bind(q.value, 5, f.claimEn);
+                Bind(q.value, 6, f.freshnessUtc);
+                Bind(q.value, 7, f.verificationState);
+                Bind(q.value, 8, f.contradictionFindingId);
+                Bind(q.value, 9, f.createdAtUtc);
+                Bind(q.value, 10, f.updatedAtUtc);
+                Check(sqlite3_step(q.value), db_);
+            }
+            {
+                Statement del(db_, "DELETE FROM research_finding_sources WHERE finding_id=?1;");
+                Bind(del.value, 1, f.findingId);
+                Check(sqlite3_step(del.value), db_);
+            }
+            for (std::size_t i = 0; i < f.sources.size(); ++i)
+            {
+                auto const& source = f.sources[i];
+                Statement q(db_,
+                    "INSERT INTO research_finding_sources(finding_id, ordinal, project_id, title, origin, "
+                    "path_or_url, start_line, end_line, sha256, verified, accessed_at_utc) "
+                    "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);");
+                Bind(q.value, 1, f.findingId);
+                sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(i));
+                Bind(q.value, 3, f.projectId);
+                Bind(q.value, 4, source.title);
+                Bind(q.value, 5, source.origin);
+                Bind(q.value, 6, source.pathOrUrl);
+                sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(source.startLine));
+                sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(source.endLine));
+                Bind(q.value, 9, source.sha256);
+                sqlite3_bind_int(q.value, 10, source.verified ? 1 : 0);
+                Bind(q.value, 11, source.accessedAtUtc);
+                Check(sqlite3_step(q.value), db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::AttachResearchSources_locked(std::vector<ResearchFindingStorageRecord>& findings,
+                                               std::string const& projectId)
+    {
+        if (findings.empty()) return;
+        std::unordered_map<std::string, std::size_t> index;
+        for (std::size_t i = 0; i < findings.size(); ++i) index.emplace(findings[i].findingId, i);
+        Statement q(db_,
+            "SELECT finding_id, title, origin, path_or_url, start_line, end_line, sha256, verified, accessed_at_utc "
+            "FROM research_finding_sources WHERE project_id=?1 ORDER BY finding_id ASC, ordinal ASC;");
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            auto const it = index.find(Text(q.value, 0));
+            if (it == index.end()) continue;
+            ResearchSourceCitation source;
+            source.title = Text(q.value, 1);
+            source.origin = Text(q.value, 2);
+            source.pathOrUrl = Text(q.value, 3);
+            source.startLine = static_cast<std::size_t>(sqlite3_column_int64(q.value, 4));
+            source.endLine = static_cast<std::size_t>(sqlite3_column_int64(q.value, 5));
+            source.sha256 = Text(q.value, 6);
+            source.verified = sqlite3_column_int(q.value, 7) != 0;
+            source.accessedAtUtc = Text(q.value, 8);
+            findings[it->second].sources.push_back(std::move(source));
+        }
+        Check(rc, db_);
+    }
+
+    std::optional<ResearchFindingStorageRecord> Storage::GetResearchFinding(std::string const& projectId,
+                                                                            std::string const& findingId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT finding_id, session_id, project_id, producing_cli, claim_en, freshness_utc, "
+            "verification_state, contradiction_finding_id, created_at_utc, updated_at_utc "
+            "FROM research_findings WHERE project_id=?1 AND finding_id=?2;");
+        Bind(q.value, 1, projectId);
+        Bind(q.value, 2, findingId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        ResearchFindingStorageRecord r;
+        r.findingId = Text(q.value, 0);
+        r.sessionId = Text(q.value, 1);
+        r.projectId = Text(q.value, 2);
+        r.producingCli = Text(q.value, 3);
+        r.claimEn = Text(q.value, 4);
+        r.freshnessUtc = Text(q.value, 5);
+        r.verificationState = Text(q.value, 6);
+        r.contradictionFindingId = Text(q.value, 7);
+        r.createdAtUtc = Text(q.value, 8);
+        r.updatedAtUtc = Text(q.value, 9);
+        std::vector<ResearchFindingStorageRecord> single;
+        single.push_back(std::move(r));
+        AttachResearchSources_locked(single, projectId);
+        return single.front();
+    }
+
+    std::vector<ResearchFindingStorageRecord> Storage::LoadResearchFindings(std::string const& projectId,
+                                                                            std::string const& sessionId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ResearchFindingStorageRecord> out;
+        Statement q(db_, sessionId.empty()
+            ? "SELECT finding_id, session_id, project_id, producing_cli, claim_en, freshness_utc, "
+              "verification_state, contradiction_finding_id, created_at_utc, updated_at_utc "
+              "FROM research_findings WHERE project_id=?1 ORDER BY created_at_utc ASC, finding_id ASC;"
+            : "SELECT finding_id, session_id, project_id, producing_cli, claim_en, freshness_utc, "
+              "verification_state, contradiction_finding_id, created_at_utc, updated_at_utc "
+              "FROM research_findings WHERE project_id=?1 AND session_id=?2 "
+              "ORDER BY created_at_utc ASC, finding_id ASC;");
+        Bind(q.value, 1, projectId);
+        if (!sessionId.empty()) Bind(q.value, 2, sessionId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ResearchFindingStorageRecord r;
+            r.findingId = Text(q.value, 0);
+            r.sessionId = Text(q.value, 1);
+            r.projectId = Text(q.value, 2);
+            r.producingCli = Text(q.value, 3);
+            r.claimEn = Text(q.value, 4);
+            r.freshnessUtc = Text(q.value, 5);
+            r.verificationState = Text(q.value, 6);
+            r.contradictionFindingId = Text(q.value, 7);
+            r.createdAtUtc = Text(q.value, 8);
+            r.updatedAtUtc = Text(q.value, 9);
+            out.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        AttachResearchSources_locked(out, projectId);
         return out;
     }
 

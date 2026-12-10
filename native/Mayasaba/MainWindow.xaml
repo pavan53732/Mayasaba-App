@@ -651,6 +651,14 @@
                                                         Click="OnShowCouncilComparison"
                                                         AutomationProperties.AutomationId="CouncilComparisonMenuItem"
                                                         AutomationProperties.Name="Show council comparison"/>
+                                        <!-- Diff inspector opens a temporary read-only sheet over Chat
+                                             showing the publication content that was retained and
+                                             verified. It is not a route, a page or a fourth screen,
+                                             and it authorizes, publishes and reverts nothing. -->
+                                        <MenuFlyoutItem Text="Diff inspector"
+                                                        Click="OnShowDiffInspector"
+                                                        AutomationProperties.AutomationId="DiffInspectorMenuItem"
+                                                        AutomationProperties.Name="Open diff inspector"/>
                                         <!-- Export is a contextual action over the bound project's
                                              recorded evidence. It opens the native folder picker and
                                              writes one bundle; it is not a route, a page or a screen. -->
@@ -1280,6 +1288,104 @@
                         <StackPanel x:Name="CouncilComparisonList" Spacing="10"
                                     AutomationProperties.AutomationId="CouncilComparisonList"
                                     AutomationProperties.Name="Council comparison rows"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Diff inspector (UXE-03). A temporary dismissible read-only sheet over
+                 the conversation, reached from the Chat header's more-actions menu and
+                 closed with Escape or its own Close button. It shows the exact baseline
+                 and proposed publication content DiffContentStore retained, verified on
+                 every read; the current workspace file is never substituted. It is not a
+                 page, a route or a fourth screen, and no control here modifies, publishes
+                 or reverts anything.
+                 The sheet's grid has exactly one star row: the line list. On a short
+                 window the header, status and search rows keep their content height and
+                 the list shrinks and scrolls, so no control is pushed out of reach. -->
+            <Border x:Name="DiffInspectorPanel" Grid.Row="1"
+                    VerticalAlignment="Stretch" HorizontalAlignment="Center"
+                    MaxWidth="860" Margin="18,10,18,10"
+                    Visibility="Collapsed" Canvas.ZIndex="24"
+                    Style="{StaticResource MayasabaCardSurface}"
+                    Padding="16"
+                    BorderBrush="{ThemeResource MayasabaBrandBrush}" BorderThickness="1.5"
+                    AutomationProperties.AutomationId="DiffInspectorPanel"
+                    AutomationProperties.Name="Diff inspector">
+                <Grid RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE8A5;" FontFamily="Segoe Fluent Icons" FontSize="15"
+                                      Foreground="{ThemeResource MayasabaBrandBrush}"/>
+                            <TextBlock Text="Diff inspector" Style="{StaticResource MayasabaSectionText}"
+                                       AutomationProperties.HeadingLevel="Level2"/>
+                        </StackPanel>
+                        <Button x:Name="CloseDiffInspectorButton" Grid.Column="1"
+                                Click="OnCloseDiffInspector" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="CloseDiffInspectorButton"
+                                AutomationProperties.Name="Close diff inspector (Escape)">
+                            <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="DiffInspectorStatusText" Grid.Row="1" TextWrapping="Wrap"
+                               Style="{StaticResource MayasabaMicroText}"
+                               Foreground="{ThemeResource MayasabaMutedBrush}"
+                               AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.AutomationId="DiffInspectorStatusText"
+                               AutomationProperties.Name="Diff inspector status"/>
+                    <Grid Grid.Row="2" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="SearchDiffBox" Grid.Column="0"
+                                 PlaceholderText="Search diff lines"
+                                 TextChanged="OnSearchDiffTextChanged"
+                                 KeyDown="OnSearchDiffKeyDown"
+                                 AutomationProperties.AutomationId="SearchDiffBox"
+                                 AutomationProperties.Name="Search diff lines"/>
+                        <Button x:Name="DiffSearchPreviousButton" Grid.Column="1" Content="Previous"
+                                Click="OnDiffSearchPrevious" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="DiffSearchPreviousButton"
+                                AutomationProperties.Name="Previous matching diff line"/>
+                        <Button x:Name="DiffSearchNextButton" Grid.Column="2" Content="Next"
+                                Click="OnDiffSearchNext" Padding="10,6"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="DiffSearchNextButton"
+                                AutomationProperties.Name="Next matching diff line"/>
+                        <!-- The count column is Auto, so it is capped: a long count must
+                             never starve the search box (the star column) on a narrow window. -->
+                        <TextBlock x:Name="DiffSearchCountText" Grid.Column="3"
+                                   VerticalAlignment="Center" TextWrapping="NoWrap"
+                                   MaxWidth="170" TextTrimming="CharacterEllipsis"
+                                   Style="{StaticResource MayasabaMicroText}"
+                                   Foreground="{ThemeResource MayasabaMutedBrush}"
+                                   AutomationProperties.LiveSetting="Polite"
+                                   AutomationProperties.AutomationId="DiffSearchCountText"
+                                   AutomationProperties.Name="Diff search match count"/>
+                    </Grid>
+                    <ScrollViewer x:Name="DiffInspectorScroller" Grid.Row="3"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Auto"
+                                  HorizontalScrollMode="Enabled"
+                                  AutomationProperties.AutomationId="DiffInspectorScroller"
+                                  AutomationProperties.Name="Diff inspector entries">
+                        <StackPanel x:Name="DiffInspectorList" Spacing="8"
+                                    AutomationProperties.AutomationId="DiffInspectorList"
+                                    AutomationProperties.Name="Diff inspector rows"/>
                     </ScrollViewer>
                 </Grid>
             </Border>

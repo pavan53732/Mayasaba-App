@@ -23,6 +23,8 @@
 //   (l) The existing Task/DAG validator rejects the cycle a durable dependency
 //       list can describe, and the projection never marks a cycle participant
 //       eligible.
+//   (m) A multi-task plan materializes every task durably and the Task/DAG
+//       Engine admits them in dependency order -- never by list position.
 //
 // Controlled mutation notes (read, not executed, because this suite is built by
 // the integrator):
@@ -36,6 +38,10 @@
 //     TestDependencyListParsingIsStrict fails at `!nonString.readable`.
 //   - (d): make `eligible` ignore unresolvedDependencyCount.
 //     TestUnresolvedDependencyIsNotEligible fails at `!a.eligible`.
+//   - (m): make SelectParallelEligibleTasks return every project task instead of
+//     only READY, dependency-satisfied ones. TestMultiTaskEligibilityOrder fails
+//     at the first `eligible.size() == 1 && eligible[0] == "task-a"`, which is
+//     the assertion that discriminates dependency order from list order.
 //   - Wiring: delete the ApplyPlanDependencies call in WorkflowCoordinator.cpp.
 //     No assertion in this file executes WorkflowCoordinator; the discriminating
 //     check for the wiring is the workflow integration suite's stored
@@ -605,6 +611,106 @@ namespace
         EXPECT(chain.CreateTask(c2).ok);
         EXPECT(chain.ValidateDag("p-chain").valid);
     }
+
+    // -------------------------------------------------------------------------
+    // (m) A multi-task plan materializes every task and runs in eligibility order.
+    // -------------------------------------------------------------------------
+    void TestMultiTaskEligibilityOrder()
+    {
+        TempDir dir;
+        Storage store(dir.path / "store.db");
+        store.BindProject("p-order", "Ordering Project", "C:/Projects/Order");
+
+        // The plan declares C -> B -> A (C depends on B, B depends on A), and is
+        // deliberately stored in reverse dependency order so list position and
+        // dependency order disagree.
+        TaskRecord c = MakeTask("task-c", "p-order", "WAITING_DEPENDENCY");
+        TaskRecord b = MakeTask("task-b", "p-order", "WAITING_DEPENDENCY");
+        TaskRecord a = MakeTask("task-a", "p-order", "WAITING_DEPENDENCY");
+        EXPECT(view::ApplyPlanDependencies(c, { "task-b" }).applied);
+        EXPECT(view::ApplyPlanDependencies(b, { "task-a" }).applied);
+        EXPECT(view::ApplyPlanDependencies(a, {}).applied);
+        store.UpsertTask(c);
+        store.UpsertTask(b);
+        store.UpsertTask(a);
+
+        // Every task of the plan is materialized durably, with its edges.
+        auto const graph = store.LoadTaskGraph("p-order");
+        EXPECT(graph.tasks.size() == 3);
+        for (auto const& row : graph.tasks)
+        {
+            auto const deps = view::ParseDependencyList(row.dependenciesJson);
+            EXPECT(deps.readable);
+            EXPECT(row.state == "WAITING_DEPENDENCY");
+        }
+
+        tasks::TaskDagEngine dag;
+        // Create the whole graph first: authorization validates the DAG and a
+        // dependency that has not been created yet would be reported missing.
+        for (auto const& row : graph.tasks)
+        {
+            tasks::TaskContract contract;
+            contract.taskId = row.taskId;
+            contract.projectId = row.projectId;
+            contract.approvedEpoch = row.approvedEpoch;
+            contract.graphRevision = row.graphRevision;
+            contract.assignedCli = policy::CliId::HermesAgent;
+            contract.blockingCriteriaIds = { "ArtifactIntegrity" };
+            contract.writeScope = { L"." };
+            contract.dependencies = view::ParseDependencyList(row.dependenciesJson).taskIds;
+            EXPECT(dag.CreateTask(contract).ok);
+        }
+        for (auto const& row : graph.tasks)
+            EXPECT(dag.AuthorizeTask(row.taskId, 1, 1).ok);
+
+        auto const validation = dag.ValidateDag("p-order");
+        EXPECT(validation.valid);
+        EXPECT(validation.topologicalOrder ==
+            (std::vector<std::string>{ "task-a", "task-b", "task-c" }));
+
+        for (auto const& id : { "task-a", "task-b", "task-c" })
+            EXPECT(dag.EvaluateTaskDependencies(id).ok);
+
+        // Only the dependency-free task is eligible; the others wait, even
+        // though they come earlier in the stored list.
+        auto eligible = dag.SelectParallelEligibleTasks("p-order");
+        EXPECT(eligible.size() == 1 && eligible[0] == "task-a");
+        EXPECT(dag.GetTask("task-b")->state == tasks::TaskState::WaitingDependency);
+        EXPECT(dag.GetTask("task-c")->state == tasks::TaskState::WaitingDependency);
+
+        auto runOne = [&](std::string const& id)
+        {
+            tasks::LeaseAdmissionContext ctx;
+            ctx.projectId = "p-order";
+            ctx.currentApprovedEpoch = 1;
+            ctx.currentGraphRevision = 1;
+            ctx.sessionId = "sess-1";
+            ctx.projectOpen = true;
+            ctx.startPermissionActive = true;
+            ctx.contextApplied = true;
+            ctx.barrierSatisfied = true;
+            ctx.confinementProven = true;
+            ctx.nowActiveMs = 1000;
+            auto const lease = dag.RequestAndGrantLease(id, ctx);
+            EXPECT(lease.ok && lease.lease.has_value());
+            EXPECT(dag.SubmitAttemptResult(id, lease.lease->attemptId, lease.lease->leaseId,
+                lease.lease->fencingVersion, 1, 2000, true, true, "Verified.").ok);
+        };
+
+        runOne("task-a");
+        eligible = dag.SelectParallelEligibleTasks("p-order");
+        EXPECT(eligible.size() == 1 && eligible[0] == "task-b");
+        EXPECT(dag.GetTask("task-c")->state == tasks::TaskState::WaitingDependency);
+
+        runOne("task-b");
+        eligible = dag.SelectParallelEligibleTasks("p-order");
+        EXPECT(eligible.size() == 1 && eligible[0] == "task-c");
+
+        runOne("task-c");
+        EXPECT(dag.SelectParallelEligibleTasks("p-order").empty());
+        for (auto const& id : { "task-a", "task-b", "task-c" })
+            EXPECT(dag.GetTask(id)->state == tasks::TaskState::Completed);
+    }
 }
 
 int main()
@@ -625,6 +731,7 @@ int main()
     RunTest("TD-10", "Accessible list covers every row; graph edges derive from it", TestAccessibleListAndGraphDerivation);
     RunTest("TD-11", "LoadTaskGraph is bounded and project-scoped", TestStorageLoadTaskGraph);
     RunTest("TD-12", "Existing Task/DAG validator rejects a durable cycle", TestValidatorRejectsDurableCycle);
+    RunTest("TD-13", "Multi-task plan materializes every task and runs in eligibility order", TestMultiTaskEligibilityOrder);
 
     std::cout << "\n" << gPassed << " passed, " << gFailures.size() << " failed\n";
     for (auto const& f : gFailures) std::cout << "  FAIL " << f << "\n";

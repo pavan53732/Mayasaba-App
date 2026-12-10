@@ -7834,3 +7834,30 @@ All runs used isolated store copies or private temporary directories; the produc
 - UXE-08 has no research engine or research records in native code.
 - Dependency-gated execution in the workflow is not yet enabled (dependencies are materialized, but the workflow still marks the first task READY without consulting the Task/DAG Engine).
 - Live three-CLI evidence is unavailable on this machine (D-11 tie / missing pin); the signed MSI lifecycle and I8 release matrix remain external.
+
+## 44. Dependency-gated execution, research evidence records and the diff inspector UI (2026-12-11)
+
+**Toolchain limitation for this section.** During this session the VS 18 Enterprise installation at `C:\Program Files\Microsoft Visual Studio\18` was emptied on disk by something outside this work (the directory is empty even with the sandbox disabled; its timestamp is 23:07). The WinUI app project requires that toolchain's v145/XAML targets, so **no app build or launch is possible after that point**. The VS 2022 BuildTools instance remains and builds plain v143 test projects through `C:\Users\pavan\bin\mayasaba-build-2022.cmd`; `diag_run.vcxproj` and `layout_budget_tests.vcxproj`, which pin v145, were built with an explicit `/p:PlatformToolset=v143` override. The last verified app artifact is the one in section 43. Any MainWindow change below is therefore **unverified** (XML well-formedness only), and no UI acceptance run covers it.
+
+### 44.1 Executed results (test projects, VS 2022 BuildTools v143)
+
+| Suite | Result |
+|---|---|
+| All `native/tests` projects | build exit 0 (with the two v143 overrides noted above) |
+| Every test executable (24, excluding the interactive `diag_run` diagnostic) | exit 0 |
+| `research_viewer_tests.exe` (new) | 11 groups, 63 checks, 0 failures; the agent also executed two controlling mutations (dedup disabled; verified flag forced) which failed exactly the targeted assertions, then restored the header byte-identically and re-passed |
+| `workflow_integration_tests.exe` | `W-1` and `W-2` PASSED with dependency-gated execution and the multi-task materialization assertions |
+| `task_dependency_tests.exe` | `TD-01`..`TD-13` PASS (TD-13: a three-task reverse-ordered plan materializes, validates, and only the dependency-free task is eligible, advancing after each verified result) |
+| storage, mcf, diff content, evidence grammar/export/timeline, council, turn orchestration, validation/publication, task/workspace, gateway, execution, layout, root isolation, palette and council comparison suites | all exit 0 |
+
+### 44.2 Implemented
+
+- **Dependency-gated execution:** the workflow materializes every task contract of the authorized revision, validates the graph with the Task/DAG Engine before executing anything, lets the engine (not list position) decide eligibility, grants a lease per attempt, and blocks with a reason naming every waiting task and its unmet dependencies when nothing is eligible while work remains. Existing rows are preserved on resume so checkpoint fields are not erased.
+- **UXE-08 record and projection layer:** additive research session/finding/source tables under Storage's authority with the section 11 mutation protocol, and a pure `ResearchViewerProjection` that deduplicates sources by origin plus content hash (agreement is not independent evidence), keeps contradictions side by side, marks a source verified only from a verified citation, states missing participants, and bounds its output. The research engine and live CLI research remain blocked.
+- **UXE-03 diff inspector UI (UNVERIFIED):** a more-actions entry and a temporary read-only sheet that inspects retained content on the background lane, re-verifies digests, projects hunks with line numbers and explicit elision, supports search with next/previous navigation, and distinguishes every content state. It has not been compiled.
+
+### 44.3 Remaining limitations
+
+- The app build is blocked by the missing VS 18 toolchain; the MainWindow changes in this section are unverified and must be built and accepted once it is restored.
+- UXE-07 and UXE-10 have no UI wiring. The workflow cannot yet express an intra-plan dependency end-to-end because task identities are minted during authorization; multi-task ordering is proven at the engine level.
+- Live three-CLI evidence (D-11 tie / missing pin), the signed MSI lifecycle and the I8 release matrix remain external.

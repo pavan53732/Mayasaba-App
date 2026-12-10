@@ -12,6 +12,7 @@
 #include "SearchController.h"
 #include "CommandPalette.h"
 #include "ActionCenterPresenter.h"
+#include "NativeDiffProjection.h"
 #include "AgentGateway.h"
 #include "TurnOrchestrator.h"
 #include "WorkflowCoordinator.h"
@@ -123,6 +124,41 @@ namespace winrt::Mayasaba::implementation
         // serial store lane, projects there, and paints only on the UI thread.
         // A generation counter discards a superseded completion.
         winrt::fire_and_forget LoadCouncilComparisonAsync(std::string projectId, uint64_t gen);
+        // Diff inspector (UXE-03). A temporary read-only sheet over Chat reached
+        // from the header's more-actions menu. It shows the exact baseline and
+        // proposed content DiffContentStore retained for the bound project's
+        // publications, digest-verified on every read. It never substitutes the
+        // current workspace file, and it authorizes, publishes and reverts nothing.
+        void OnShowDiffInspector(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnCloseDiffInspector(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Shared close path for the Close button, the search box and Escape.
+        void CloseDiffInspector();
+        // Collapses and forgets the sheet, superseding any load still running.
+        // Used wherever the bound project changes, so it can never describe
+        // publications that belong to another project.
+        void CollapseDiffInspector();
+        // Loads the retained publication content on the serial store lane,
+        // verifies and projects it there, and paints only on the UI thread. A
+        // generation counter discards a superseded completion.
+        winrt::fire_and_forget LoadDiffInspectorAsync(std::string projectId, uint64_t gen);
+        void OnSearchDiffTextChanged(IInspectable const&,
+                                     Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
+        void OnSearchDiffKeyDown(IInspectable const&,
+                                 Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
+        void OnDiffSearchNext(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnDiffSearchPrevious(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // An elided unchanged run asks for its full lines again. The verified
+        // content is already in memory, so this re-projects it with more context
+        // and never reads storage.
+        void ExpandDiffFile(std::size_t fileIndex);
+        void RenderDiffInspector();
+        // Recomputes FindInDiff matches for the current query over the loaded
+        // views. `selectFirst` moves to the first match when there is one.
+        void RefreshDiffMatches(bool selectFirst);
+        void NavigateDiffMatch(int step);
+        void HighlightCurrentDiffMatch();
+        void ClearDiffMatchHighlight();
+        void UpdateDiffMatchCount();
         // Revalidates the selected item against its owning record before routing it, then
         // routes on the UI thread. The revalidation reads SQLite, so it must not run on the
         // UI thread; the routing itself must, because it drives existing UI entry points.
@@ -516,6 +552,41 @@ namespace winrt::Mayasaba::implementation
         // completion that lands afterwards paints nothing.
         bool councilComparisonOpen_{false};
         uint64_t councilComparisonGeneration_{0};
+
+        // Diff inspector sheet state (UXE-03). The generation is incremented when
+        // a load starts and again whenever the sheet closes or the project
+        // changes, so a completion that lands afterwards paints nothing.
+        bool diffInspectorOpen_{false};
+        uint64_t diffInspectorGeneration_{0};
+        // One inspected file. `input` keeps the digest-verified bytes exactly as
+        // DiffContentStore returned them, so an elided run can be re-projected
+        // with more context without another store read; `view` is what is shown.
+        struct DiffInspectorFile
+        {
+            std::string publicationId;
+            mayasaba::ui::DiffFileInput input;
+            mayasaba::ui::DiffView view;
+        };
+        std::vector<DiffInspectorFile> diffInspectorFiles_;
+        // The line rows currently realized, so a search hit can be revealed.
+        // `element` is the row's host Border, which carries the match highlight.
+        struct DiffInspectorRow
+        {
+            std::size_t fileIndex{0};
+            std::size_t hunkIndex{0};
+            std::size_t lineIndex{0};
+            Microsoft::UI::Xaml::Controls::Border element{nullptr};
+        };
+        std::vector<DiffInspectorRow> diffInspectorRows_;
+        struct DiffInspectorMatch
+        {
+            std::size_t fileIndex{0};
+            std::size_t hunkIndex{0};
+            std::size_t lineIndex{0};
+        };
+        std::vector<DiffInspectorMatch> diffMatches_;
+        int diffMatchIndex_{-1};
+        Microsoft::UI::Xaml::Controls::Border diffMatchedRow_{nullptr};
         // Evidence export generation. Incremented when an export starts, so a
         // completion that lands after a newer export, a project change or a closing
         // window is discarded: it neither writes nor paints.

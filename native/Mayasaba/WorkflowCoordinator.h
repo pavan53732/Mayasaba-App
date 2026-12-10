@@ -95,8 +95,9 @@ namespace mayasaba::orchestrator
 
         // Steps 5-6 -> Task Execution -> Validation/Repair -> Publication -> Delivery:
         // Persists UserApprovalProof, approves requirements & binds HARD_LOCK decision,
-        // executes all-3 PlanSync Barrier #8, runs confined task in staging, validates
-        // with task-appropriate oracles, publishes atomically, and emits DeliverySummary.
+        // executes all-3 PlanSync Barrier #8, runs every authorized plan task in
+        // dependency order in staging, validates with task-appropriate oracles,
+        // publishes atomically, and emits DeliverySummary.
         WorkflowOutcome ApprovePlanAndExecute(
             std::string const& projectId,
             std::string const& workflowId,
@@ -152,6 +153,25 @@ namespace mayasaba::orchestrator
             ProjectRecord const& project,
             WorkflowRunRecord& run,
             plansync::EngineeringRequestRecord const& req,
+            std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections,
+            std::chrono::milliseconds perInvocationBudget);
+
+        // Dependency-gated execution of the authorized plan revision. Every
+        // TaskContract of the revision is materialized into a durable
+        // TaskRecord before anything runs, the whole revision is registered
+        // with the Task/DAG Engine and validated as one graph, and each task is
+        // executed only after the Engine reports it eligible (dependencies
+        // COMPLETED, no cycle, no conflicting lease). A task whose dependencies
+        // are not completed stays WAITING_DEPENDENCY; if nothing is eligible
+        // while work remains the run is blocked with a precise reason. One run
+        // identity is kept and the outcome reports the last executed task plus
+        // an aggregate summary. `planSnapshotDigest` is the synchronized
+        // context digest a newly materialized task is bound to.
+        WorkflowOutcome ExecutePlanTaskGraph(
+            ProjectRecord const& project,
+            WorkflowRunRecord& run,
+            plansync::EngineeringRequestRecord const& req,
+            std::string const& planSnapshotDigest,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections,
             std::chrono::milliseconds perInvocationBudget);
 

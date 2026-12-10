@@ -6,6 +6,7 @@
 #include "HeaderLayoutBudget.h"
 #include "RetentionPolicy.h"
 #include "CouncilComparisonProjection.h"
+#include "DiffContentStore.h"
 #include "EvidenceExport.h"
 #include "EvidenceEngine.h"
 #if __has_include("MainWindow.g.cpp")
@@ -959,6 +960,10 @@ namespace winrt::Mayasaba::implementation
         ShowActionCenterDetailsButton().Visibility(Visibility::Collapsed);
         CollapseActionCenterDetails();
         CollapseCouncilComparison();
+        // The diff inspector describes one project's retained publication
+        // content, so returning to the selector supersedes it and any load
+        // still running for the previous project.
+        CollapseDiffInspector();
 
         RefreshRecentProjects();
         motion_.Enter(FolderStack(), 10, 0);
@@ -1089,6 +1094,9 @@ namespace winrt::Mayasaba::implementation
         // The council sheet is bound to a project, so a new bound project
         // supersedes it and any load still running for the previous one.
         CollapseCouncilComparison();
+        // Likewise the diff inspector: its publications belong to the project
+        // that was bound when it loaded.
+        CollapseDiffInspector();
 
         // Convert the page to timeline entries. Storage now returns oldest-first,
 // matching timeline presentation order (oldest at top).
@@ -6482,6 +6490,15 @@ namespace winrt::Mayasaba::implementation
                 CloseCommandPalette();
                 return;
             }
+            // The diff inspector is a temporary overlay above the conversation
+            // and sits above the Council comparison (higher Canvas.ZIndex), so it
+            // closes first.
+            if (diffInspectorOpen_)
+            {
+                e.Handled(true);
+                CloseDiffInspector();
+                return;
+            }
             // The Council comparison sheet is a temporary overlay above the
             // conversation, so it closes before the surfaces beneath it.
             if (councilComparisonOpen_)
@@ -8091,6 +8108,668 @@ namespace winrt::Mayasaba::implementation
 
             CouncilComparisonList().Children().Append(row);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Diff inspector (UXE-03)
+    //
+    // A temporary read-only sheet over the conversation. It shows the exact
+    // baseline and proposed content DiffContentStore retained for the bound
+    // project's publications, digest-verified on every read, projected through
+    // NativeDiffProjection. It never substitutes the current workspace file,
+    // and it authorizes, publishes and reverts nothing.
+    // ------------------------------------------------------------------
+
+    void MainWindow::OnShowDiffInspector(IInspectable const&, RoutedEventArgs const&)
+    {
+        diffInspectorOpen_ = true;
+        ClearDiffMatchHighlight();
+        diffMatches_.clear();
+        diffMatchIndex_ = -1;
+        diffInspectorRows_.clear();
+        diffInspectorFiles_.clear();
+        DiffInspectorList().Children().Clear();
+        DiffInspectorStatusText().Text(L"");
+        DiffSearchCountText().Text(L"");
+        SearchDiffBox().Text(L"");
+        DiffInspectorPanel().Visibility(Visibility::Visible);
+
+        // The menu flyout that invoked this closes after the handler returns and
+        // restores focus to its owning button, so focus is moved into the sheet on
+        // the next dispatcher turn. A weak reference keeps a closed window from
+        // being kept alive by the queued callback.
+        auto focusSheet = [weakThis = get_weak(), queue = DispatcherQueue()]()
+        {
+            queue.TryEnqueue([weakThis]()
+            {
+                if (auto self = weakThis.get())
+                    self->CloseDiffInspectorButton().Focus(FocusState::Programmatic);
+            });
+        };
+
+        if (activeProject_.empty())
+        {
+            ++diffInspectorGeneration_;
+            DiffInspectorStatusText().Text(
+                L"No project is bound, so there is no publication content to inspect.");
+            focusSheet();
+            return;
+        }
+        if (!storage_)
+        {
+            ++diffInspectorGeneration_;
+            DiffInspectorStatusText().Text(
+                L"The project store is unavailable, so publication content cannot be read.");
+            focusSheet();
+            return;
+        }
+
+        DiffInspectorStatusText().Text(L"Loading recorded publication content...");
+        // Store reads run on the serial lane; only the resulting rows touch XAML.
+        LoadDiffInspectorAsync(activeProject_, selectorGeneration_.load());
+        focusSheet();
+    }
+
+    void MainWindow::OnCloseDiffInspector(IInspectable const&, RoutedEventArgs const&)
+    {
+        CloseDiffInspector();
+    }
+
+    // Parameterless close so Escape, the search box and the Close button share one
+    // path and cannot diverge.
+    void MainWindow::CloseDiffInspector()
+    {
+        diffInspectorOpen_ = false;
+        // A load still running for this sheet must not paint into it after it closed.
+        ++diffInspectorGeneration_;
+        ClearDiffMatchHighlight();
+        DiffInspectorPanel().Visibility(Visibility::Collapsed);
+        // Focus returns to the stable opener: the menu item itself is gone with its
+        // closed flyout, so the owning menu button receives it.
+        MoreProjectActionsButton().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::CollapseDiffInspector()
+    {
+        diffInspectorOpen_ = false;
+        ++diffInspectorGeneration_;
+        ClearDiffMatchHighlight();
+        DiffInspectorPanel().Visibility(Visibility::Collapsed);
+        DiffInspectorList().Children().Clear();
+        diffInspectorFiles_.clear();
+        diffInspectorRows_.clear();
+        diffMatches_.clear();
+        diffMatchIndex_ = -1;
+        DiffInspectorStatusText().Text(L"");
+        DiffSearchCountText().Text(L"");
+    }
+
+    winrt::fire_and_forget MainWindow::LoadDiffInspectorAsync(std::string projectId, uint64_t gen)
+    {
+        auto keepAlive = get_strong();
+        auto ui = DispatcherQueue();
+        uint64_t const seq = ++diffInspectorGeneration_;
+
+        struct FileGroup
+        {
+            std::string publicationId;
+            std::string relativePath;
+            std::optional<mayasaba::diffcontent::DiffInspectionEntry> baseline;
+            std::optional<mayasaba::diffcontent::DiffInspectionEntry> proposed;
+        };
+        struct SideContent
+        {
+            bool recorded{false};
+            std::string stateText;
+            std::string limitationEn;
+            std::optional<std::string> bytes;
+            std::string digest;
+        };
+
+        std::vector<DiffInspectorFile> loadedFiles;
+        std::string statusMessage;
+
+        try
+        {
+            co_await selectorQueue_.Background();
+
+            // An empty publication id lists every recorded reference for the
+            // project, ordered by publication and path, so the sheet groups what
+            // the owner actually recorded rather than a guessed set.
+            auto const inspection = mayasaba::diffcontent::DiffContentStore::Inspect(
+                *storage_, projectId, std::string{});
+            std::string const policyText = inspection.policyText;
+            std::size_t const referenceCount = inspection.entries.size();
+
+            // One file view per (publication, path). The store enforces one
+            // reference per (publication, path, role), so a role is never
+            // ambiguous here.
+            std::vector<FileGroup> groups;
+            std::vector<std::string> publicationOrder;
+            std::map<std::pair<std::string, std::string>, std::size_t> groupIndex;
+            for (auto const& entry : inspection.entries)
+            {
+                auto const key = std::make_pair(entry.publicationId, entry.relativePath);
+                auto found = groupIndex.find(key);
+                if (found == groupIndex.end())
+                {
+                    FileGroup group;
+                    group.publicationId = entry.publicationId;
+                    group.relativePath = entry.relativePath;
+                    groupIndex.emplace(key, groups.size());
+                    groups.push_back(std::move(group));
+                    found = groupIndex.find(key);
+                    if (std::find(publicationOrder.begin(), publicationOrder.end(), entry.publicationId) ==
+                        publicationOrder.end())
+                    {
+                        publicationOrder.push_back(entry.publicationId);
+                    }
+                }
+                auto& group = groups[found->second];
+                if (entry.role == "BASELINE") group.baseline = entry;
+                else group.proposed = entry;
+            }
+
+            auto const uiStateFromText = [](std::string const& text)
+            {
+                for (int i = 0; i <= 8; ++i)
+                {
+                    auto const state = static_cast<mayasaba::ui::DiffContentState>(i);
+                    if (text == mayasaba::ui::DiffContentStateText(state)) return state;
+                }
+                // An unreadable stored state fails closed: no content is claimed.
+                return mayasaba::ui::DiffContentState::Missing;
+            };
+
+            // Reads one reference again for its bytes. Inspect already verified
+            // and discarded them; this second verified read is what the diff is
+            // built from. A reference whose recorded state is not a content state
+            // is never read for bytes.
+            auto readSide = [&](std::optional<mayasaba::diffcontent::DiffInspectionEntry> const& entry)
+            {
+                SideContent side;
+                if (!entry) return side;
+                side.recorded = true;
+                side.stateText = entry->state;
+                side.limitationEn = entry->limitationEn;
+                side.digest = entry->contentHash;
+                if (!entry->contentPresent) return side;
+                auto content = mayasaba::diffcontent::DiffContentStore::Read(*storage_, entry->refId);
+                side.stateText = mayasaba::diffcontent::DiffContentStatusText(content.status);
+                side.limitationEn = content.limitationEn;
+                side.bytes = std::move(content.bytes);
+                return side;
+            };
+
+            // Stable order: the store's first-seen publication order, then path.
+            std::map<std::string, std::size_t> publicationRank;
+            for (std::size_t i = 0; i < publicationOrder.size(); ++i)
+                publicationRank[publicationOrder[i]] = i;
+            std::stable_sort(groups.begin(), groups.end(),
+                [&](FileGroup const& a, FileGroup const& b)
+                {
+                    // at(): every group's publication was ranked above, and a
+                    // comparator must not mutate the map it reads.
+                    return publicationRank.at(a.publicationId) < publicationRank.at(b.publicationId);
+                });
+
+            for (auto const& group : groups)
+            {
+                mayasaba::ui::DiffFileInput input;
+                input.projectRelativePath = group.relativePath;
+                auto baseline = readSide(group.baseline);
+                auto proposed = readSide(group.proposed);
+                input.baselineText = std::move(baseline.bytes);
+                input.proposedText = std::move(proposed.bytes);
+                input.baselineDigest = baseline.digest;
+                input.proposedDigest = proposed.digest;
+
+                // The most limiting side decides what can honestly be shown. A
+                // side with no content is never compared as if it were empty.
+                auto state = mayasaba::ui::DiffContentState::Available;
+                std::string limitation;
+                for (SideContent const* side : { &baseline, &proposed })
+                {
+                    if (!side->recorded) continue;
+                    auto const read = uiStateFromText(side->stateText);
+                    if (read != mayasaba::ui::DiffContentState::Available &&
+                        read != mayasaba::ui::DiffContentState::Temporary)
+                    {
+                        state = read;
+                        limitation = side->limitationEn;
+                        break;
+                    }
+                    if (read == mayasaba::ui::DiffContentState::Temporary)
+                    {
+                        state = read;
+                        limitation = side->limitationEn;
+                    }
+                }
+                input.state = state;
+                input.limitationEn = limitation;
+
+                // ProjectNativeDiff re-verifies each supplied digest, so an
+                // integrity mismatch becomes INTEGRITY_FAILED instead of a diff.
+                auto view = mayasaba::ui::ProjectNativeDiff(input);
+                loadedFiles.push_back({ group.publicationId, std::move(input), std::move(view) });
+            }
+
+            if (referenceCount == 0)
+            {
+                // Distinguish "nothing was ever published" from "publications
+                // exist but none retained content": both are empty, but they mean
+                // different things to the reader.
+                auto const journals = storage_->LoadPublicationJournals(projectId);
+                statusMessage = journals.empty()
+                    ? "No publications are recorded for this project, so there is no diff content to inspect."
+                    : std::to_string(journals.size()) +
+                          " publication(s) are recorded for this project, but none retained diff content.";
+            }
+            else
+            {
+                statusMessage = std::to_string(referenceCount) +
+                                " recorded diff-content reference(s) across " +
+                                std::to_string(publicationOrder.size()) + " publication(s). Policy: " +
+                                policyText + ".";
+            }
+            statusMessage += " Read-only: this sheet authorizes, publishes and reverts nothing.";
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            loadedFiles.clear();
+            statusMessage = "Diff content could not be read: " + winrt::to_string(e.message());
+        }
+        catch (std::exception const& e)
+        {
+            loadedFiles.clear();
+            statusMessage = std::string{ "Diff content could not be read: " } + e.what();
+        }
+
+        if (!co_await resume_foreground(ui)) co_return;
+        // A superseded load, a closed sheet, a window that is closing or a
+        // different bound project discards this completion: the sheet never
+        // describes publications it no longer represents.
+        if (windowClosed_ || !diffInspectorOpen_ || seq != diffInspectorGeneration_ ||
+            activeProject_ != projectId || selectorGeneration_.load() != gen)
+        {
+            co_return;
+        }
+
+        diffInspectorFiles_ = std::move(loadedFiles);
+        diffInspectorRows_.clear();
+        diffMatches_.clear();
+        diffMatchIndex_ = -1;
+        diffMatchedRow_ = nullptr;
+        DiffInspectorStatusText().Text(Utf16(statusMessage));
+        RenderDiffInspector();
+        // A query typed while the content was loading is applied now that the
+        // views exist; an empty query makes this a no-op.
+        RefreshDiffMatches(true);
+    }
+
+    void MainWindow::RenderDiffInspector()
+    {
+        DiffInspectorList().Children().Clear();
+        diffInspectorRows_.clear();
+        diffMatchedRow_ = nullptr;
+
+        auto const style = [](wchar_t const* key)
+        {
+            return Application::Current().Resources().Lookup(winrt::box_value(key)).as<Style>();
+        };
+        auto const toText = [](std::wstring const& value)
+        {
+            return winrt::hstring{ value.c_str(), static_cast<std::uint32_t>(value.size()) };
+        };
+
+        std::string currentPublication;
+        bool publicationHeadingShown = false;
+        for (std::size_t f = 0; f < diffInspectorFiles_.size(); ++f)
+        {
+            auto const& file = diffInspectorFiles_[f];
+
+            if (!publicationHeadingShown || file.publicationId != currentPublication)
+            {
+                currentPublication = file.publicationId;
+                publicationHeadingShown = true;
+
+                auto heading = TextBlock();
+                heading.Style(style(L"MayasabaSectionText"));
+                heading.TextWrapping(TextWrapping::Wrap);
+                heading.Margin(Thickness{ 0, 10, 0, 0 });
+                heading.Text(L"Publication " + Utf16(currentPublication));
+                Automation::AutomationProperties::SetName(heading,
+                    L"Publication " + Utf16(currentPublication));
+                DiffInspectorList().Children().Append(heading);
+
+                // If no file of this publication has content, say exactly that
+                // instead of showing empty diff rows that could read as "no change".
+                bool anyContent = false;
+                std::string reason;
+                for (auto const& other : diffInspectorFiles_)
+                {
+                    if (other.publicationId != currentPublication) continue;
+                    if (other.view.state == mayasaba::ui::DiffContentState::Available ||
+                        other.view.state == mayasaba::ui::DiffContentState::Temporary)
+                    {
+                        anyContent = true;
+                    }
+                    else if (reason.empty() && !other.view.limitationEn.empty())
+                    {
+                        reason = other.view.limitationEn;
+                    }
+                }
+                if (!anyContent)
+                {
+                    auto notice = TextBlock();
+                    notice.Style(style(L"MayasabaMicroText"));
+                    notice.TextWrapping(TextWrapping::Wrap);
+                    notice.Foreground(Token(L"MayasabaAmberBrush"));
+                    std::string const detail = reason.empty()
+                        ? std::string("no baseline or proposed content is retained for its references.")
+                        : reason;
+                    notice.Text(Utf16("Only metadata is available for this publication: " + detail));
+                    DiffInspectorList().Children().Append(notice);
+                }
+            }
+
+            auto pathLine = TextBlock();
+            pathLine.Style(style(L"MayasabaBodyText"));
+            pathLine.TextWrapping(TextWrapping::Wrap);
+            pathLine.IsTextSelectionEnabled(true);
+            pathLine.Text(file.input.projectRelativePath.empty()
+                ? winrt::hstring{ L"File: (no file path recorded)" }
+                : L"File: " + Utf16(file.input.projectRelativePath));
+            DiffInspectorList().Children().Append(pathLine);
+
+            auto stateLine = TextBlock();
+            stateLine.Style(style(L"MayasabaMicroText"));
+            stateLine.TextWrapping(TextWrapping::Wrap);
+            std::wstring meta = L"Content state: ";
+            meta += Utf16(mayasaba::ui::DiffContentStateText(file.view.state)).c_str();
+            if (file.view.baselineLines != 0 || file.view.proposedLines != 0)
+            {
+                meta += L" · baseline ";
+                meta += std::to_wstring(file.view.baselineLines);
+                meta += L" line(s), proposed ";
+                meta += std::to_wstring(file.view.proposedLines);
+                meta += L" line(s)";
+            }
+            bool const contentShown = file.view.state == mayasaba::ui::DiffContentState::Available ||
+                                      file.view.state == mayasaba::ui::DiffContentState::Temporary;
+            if (file.view.limited)
+            {
+                // A limited view reports only line totals in its added/removed
+                // fields, so they are never presented as change counts.
+                meta += L" · comparison refused by the size bound; only line totals are available";
+            }
+            else if (contentShown)
+            {
+                meta += L" · added ";
+                meta += std::to_wstring(file.view.addedLines);
+                meta += L", removed ";
+                meta += std::to_wstring(file.view.removedLines);
+            }
+            stateLine.Text(toText(meta));
+            stateLine.Foreground(
+                file.view.state == mayasaba::ui::DiffContentState::IntegrityFailed
+                    ? Token(L"MayasabaDangerBrush")
+                    : (file.view.state == mayasaba::ui::DiffContentState::Available ||
+                       file.view.state == mayasaba::ui::DiffContentState::Temporary)
+                        ? Token(L"MayasabaMutedBrush")
+                        : Token(L"MayasabaAmberBrush"));
+            DiffInspectorList().Children().Append(stateLine);
+
+            if (!file.view.limitationEn.empty())
+            {
+                auto reasonLine = TextBlock();
+                reasonLine.Style(style(L"MayasabaMicroText"));
+                reasonLine.TextWrapping(TextWrapping::Wrap);
+                reasonLine.Text(Utf16("State detail: " + file.view.limitationEn));
+                reasonLine.Foreground(
+                    file.view.state == mayasaba::ui::DiffContentState::IntegrityFailed
+                        ? Token(L"MayasabaDangerBrush")
+                        : Token(L"MayasabaAmberBrush"));
+                DiffInspectorList().Children().Append(reasonLine);
+            }
+
+            for (std::size_t h = 0; h < file.view.hunks.size(); ++h)
+            {
+                auto const& hunk = file.view.hunks[h];
+                for (std::size_t l = 0; l < hunk.lines.size(); ++l)
+                {
+                    auto const& line = hunk.lines[l];
+                    auto row = Border();
+                    row.Padding(Thickness{ 0, 0, 0, 0 });
+
+                    if (line.kind == mayasaba::ui::DiffLineKind::Elided)
+                    {
+                        // An elided run is explicit, never a silent gap. It is
+                        // expandable only when the file has line changes; the
+                        // verified content is already in memory.
+                        bool const expandable = (file.view.addedLines + file.view.removedLines) > 0;
+                        if (expandable)
+                        {
+                            auto expand = Button();
+                            expand.Content(winrt::box_value(Utf16(line.text)));
+                            expand.Margin(Thickness{ 0, 2, 0, 2 });
+                            expand.HorizontalAlignment(HorizontalAlignment::Left);
+                            expand.Click([weak = get_weak(), f](auto const&, RoutedEventArgs const&)
+                            {
+                                if (auto const self = weak.get()) self->ExpandDiffFile(f);
+                            });
+                            Automation::AutomationProperties::SetName(expand,
+                                Utf16(line.text) + L". Expand to show this file's full lines.");
+                            row.Child(expand);
+                        }
+                        else
+                        {
+                            auto marker = TextBlock();
+                            marker.Style(style(L"MayasabaMicroText"));
+                            marker.Foreground(Token(L"MayasabaSoftBrush"));
+                            marker.Text(Utf16(line.text + " (no line changes)"));
+                            row.Child(marker);
+                        }
+                    }
+                    else
+                    {
+                        auto text = TextBlock();
+                        text.FontFamily(FontFamily(L"Cascadia Mono, Consolas"));
+                        text.FontSize(12);
+                        text.TextWrapping(TextWrapping::NoWrap);
+                        text.IsTextSelectionEnabled(true);
+
+                        auto const number = [](std::uint64_t value)
+                        {
+                            std::wstring digits = value == 0 ? std::wstring{} : std::to_wstring(value);
+                            while (digits.size() < 6) digits.insert(digits.begin(), L' ');
+                            return digits;
+                        };
+                        std::wstring content = number(line.baselineLine);
+                        content += L" ";
+                        content += number(line.proposedLine);
+                        content += L" ";
+                        switch (line.kind)
+                        {
+                        case mayasaba::ui::DiffLineKind::Added: content += L"+ "; break;
+                        case mayasaba::ui::DiffLineKind::Removed: content += L"- "; break;
+                        default: content += L"  "; break;
+                        }
+                        content += Utf16(line.text).c_str();
+                        text.Text(toText(content));
+                        switch (line.kind)
+                        {
+                        case mayasaba::ui::DiffLineKind::Added:
+                            text.Foreground(Token(L"MayasabaMintBrush"));
+                            break;
+                        case mayasaba::ui::DiffLineKind::Removed:
+                            text.Foreground(Token(L"MayasabaDangerBrush"));
+                            break;
+                        default:
+                            text.Foreground(Token(L"MayasabaMutedBrush"));
+                            break;
+                        }
+                        row.Child(text);
+                    }
+
+                    DiffInspectorList().Children().Append(row);
+                    diffInspectorRows_.push_back({ f, h, l, row });
+                }
+            }
+        }
+
+        HighlightCurrentDiffMatch();
+    }
+
+    void MainWindow::OnSearchDiffTextChanged(IInspectable const&, TextChangedEventArgs const&)
+    {
+        RefreshDiffMatches(true);
+    }
+
+    void MainWindow::OnSearchDiffKeyDown(IInspectable const&,
+                                         Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e)
+    {
+        bool const shift = (GetKeyState(VK_SHIFT) < 0) || ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+        if (e.Key() == Windows::System::VirtualKey::Escape)
+        {
+            // The search box is inside the sheet, so Escape closes the sheet.
+            e.Handled(true);
+            CloseDiffInspector();
+            return;
+        }
+        if (e.Key() == Windows::System::VirtualKey::Enter)
+        {
+            e.Handled(true);
+            NavigateDiffMatch(shift ? -1 : 1);
+        }
+    }
+
+    void MainWindow::OnDiffSearchNext(IInspectable const&, RoutedEventArgs const&)
+    {
+        NavigateDiffMatch(1);
+    }
+
+    void MainWindow::OnDiffSearchPrevious(IInspectable const&, RoutedEventArgs const&)
+    {
+        NavigateDiffMatch(-1);
+    }
+
+    void MainWindow::RefreshDiffMatches(bool selectFirst)
+    {
+        ClearDiffMatchHighlight();
+        diffMatches_.clear();
+        diffMatchIndex_ = -1;
+
+        auto const query = Utf8(SearchDiffBox().Text().c_str());
+        if (!query.empty())
+        {
+            for (std::size_t f = 0; f < diffInspectorFiles_.size(); ++f)
+            {
+                auto const found = mayasaba::ui::FindInDiff(diffInspectorFiles_[f].view, query);
+                for (auto const& match : found)
+                    diffMatches_.push_back({ f, match.hunkIndex, match.lineIndex });
+            }
+        }
+
+        if (selectFirst && !diffMatches_.empty())
+        {
+            diffMatchIndex_ = 0;
+            HighlightCurrentDiffMatch();
+        }
+        UpdateDiffMatchCount();
+    }
+
+    void MainWindow::NavigateDiffMatch(int step)
+    {
+        int const count = static_cast<int>(diffMatches_.size());
+        if (count == 0) return;
+        if (diffMatchIndex_ < 0)
+            diffMatchIndex_ = step >= 0 ? 0 : count - 1;
+        else
+            diffMatchIndex_ = ((diffMatchIndex_ + step) % count + count) % count;
+        HighlightCurrentDiffMatch();
+        UpdateDiffMatchCount();
+    }
+
+    void MainWindow::HighlightCurrentDiffMatch()
+    {
+        ClearDiffMatchHighlight();
+        if (diffMatchIndex_ < 0 ||
+            static_cast<std::size_t>(diffMatchIndex_) >= diffMatches_.size())
+        {
+            return;
+        }
+        auto const& target = diffMatches_[static_cast<std::size_t>(diffMatchIndex_)];
+        for (auto const& row : diffInspectorRows_)
+        {
+            if (row.fileIndex != target.fileIndex || row.hunkIndex != target.hunkIndex ||
+                row.lineIndex != target.lineIndex)
+            {
+                continue;
+            }
+            row.element.Background(Token(L"MayasabaBrandQuietBrush"));
+            // Revealing the match is functional, not decorative, but it still
+            // follows the reduced-motion preference.
+            auto options = BringIntoViewOptions();
+            options.AnimationDesired(motion_.Allowed());
+            options.VerticalAlignmentRatio(0.3);
+            row.element.StartBringIntoView(options);
+            diffMatchedRow_ = row.element;
+            return;
+        }
+    }
+
+    void MainWindow::ClearDiffMatchHighlight()
+    {
+        if (diffMatchedRow_)
+        {
+            diffMatchedRow_.Background(nullptr);
+            diffMatchedRow_ = nullptr;
+        }
+    }
+
+    void MainWindow::UpdateDiffMatchCount()
+    {
+        if (diffMatches_.empty())
+        {
+            DiffSearchCountText().Text(SearchDiffBox().Text().empty()
+                ? winrt::hstring{}
+                : winrt::hstring{ L"No matching line" });
+            return;
+        }
+        std::wstring text;
+        if (diffMatchIndex_ >= 0)
+        {
+            text += L"Match ";
+            text += std::to_wstring(diffMatchIndex_ + 1);
+            text += L" of ";
+            text += std::to_wstring(diffMatches_.size());
+        }
+        else
+        {
+            text += std::to_wstring(diffMatches_.size());
+            text += L" matching line(s)";
+        }
+        DiffSearchCountText().Text(winrt::hstring{ text.c_str(),
+                                                  static_cast<std::uint32_t>(text.size()) });
+    }
+
+    void MainWindow::ExpandDiffFile(std::size_t fileIndex)
+    {
+        if (fileIndex >= diffInspectorFiles_.size()) return;
+
+        auto& file = diffInspectorFiles_[fileIndex];
+        // The content was digest-verified when it was read, so this re-projects
+        // it with unbounded context instead of reading storage or the workspace
+        // again. The context value stays far from the size_t overflow in the
+        // projection's window arithmetic.
+        file.view = mayasaba::ui::ProjectNativeDiff(
+            file.input, static_cast<std::size_t>(1'000'000'000));
+        // Hunk and line indices changed, so recorded matches are recomputed
+        // rather than reused, and the old highlight is dropped while its row
+        // still exists.
+        RefreshDiffMatches(false);
+        RenderDiffInspector();
     }
 
     // Builds the source-linked detail for every currently listed item from the existing

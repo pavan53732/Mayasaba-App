@@ -689,6 +689,64 @@ namespace mayasaba
         std::string createdAtUtc;
     };
 
+    // ------------------------------------------------------------------
+    // UXE-08 research records.
+    //
+    // These are durable records that a future authorized research operation
+    // would write. They neither perform, authorize nor simulate research, and
+    // the research engine that would produce them does not exist yet. A source
+    // citation attributes a claim to an observed origin and content hash; the
+    // viewer projection (ResearchViewerProjection.h) derives source
+    // independence, contradiction and remaining uncertainty from these records
+    // alone and never from agent prose.
+    // ------------------------------------------------------------------
+    struct ResearchSourceCitation
+    {
+        std::string title;        // English label describing the source
+        std::string origin;       // e.g. "repository", "web", "document"
+        std::string pathOrUrl;    // canonical path identity or URL identity
+        std::size_t startLine{0};  // 1-based inclusive; 0 when not line-addressed
+        std::size_t endLine{0};    // 1-based inclusive; 0 when not line-addressed
+        std::string sha256;       // lowercase hex of the cited bytes; empty when unhashed
+        bool verified{false};     // true only from an actual verification observation
+        std::string accessedAtUtc;
+    };
+
+    struct ResearchSessionStorageRecord
+    {
+        std::string sessionId;
+        std::string projectId;
+        std::string questionId;   // request/question identity
+        std::string questionEn;
+        std::string authorizedScopeDigest;
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::vector<std::string> participatingClis;
+        // Research workflow status: PLANNED | RUNNING | PARTIAL | COMPLETE |
+        // BLOCKED | UNKNOWN. This is a status field on a research record, not
+        // an additional authoritative state machine (AGENTS.md §4.3).
+        std::string state;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
+    struct ResearchFindingStorageRecord
+    {
+        std::string findingId;
+        std::string sessionId;
+        std::string projectId;
+        std::string producingCli; // "hermes" | "kilo-code" | "claude-code"
+        std::string claimEn;
+        std::vector<ResearchSourceCitation> sources;
+        std::string freshnessUtc;
+        // VERIFIED | UNVERIFIED | STALE | CONTRADICTED | UNAVAILABLE
+        std::string verificationState;
+        // Identity of the finding this one contradicts; empty when none.
+        std::string contradictionFindingId;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
     struct CouncilDecisionPointStorageRecord
     {
         std::string decisionPointId;
@@ -1678,6 +1736,22 @@ namespace mayasaba
         std::optional<DeliverySummaryStorageRecord> GetDeliverySummary(std::string const& summaryId);
         std::vector<DeliverySummaryStorageRecord> LoadDeliverySummaries(std::string const& projectId, std::string const& taskId = "");
 
+        // UXE-08 research records. Identity and authorization fields are
+        // immutable once recorded; a conflicting re-save is refused rather than
+        // silently overwritten. Reads are project-scoped, so a record from one
+        // project is never returned for another. These methods neither run
+        // research nor authorize it, and verified citations are only those the
+        // caller recorded from an actual verification observation.
+        void SaveResearchSession(ResearchSessionStorageRecord const& session);
+        std::optional<ResearchSessionStorageRecord> GetResearchSession(std::string const& projectId,
+                                                                       std::string const& sessionId);
+        std::vector<ResearchSessionStorageRecord> LoadResearchSessions(std::string const& projectId);
+        void SaveResearchFinding(ResearchFindingStorageRecord const& finding);
+        std::optional<ResearchFindingStorageRecord> GetResearchFinding(std::string const& projectId,
+                                                                       std::string const& findingId);
+        std::vector<ResearchFindingStorageRecord> LoadResearchFindings(std::string const& projectId,
+                                                                       std::string const& sessionId = "");
+
         // ------------------------------------------------------------------
         // Schema v7: Unified Council, Requirements/Decisions/WorkRequests & PlanSync
         // ------------------------------------------------------------------
@@ -2220,6 +2294,11 @@ namespace mayasaba
         // operation identity can complete it; content-addressed blobs already written
         // are reused, and an uncompressed leftover is reclaimable after its grace.
         void RecoverDiffContentCaptures();
+        // Attaches the recorded source citations to `findings` from one ordered,
+        // project-scoped query. Caller holds mutex_. Sources whose finding is not
+        // in `findings` are ignored, never synthesized into a finding.
+        void AttachResearchSources_locked(std::vector<ResearchFindingStorageRecord>& findings,
+                                          std::string const& projectId);
         int PathReferenceMatch(std::string const& a, std::string const& b, bool forceFailure = false) const;
         // Establishes the transaction state after a failed mutation; quarantines the store
         // when the rollback cannot be proven.
