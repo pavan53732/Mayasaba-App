@@ -411,10 +411,15 @@ namespace mayasaba
         std::string reasonEn;
     };
 
+    // One owner record relevant to a closure request. `blockerClass` is the
+    // machine-readable class, `owner` the service that owns the record and
+    // `recordId` the exact row identity, so a refusal names what must settle
+    // instead of only saying that something did.
     struct ProjectClosureBlocker
     {
-        std::string owner;      // MESSAGE_CONTRIBUTION_SERVICE | AGENT_GATEWAY | TASK_DAG_ENGINE | PROJECT_SERVICE
-        std::string recordType; // ChatTurn | AgentSession | PendingSubmission | Task | Lease
+        std::string blockerClass; // ACTIVE_LEASE | RUNNING_PROCESS | PUBLICATION_IN_FLIGHT | UNKNOWN_OPERATION_OUTCOME | COUNCIL_ROUND_IN_FLIGHT | PENDING_QUESTION | PENDING_APPROVAL
+        std::string owner;      // AGENT_GATEWAY | COUNCIL_ENGINE | MESSAGE_CONTRIBUTION_SERVICE | PROJECT_SERVICE | REQUIREMENT_SERVICE | TASK_DAG_ENGINE | WORK_REQUEST_AUTHORITY_SERVICE | WORKSPACE_MANAGER
+        std::string recordType; // AgentSession | CleanupJournal | CommandReceipt | CouncilRound | Lease | MaterialQuestion | PendingSubmission | PublicationJournal | Requirement | WorkRequest
         std::string recordId;
         std::string state;
         std::string reasonEn;
@@ -427,7 +432,10 @@ namespace mayasaba
         bool canClose{false};
         int currentVersion{0};
         std::uint64_t approvedEpoch{0};
+        // Records that keep the project from closing.
         std::vector<ProjectClosureBlocker> blockers;
+        // Pending questions and approvals: reported and preserved, never blocking.
+        std::vector<ProjectClosureBlocker> pendingItems;
         std::string summaryEn;
     };
 
@@ -440,6 +448,7 @@ namespace mayasaba
         int version{0};
         std::string closureId;
         std::vector<ProjectClosureBlocker> blockers;
+        std::vector<ProjectClosureBlocker> pendingItems;
         std::string reasonEn;
     };
 
@@ -1792,6 +1801,52 @@ namespace mayasaba
                                             std::string const& operationId = "", std::string const& reason = "");
         std::vector<ProjectClosureRecord> LoadProjectClosures(std::string const& projectId);
 
+        // ------------------------------------------------------------------
+        // B2 backup and restore boundary.
+        //
+        // A backup is one consistent SQLite snapshot of this store taken with
+        // the online backup API from the owning connection, plus a manifest of
+        // every managed byte that snapshot references. The artifacts are:
+        //
+        //   <destDbPath>                 the database snapshot
+        //   <destDbPath>.managed/        content-addressed copies of managed bytes
+        //   <destDbPath>.manifest        the reference manifest and its checksum
+        //   <destDbPath>.incomplete      present only while an attempt is unfinished
+        //
+        // Managed classes copied: committed attachments, draft attachments and
+        // diff-content blobs. Classes that are not copied are recorded in the
+        // manifest with an English reason rather than silently omitted
+        // (evidence workspace artifacts, reclaimable staging and separately
+        // retained migration backups).
+        //
+        // A result is `ok` only when the snapshot passed SQLite integrity_check,
+        // its schema version matched this build, every referenced managed byte
+        // matched its recorded digest (SQLite's SHA-256 where one is recorded,
+        // otherwise the digest observed while copying), the manifest was
+        // complete against the snapshot, and a clean copy of the finished
+        // snapshot opened in `verifyTempDir` reproduced the source row counts.
+        // `reasonEn` is empty on success and names the exact failure otherwise;
+        // a failed call never reports a verified backup.
+        //
+        // VerifyAndRestoreBackup re-verifies the manifest checksum, the database
+        // digest and size, integrity_check, the schema version, the recorded
+        // store identity, manifest completeness against the backup database and
+        // every managed byte digest before touching the target. It refuses an
+        // unverified or corrupt backup, a target newer than the backup, and a
+        // target with a non-empty write-ahead log. Managed bytes are restored
+        // first and the database is moved into place last through a temporary
+        // sibling, so a failure leaves the target absent or untouched. A
+        // destination that already holds different managed bytes is refused,
+        // never overwritten. The restored database keeps the original absolute
+        // managed-path strings recorded in its rows; bytes are restored under
+        // the target store's attachments root, so an in-place restore is the
+        // fully self-consistent case.
+        //
+        // Crash safety: an attempt writes only temporary siblings until the
+        // final verified rename, and the incomplete marker lets the next call
+        // re-check and remove leftovers from an interrupted one. Concurrent
+        // backup/restore operations against one destination are not supported.
+        // ------------------------------------------------------------------
         BackupVerificationResult CreateAndVerifyBackup(std::filesystem::path const& destDbPath,
                                                        std::filesystem::path const& verifyTempDir);
         static BackupVerificationResult VerifyAndRestoreBackup(std::filesystem::path const& backupDbPath,
@@ -2327,6 +2382,13 @@ namespace mayasaba
         // Refuses deleting a draft row that a locked pending submission's manifest covers.
         void RefusePendingManifestDeletion_locked(std::string const& projectId, std::string const& attachmentId);
         ProjectClosureCheck CanCloseProject_locked(std::string const& projectId);
+        // Shared owner path for CloseProject and ReopenProject. Caller holds
+        // mutex_. Admission precedes every statement; one BEGIN IMMEDIATE
+        // transaction records the closure row and the project update together,
+        // so a refusal writes nothing and a committed change is never partial.
+        ProjectClosureOutcome ChangeProjectClosure_locked(std::string const& projectId, int expectedVersion,
+                                                          bool close, std::string const& operationId,
+                                                          std::string const& reason);
         static void Bind(sqlite3_stmt* statement, int index, std::string const& value);
         static std::string Text(sqlite3_stmt* statement, int column);
         static void Check(int status, sqlite3* database);

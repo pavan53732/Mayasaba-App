@@ -149,6 +149,24 @@ namespace mayasaba
                 throw std::runtime_error("Folder identity differs; original history was preserved");
             store_.RelocateProject(id, Utf8(root.canonicalPath), Utf8(root.displayName));
         }
+        // Closure is an explicit authorized action on this owner path. The
+        // quiescence check, the durable closure record and the project update
+        // all live in Storage; this service never flips the flag itself.
+        ProjectClosureCheck CheckClosure(std::string const& id) { return store_.CanCloseProject(id); }
+        ProjectClosureOutcome Close(std::string const& id, int expectedVersion,
+            std::string const& operationId = "", std::string const& reason = "")
+        {
+            return store_.CloseProject(id, expectedVersion, operationId, reason);
+        }
+        ProjectClosureOutcome Reopen(std::string const& id, int expectedVersion,
+            std::string const& operationId = "", std::string const& reason = "")
+        {
+            return store_.ReopenProject(id, expectedVersion, operationId, reason);
+        }
+        std::vector<ProjectClosureRecord> ClosureHistory(std::string const& id)
+        {
+            return store_.LoadProjectClosures(id);
+        }
         struct CreateCommand
         {
             std::string operationId;

@@ -666,5 +666,6 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A per-user accessibility preference with no settings page lives under `HKCU\Software\Mayasaba\...`, is announced by the control that changes it, and toggling it never performs the action it configures.** The composer keyboard mode (`ComposerEnterSends`) is the example: its button always states the active mode, and changing it never submits the draft.
 - **A keyboard-mode criterion must measure behavior, not the toggle's presence.** Press the keys in each mode and observe the effect (Enter inserted a newline, Ctrl+Enter sent and cleared the composer), then restore the user's own setting in a `finally`.
 - **A menu-opened sheet criterion must open the flyout first and poll for the item.** Flyout items are not realized until the menu opens, so a lookup before that reports a false absence.
+- **Audit declared owner APIs against their definitions, not their callers, and parse the class body properly.** A line-based grep misses multi-line declarations (it missed `CloseProject` and both backup methods). Strip comments, brace-match the class body, collect declarations at class depth only, and compare with `Storage::name(` definitions plus namespace-level free functions. An uncalled undefined method is invisible to the linker and to every test.
 
 

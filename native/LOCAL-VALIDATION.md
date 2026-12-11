@@ -7931,3 +7931,32 @@ Artifact identity:
 
 - The research engine itself does not exist and is not simulated: no finding shown by this sheet was produced by a CLI on this machine, and live research remains unavailable (no admitted native web tools, and the installed CLIs are in the D-11 tie / missing-pin state).
 - The signed MSI lifecycle and the I8 release matrix remain external.
+
+## 48. Owner-checked project closure, verified backup/restore and full sheet accessibility coverage (2026-12-11)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `6EC0666892B92C488C8513FB0BC2128845463F5202F85671914B1B0D265CB49E`
+- `MainWindow.xbf` SHA-256 `E0F1D3E19FCACC0F164C72D13FF3C8D6C67D8F844C1608C429263522A66D514A`
+
+A class-body audit of `Storage.h` against `Storage.cpp` (declarations at class depth, compared with `Storage::name(` definitions) found seven declared-but-undefined owner methods whose absence the linker could not report because nothing called them: `CanCloseProject`, `CanCloseProject_locked`, `CloseProject`, `ReopenProject`, `LoadProjectClosures`, `CreateAndVerifyBackup`, `VerifyAndRestoreBackup`. All seven are now implemented.
+
+### 48.1 Executed results
+
+| Suite | Result |
+|---|---|
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 |
+| `storage_tests.exe` | exit 0; groups 125-136 PASS: closure blockers per class, pending items reported but never blocking, refusals leave records untouched, close/reopen idempotent and superseding, orphan begin is history; backup verified and restorable, corrupt database and tampered manifest refused, schema-version mismatch refused, newer target refused and older replaced, managed-byte mismatch detected at backup and restore, interrupted restore leaves no valid destination, diff-content observed digest verified |
+| `test_accessibility_native.py` | **18 PASS, 2 INCONCLUSIVE, 0 FAIL**. `C8`-`C14` all PASS (command palette, diff inspector, evidence timeline, recovery inspector, composer keyboard mode, research findings, council comparison). `C6`/`C7` remain environment limits. |
+| `test_full_ui_acceptance.py` | **20 PASS, 3 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed by the window) |
+
+### 48.2 Implemented
+
+- **Project closure owner path:** `CanCloseProject`, `CloseProject`, `ReopenProject` and `LoadProjectClosures` draw quiescence blockers from owner records (non-terminal leases, sessions that still own a process, non-terminal publication journals, unresolved pending submissions, non-terminal council rounds), report pending questions and approvals without blocking on them, run in one transaction with version checks and operation replay, append immutable `COMMIT_CLOSE`/`REOPEN` history rows, and leave every record untouched on refusal. The Chat close/reopen action now goes through this owner path and reports exact blockers.
+- **B2 backup/restore:** `CreateAndVerifyBackup` takes an online snapshot and copies the managed byte classes it can verify, writes a checksummed manifest that declares uncovered classes, and only reports success after an isolated clean copy reproduces the source row counts. `VerifyAndRestoreBackup` verifies manifest, identity, integrity, schema version, digests and every managed byte before restoring atomically, refusing a newer target or a mismatched byte. Crash interruptions leave only temporary siblings, never a destination that could be mistaken for a complete backup.
+
+### 48.3 Remaining limitations
+
+- Backup covers ATTACHMENT, DRAFT_ATTACHMENT and DIFF_CONTENT; EVIDENCE, STAGING and MIGRATION_BACKUP are declared uncovered in the manifest with reasons.
+- A restored database keeps its original absolute managed-path strings; in-place restore is the self-consistent case. Concurrent backup/restore against one destination is unsupported.
+- Live three-CLI evidence, per-profile CLI containment, the signed MSI lifecycle and the I8 release matrix remain external.

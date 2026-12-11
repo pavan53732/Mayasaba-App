@@ -6544,19 +6544,49 @@ namespace winrt::Mayasaba::implementation
     winrt::fire_and_forget MainWindow::ChangeClosureAsync(bool closed)
     {
         if(busy_ || navigationBusy_ || !storage_ || activeProject_.empty())co_return;
-        auto alive=get_strong();auto ui=DispatcherQueue();auto id=activeProject_;auto text=Utf8(ComposerBox().Text().c_str());std::string error;
+        auto alive=get_strong();auto ui=DispatcherQueue();auto id=activeProject_;auto text=Utf8(ComposerBox().Text().c_str());
+        std::string error;
+        mayasaba::ProjectClosureOutcome outcome;
+        bool haveOutcome=false;
         navigationBusy_=true;
         try{co_await selectorQueue_.Background();auto p=storage_->Project(id);
             if(!p)throw std::runtime_error("Project unavailable");
             if(!p->closed && !storage_->Pending(id))storage_->SaveDraft(id,text);
             if(closed && orchestrator_) orchestrator_->ExplicitStop(id);
-            if(!storage_->SetClosure(id,p->version,closed))throw std::runtime_error("Stale project version");}
+            // Re-read after the stop: the version we act on must be the current one, not one
+            // observed before our own stop request.
+            auto current=storage_->Project(id);
+            if(!current)throw std::runtime_error("Project unavailable");
+            // Explicit owner path: quiescence, the version check and the durable closure
+            // record are decided by Project service/Storage, never by flipping the flag.
+            mayasaba::ProjectService service(*storage_);
+            outcome=closed?service.Close(id,current->version):service.Reopen(id,current->version);
+            haveOutcome=true;}
         catch(std::exception const& e){error=e.what();}
         if(!co_await resume_foreground(ui))co_return;
         if(windowClosed_)co_return;navigationBusy_=false;
         if(!error.empty()){ShowNotice(Utf16(error),true);co_return;}
+        if(haveOutcome && !outcome.ok)
+        {
+            // Name the exact owner records (or the stale version) instead of a bare refusal.
+            winrt::hstring message = Utf16(outcome.reasonEn.empty()
+                ? std::string{closed?"Project closure was refused.":"Project reopening was refused."}
+                : outcome.reasonEn);
+            for(auto const& b:outcome.blockers)
+                message = message + L"\n- " + Utf16(b.blockerClass) + L" (" + Utf16(b.owner) + L", " + Utf16(b.recordType) +
+                    L" " + Utf16(b.recordId) + L", " + Utf16(b.state) + L"): " + Utf16(b.reasonEn);
+            ShowNotice(message,true);
+            co_return;
+        }
         if(closed) RunMaintenanceWorkflowAsync();
         ShowChat();
+        if(haveOutcome && !outcome.pendingItems.empty())
+        {
+            winrt::hstring message = Utf16(outcome.reasonEn) + L" Preserved:";
+            for(auto const& b:outcome.pendingItems)
+                message = message + L"\n- " + Utf16(b.blockerClass) + L" (" + Utf16(b.recordType) + L" " + Utf16(b.recordId) + L"): " + Utf16(b.reasonEn);
+            ShowNotice(message);
+        }
     }
 
     void MainWindow::OnChatKeyDown(IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e)

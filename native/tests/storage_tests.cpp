@@ -236,6 +236,82 @@ inline void RunCase116(std::filesystem::path const& folder)
     CASES_END();
 }
 
+// ---------------------------------------------------------------------------
+// B2 backup/restore fixtures.
+//
+// Every case runs against temp directories. The production store is never
+// touched, and each fixture keeps its source, backup and verification folders
+// separate so an assertion about one cannot be satisfied by another.
+// ---------------------------------------------------------------------------
+
+// Seeds one project with a saved contribution and one ready draft attachment
+// whose managed bytes are real. Returns the wide path of the managed file.
+inline std::filesystem::path SeedBackupSource(std::filesystem::path const& sourceDir, std::string const& projectId)
+{
+    mayasaba::Storage store(sourceDir / L"store.db");
+    store.BindProject(projectId, "Backup Source", "C:/Projects/BackupSource");
+
+    std::string const submission = projectId + "-submission";
+    EXPECT(store.StageSubmission(projectId, submission, "Backup round-trip body") == submission);
+    mayasaba::SaveContributionDetail detail;
+    EXPECT(store.SaveContribution(projectId, submission, "Backup round-trip body", {}, detail) ==
+           mayasaba::SaveDisposition::Saved);
+
+    std::wstring const projectWide(projectId.begin(), projectId.end());
+    auto const staged = store.ManagedAttachmentRoot() / L"staging" / (projectWide + L"-draft.bin");
+    std::filesystem::create_directories(staged.parent_path());
+    {
+        std::ofstream out(staged, std::ios::binary);
+        out << "managed draft bytes for " << projectId;
+    }
+    auto const digest = mayasaba::Sha256HexFile(staged);
+    EXPECT(digest.has_value());
+
+    mayasaba::AttachmentRecord record;
+    record.id = projectId + "-attachment";
+    record.projectId = projectId;
+    record.fileName = "draft.bin";
+    record.fileSize = std::filesystem::file_size(staged);
+    record.sha256 = *digest;
+    record.detectedType = "application/octet-stream";
+    record.storagePath = WideToUtf8(staged.wstring());
+    record.sourcePath = "C:/Users/source/draft.bin";
+    record.status = "READY";
+    store.SaveDraftAttachment(projectId, record);
+    return staged;
+}
+
+// Seeds a source store and produces one verified backup. Returns the backup
+// database path; the manifest and managed folder are its siblings.
+inline std::filesystem::path CreateVerifiedBackup(std::filesystem::path const& base, std::string const& projectId,
+                                                  std::filesystem::path* stagedPathOut = nullptr)
+{
+    std::filesystem::create_directories(base / L"source");
+    std::filesystem::create_directories(base / L"verify");
+    auto const staged = SeedBackupSource(base / L"source", projectId);
+    if (stagedPathOut) *stagedPathOut = staged;
+
+    auto const backupPath = base / L"snapshot.db";
+    mayasaba::Storage store(base / L"source" / L"store.db");
+    auto const result = store.CreateAndVerifyBackup(backupPath, base / L"verify");
+    EXPECT(result.ok);
+    return backupPath;
+}
+
+inline std::string ReadTextFile(std::filesystem::path const& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    EXPECT(in.is_open());
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+inline void WriteTextFile(std::filesystem::path const& path, std::string const& text)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    EXPECT(out.is_open());
+    out << text;
+}
+
 int main(int argc, char* argv[])
 {
     namespace fs = std::filesystem;
@@ -10402,6 +10478,704 @@ fs::remove(bigManaged);
             EXPECT(store.EvaluateCleanup("EIGHTY_PERCENT").evaluated);
             EXPECT(decide(Trigger::EightyPercent, std::nullopt, std::nullopt, 100u) == Action::Evaluate);
             store.SetManagedLedgerForTesting(0, 0);
+            CASES_END();
+        }
+
+        // 125. Project closure check names every blocking owner record
+        {
+            CASES_BEGIN("125. Project closure check names every blocking owner record");
+            auto const dbFile = folder / "case125_closure_check.db";
+            mayasaba::Storage store(dbFile);
+            std::string const pid = "proj-125";
+            store.BindProject(pid, "Closure Check", "C:/Projects/Case125");
+
+            auto const clear = store.CanCloseProject(pid);
+            EXPECT(clear.projectFound);
+            EXPECT(clear.canClose);
+            EXPECT(!clear.alreadyClosed);
+            EXPECT(clear.currentVersion == store.Project(pid)->version);
+            EXPECT(clear.blockers.empty());
+            EXPECT(clear.pendingItems.empty());
+
+            // A missing project is reported, never treated as closable.
+            auto const missing = store.CanCloseProject("proj-125-missing");
+            EXPECT(!missing.projectFound);
+            EXPECT(!missing.canClose);
+            EXPECT(!missing.summaryEn.empty());
+
+            // An active lease blocks; a terminal one does not.
+            mayasaba::TaskRecord task;
+            task.taskId = "task-125";
+            task.projectId = pid;
+            store.UpsertTask(task);
+            mayasaba::LeaseRecord lease;
+            lease.leaseId = "lease-125";
+            lease.projectId = pid;
+            lease.taskId = "task-125";
+            lease.attemptId = "attempt-125";
+            lease.cliKey = "hermes";
+            lease.state = "ACTIVE";
+            store.UpsertLease(lease);
+            auto check = store.CanCloseProject(pid);
+            EXPECT(!check.canClose);
+            EXPECT(check.blockers.size() == 1);
+            EXPECT(check.blockers[0].blockerClass == "ACTIVE_LEASE");
+            EXPECT(check.blockers[0].owner == "TASK_DAG_ENGINE");
+            EXPECT(check.blockers[0].recordType == "Lease");
+            EXPECT(check.blockers[0].recordId == "lease-125");
+            EXPECT(check.blockers[0].state == "ACTIVE");
+            EXPECT(check.blockers[0].reasonEn.find("ACTIVE") != std::string::npos);
+            lease.state = "RELEASED";
+            store.UpsertLease(lease);
+            EXPECT(store.CanCloseProject(pid).canClose);
+
+            // A live agent session (the process record) blocks; a stopped one does not.
+            mayasaba::AgentSessionRecord session;
+            session.sessionId = "session-125";
+            session.projectId = pid;
+            session.cliKey = "hermes";
+            session.state = "BUSY";
+            session.pinnedPath = "C:/Tools/hermes.exe";
+            session.pinnedSha256 = std::string(64, 'a');
+            session.workspaceRoot = "C:/Projects/Case125";
+            store.UpsertAgentSession(session);
+            check = store.CanCloseProject(pid);
+            EXPECT(check.blockers.size() == 1);
+            EXPECT(check.blockers[0].blockerClass == "RUNNING_PROCESS");
+            EXPECT(check.blockers[0].owner == "AGENT_GATEWAY");
+            EXPECT(check.blockers[0].recordId == "session-125");
+            session.state = "STOPPED";
+            store.UpsertAgentSession(session);
+            EXPECT(store.CanCloseProject(pid).canClose);
+
+            // A non-terminal publication journal blocks; a published one does not.
+            mayasaba::PublicationJournalStorageRecord publication;
+            publication.publicationId = "pub-125";
+            publication.projectId = pid;
+            publication.taskId = "task-125";
+            publication.state = "COMMITTING";
+            publication.payloadJson = "{}";
+            store.UpsertPublicationJournal(publication);
+            check = store.CanCloseProject(pid);
+            EXPECT(check.blockers.size() == 1);
+            EXPECT(check.blockers[0].blockerClass == "PUBLICATION_IN_FLIGHT");
+            EXPECT(check.blockers[0].owner == "WORKSPACE_MANAGER");
+            EXPECT(check.blockers[0].state == "COMMITTING");
+            publication.state = "PUBLISHED";
+            store.UpsertPublicationJournal(publication);
+            EXPECT(store.CanCloseProject(pid).canClose);
+
+            // An unresolved pending submission blocks until it is reconciled.
+            EXPECT(store.StageSubmission(pid, "sub-125", "pending body") == "sub-125");
+            check = store.CanCloseProject(pid);
+            EXPECT(check.blockers.size() == 1);
+            EXPECT(check.blockers[0].blockerClass == "UNKNOWN_OPERATION_OUTCOME");
+            EXPECT(check.blockers[0].owner == "MESSAGE_CONTRIBUTION_SERVICE");
+            EXPECT(check.blockers[0].recordId == "sub-125");
+            mayasaba::SaveContributionDetail detail;
+            EXPECT(store.SaveContribution(pid, "sub-125", "pending body", {}, detail) == mayasaba::SaveDisposition::Saved);
+            EXPECT(store.CanCloseProject(pid).canClose);
+
+            // An in-flight council round blocks, including a blocked one. A complete
+            // round does not, and a terminal decision point is not in flight.
+            mayasaba::CouncilDecisionPointStorageRecord point;
+            point.decisionPointId = "point-125";
+            point.projectId = pid;
+            point.projectPointOrdinal = 0;
+            point.triggerKey = "trigger-125";
+            point.questionEn = "Should the project close?";
+            point.createdAtUtc = "2026-12-11T00:00:00.000Z";
+            store.SaveCouncilDecisionPoint(point);
+            mayasaba::CouncilRoundStorageRecord round;
+            round.roundId = "round-125";
+            round.decisionPointId = point.decisionPointId;
+            round.projectId = pid;
+            round.roundNumber = 1;
+            round.phase = 3; // COLLECTING_CRITIQUES
+            round.payloadJson = "{}";
+            store.SaveCouncilRound(round);
+            check = store.CanCloseProject(pid);
+            EXPECT(check.blockers.size() == 1);
+            EXPECT(check.blockers[0].blockerClass == "COUNCIL_ROUND_IN_FLIGHT");
+            EXPECT(check.blockers[0].owner == "COUNCIL_ENGINE");
+            EXPECT(check.blockers[0].recordId == "round-125");
+            EXPECT(check.blockers[0].state == "COLLECTING_CRITIQUES");
+            round.phase = 8; // BLOCKED is unresolved, not settled
+            store.SaveCouncilRound(round);
+            check = store.CanCloseProject(pid);
+            EXPECT(check.blockers.size() == 1);
+            EXPECT(check.blockers[0].state == "BLOCKED");
+            round.phase = 7; // COMPLETE
+            store.SaveCouncilRound(round);
+            EXPECT(store.CanCloseProject(pid).canClose);
+            round.phase = 3;
+            store.SaveCouncilRound(round);
+            point.terminal = true;
+            store.SaveCouncilDecisionPoint(point);
+            EXPECT(store.CanCloseProject(pid).canClose);
+            CASES_END();
+        }
+
+        // 126. Pending questions and approvals are reported but never block
+        {
+            CASES_BEGIN("126. Pending questions and approvals are reported but never block");
+            auto const dbFile = folder / "case126_pending.db";
+            mayasaba::Storage store(dbFile);
+            std::string const pid = "proj-126";
+            store.BindProject(pid, "Pending Items", "C:/Projects/Case126");
+
+            mayasaba::EngineeringRequestStorageRecord request;
+            request.requestId = "request-126";
+            request.projectId = pid;
+            request.idempotencyKey = "idem-126";
+            request.payloadJson = "{}";
+            mayasaba::MaterialQuestionRow question;
+            question.questionId = "question-126";
+            question.requestId = request.requestId;
+            question.projectId = pid;
+            question.questionTextEn = "Which scope applies?";
+            request.questions.push_back(question);
+            store.SaveEngineeringRequest(request);
+
+            mayasaba::RequirementStorageRecord requirement;
+            requirement.requirementId = "requirement-126";
+            requirement.projectId = pid;
+            requirement.version = 1;
+            requirement.title = "Pending requirement";
+            requirement.statement = "Awaiting approval.";
+            requirement.status = "PROPOSED";
+            requirement.createdAtUtc = "2026-12-11T00:00:00.000Z";
+            requirement.updatedAtUtc = requirement.createdAtUtc;
+            store.SaveRequirement(requirement);
+
+            auto const check = store.CanCloseProject(pid);
+            EXPECT(check.canClose);
+            EXPECT(check.blockers.empty());
+            EXPECT(check.pendingItems.size() == 2);
+            bool sawQuestion = false, sawApproval = false;
+            for (auto const& item : check.pendingItems)
+            {
+                EXPECT(!item.reasonEn.empty());
+                if (item.blockerClass == "PENDING_QUESTION" && item.recordId == "question-126") sawQuestion = true;
+                if (item.blockerClass == "PENDING_APPROVAL" && item.recordId == "requirement-126") sawApproval = true;
+            }
+            EXPECT(sawQuestion);
+            EXPECT(sawApproval);
+            EXPECT(check.summaryEn.find("preserved") != std::string::npos);
+
+            // Closure proceeds and reports what it preserved.
+            auto const outcome = store.CloseProject(pid, store.Project(pid)->version, "", "Close with pending items");
+            EXPECT(outcome.ok);
+            EXPECT(outcome.pendingItems.size() == 2);
+            EXPECT(store.Project(pid)->closed);
+            EXPECT(store.LoadProjectClosures(pid).size() == 1);
+            CASES_END();
+        }
+
+        // 127. Closure refusals change no record
+        {
+            CASES_BEGIN("127. Closure refusals change no record");
+            auto const dbFile = folder / "case127_refusal.db";
+            mayasaba::Storage store(dbFile);
+            std::string const pid = "proj-127";
+            store.BindProject(pid, "Refusal", "C:/Projects/Case127");
+            int const v0 = store.Project(pid)->version;
+
+            // Stale version names the actual version instead of a bare refusal.
+            auto const stale = store.CloseProject(pid, v0 + 9);
+            EXPECT(!stale.ok);
+            EXPECT(stale.staleVersion);
+            EXPECT(!stale.refusedQuiescence);
+            EXPECT(stale.reasonEn.find("reload") != std::string::npos);
+            EXPECT(!store.Project(pid)->closed);
+            EXPECT(store.Project(pid)->version == v0);
+            EXPECT(store.LoadProjectClosures(pid).empty());
+
+            // A missing project is refused without inventing a record.
+            auto const missingOutcome = store.CloseProject("proj-127-missing", 0);
+            EXPECT(!missingOutcome.ok);
+            EXPECT(missingOutcome.reasonEn.find("not found") != std::string::npos);
+
+            // Active work refuses closure and leaves the project untouched.
+            mayasaba::TaskRecord task;
+            task.taskId = "task-127";
+            task.projectId = pid;
+            store.UpsertTask(task);
+            mayasaba::LeaseRecord lease;
+            lease.leaseId = "lease-127";
+            lease.projectId = pid;
+            lease.taskId = "task-127";
+            lease.attemptId = "attempt-127";
+            lease.cliKey = "kilo-code";
+            lease.state = "ACTIVE";
+            store.UpsertLease(lease);
+            int const vBlocked = store.Project(pid)->version;
+            auto const refused = store.CloseProject(pid, vBlocked);
+            EXPECT(!refused.ok);
+            EXPECT(refused.refusedQuiescence);
+            EXPECT(!refused.staleVersion);
+            EXPECT(refused.blockers.size() == 1);
+            EXPECT(refused.blockers[0].blockerClass == "ACTIVE_LEASE");
+            EXPECT(store.LoadProjectClosures(pid).empty());
+            EXPECT(!store.Project(pid)->closed);
+            EXPECT(store.Project(pid)->closureStatus == "OPEN");
+            EXPECT(store.Project(pid)->version == vBlocked);
+
+            // An unresolved submission is an unresolved outcome as well.
+            EXPECT(store.StageSubmission(pid, "sub-127", "body-127") == "sub-127");
+            auto const refusedPending = store.CloseProject(pid, vBlocked);
+            EXPECT(!refusedPending.ok);
+            EXPECT(refusedPending.blockers.size() == 2);
+
+            // Settling the lease leaves the submission blocking.
+            lease.state = "REVOKED";
+            store.UpsertLease(lease);
+            auto const stillPending = store.CloseProject(pid, vBlocked);
+            EXPECT(!stillPending.ok);
+            EXPECT(stillPending.blockers.size() == 1);
+            EXPECT(stillPending.blockers[0].blockerClass == "UNKNOWN_OPERATION_OUTCOME");
+            EXPECT(store.LoadProjectClosures(pid).empty());
+
+            // Reconciling the submission makes the same request succeed.
+            mayasaba::SaveContributionDetail detail;
+            EXPECT(store.SaveContribution(pid, "sub-127", "body-127", {}, detail) == mayasaba::SaveDisposition::Saved);
+            auto const ok = store.CloseProject(pid, vBlocked);
+            EXPECT(ok.ok);
+            EXPECT(store.Project(pid)->closed);
+            EXPECT(store.LoadProjectClosures(pid).size() == 1);
+            CASES_END();
+        }
+
+        // 128. Close and reopen are recorded, idempotent and superseding
+        {
+            CASES_BEGIN("128. Close and reopen are recorded, idempotent and superseding");
+            auto const dbFile = folder / "case128_closure_history.db";
+            mayasaba::Storage store(dbFile);
+            std::string const pid = "proj-128";
+            store.BindProject(pid, "Closure History", "C:/Projects/Case128");
+            int const v0 = store.Project(pid)->version;
+            std::string const opCloseA = "11111111-1111-4111-8111-111111111111";
+            std::string const opReopenB = "22222222-2222-4222-8222-222222222222";
+            std::string const opCloseC = "33333333-3333-4333-8333-333333333333";
+
+            auto const first = store.CloseProject(pid, v0, opCloseA, "Close for the owner-path test");
+            EXPECT(first.ok);
+            EXPECT(!first.alreadyInTargetState);
+            EXPECT(!first.staleVersion);
+            EXPECT(first.version == v0 + 1);
+            EXPECT(store.Project(pid)->closed);
+            EXPECT(store.Project(pid)->closureStatus == "CLOSED");
+
+            auto history = store.LoadProjectClosures(pid);
+            EXPECT(history.size() == 1);
+            EXPECT(history[0].closureId == first.closureId);
+            EXPECT(history[0].action == "COMMIT_CLOSE");
+            EXPECT(history[0].operationId == opCloseA);
+            EXPECT(history[0].expectedVersion == v0);
+            EXPECT(history[0].resultingVersion == v0 + 1);
+            EXPECT(history[0].predecessorClosureId.empty());
+            EXPECT(history[0].blockersJson == "[]");
+            EXPECT(history[0].reasonEn == "Close for the owner-path test");
+            EXPECT(history[0].fenceGeneration >= 1);
+            EXPECT(!history[0].recordedAtUtc.empty());
+
+            // Idempotent already-closed result: no new record, version unchanged,
+            // even when the caller's version is stale.
+            auto const again = store.CloseProject(pid, v0);
+            EXPECT(again.ok);
+            EXPECT(again.alreadyInTargetState);
+            EXPECT(again.version == v0 + 1);
+            EXPECT(store.LoadProjectClosures(pid).size() == 1);
+
+            // Reopen records REOPEN and supersedes the closure.
+            auto const reopened = store.ReopenProject(pid, v0 + 1, opReopenB, "Reopen for more work");
+            EXPECT(reopened.ok);
+            EXPECT(!store.Project(pid)->closed);
+            EXPECT(store.Project(pid)->closureStatus == "OPEN");
+            EXPECT(reopened.version == v0 + 2);
+            auto const reopenAgain = store.ReopenProject(pid, 12345);
+            EXPECT(reopenAgain.ok);
+            EXPECT(reopenAgain.alreadyInTargetState);
+            EXPECT(store.LoadProjectClosures(pid).size() == 2);
+
+            // Replaying the close operation after a reopen reports its recorded
+            // outcome and does not close the project again.
+            auto const replay = store.CloseProject(pid, -1, opCloseA);
+            EXPECT(replay.ok);
+            EXPECT(replay.closureId == first.closureId);
+            EXPECT(!store.Project(pid)->closed);
+            EXPECT(store.LoadProjectClosures(pid).size() == 2);
+
+            // A fresh close appends after the reopen.
+            auto const second = store.CloseProject(pid, store.Project(pid)->version, opCloseC);
+            EXPECT(second.ok);
+            auto const full = store.LoadProjectClosures(pid);
+            EXPECT(full.size() == 3);
+            EXPECT(full[1].action == "REOPEN");
+            EXPECT(full[1].predecessorClosureId == first.closureId);
+            EXPECT(full[2].action == "COMMIT_CLOSE");
+            EXPECT(full[2].predecessorClosureId == full[1].closureId);
+            EXPECT(full[2].fenceGeneration > full[1].fenceGeneration);
+            CASES_END();
+        }
+
+        // 129. An orphan BEGIN_CLOSE is history, not closure
+        {
+            CASES_BEGIN("129. An orphan BEGIN_CLOSE is history, not closure");
+            auto const dbFile = folder / "case129_orphan_begin.db";
+            std::string const pid = "proj-129";
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(pid, "Orphan Begin", "C:/Projects/Case129");
+            }
+            // CloseProject writes its history row and the project update in one
+            // transaction, so it has no BEGIN-without-COMMIT window of its own. This
+            // pins the recovery behaviour for a BEGIN_CLOSE that another writer could
+            // leave behind: it is reported as history and never as a closed project.
+            {
+                sqlite3* raw{};
+                EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const sql =
+                    "INSERT INTO project_closures(closure_id, project_id, action, operation_id, expected_version, "
+                    "resulting_version, predecessor_closure_id, fence_generation, blockers_json, reason_en) "
+                    "VALUES('closure-begin-129', '" + pid + "', 'BEGIN_CLOSE', 'op-129-orphan', 0, 0, '', 0, '[]', "
+                    "'Orphan begin recorded before a crash.');";
+                EXPECT(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+            {
+                mayasaba::Storage store(dbFile);
+                auto const history = store.LoadProjectClosures(pid);
+                EXPECT(history.size() == 1);
+                EXPECT(history[0].action == "BEGIN_CLOSE");
+                EXPECT(!store.Project(pid)->closed);
+                EXPECT(store.Project(pid)->closureStatus == "OPEN");
+                EXPECT(store.CanCloseProject(pid).canClose);
+
+                auto const outcome = store.CloseProject(pid, store.Project(pid)->version,
+                                                        "44444444-4444-4444-8444-444444444444");
+                EXPECT(outcome.ok);
+                auto const after = store.LoadProjectClosures(pid);
+                EXPECT(after.size() == 2);
+                EXPECT(after[1].action == "COMMIT_CLOSE");
+                EXPECT(after[1].predecessorClosureId == "closure-begin-129");
+            }
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("130. Backup is verified and restores with data equality");
+            auto const base = folder / L"backup-130";
+            fs::create_directories(base / L"source");
+            fs::create_directories(base / L"verify");
+            auto const staged = SeedBackupSource(base / L"source", "proj-130");
+            auto const backupPath = base / L"snapshot.db";
+
+            mayasaba::Storage source(base / L"source" / L"store.db");
+            auto const backup = source.CreateAndVerifyBackup(backupPath, base / L"verify");
+            EXPECT(backup.ok);
+            EXPECT(backup.integrityOk);
+            EXPECT(backup.schemaCompatible);
+            EXPECT(backup.manifestComplete);
+            EXPECT(backup.byteDigestsVerified);
+            EXPECT(backup.backupSchemaVersion == mayasaba::Storage::SchemaVersion());
+            EXPECT(backup.verifiedAttachments == 1);
+            EXPECT(!backup.backupSha256.empty());
+            EXPECT(backup.backupBytes > 0);
+            EXPECT(backup.reasonEn.empty());
+            EXPECT(fs::exists(backupPath));
+            EXPECT(fs::exists(fs::path(backupPath.wstring() + L".manifest")));
+            EXPECT(fs::exists(fs::path(backupPath.wstring() + L".managed")));
+
+            auto const relative = fs::relative(staged, source.ManagedAttachmentRoot());
+            EXPECT(!relative.empty());
+            auto const target = base / L"restored" / L"restored.db";
+            fs::create_directories(target.parent_path());
+
+            auto const restored = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(restored.ok);
+            EXPECT(restored.integrityOk);
+            EXPECT(restored.schemaCompatible);
+            EXPECT(restored.manifestComplete);
+            EXPECT(restored.byteDigestsVerified);
+            EXPECT(restored.backupSchemaVersion == backup.backupSchemaVersion);
+            EXPECT(restored.backupSha256 == backup.backupSha256);
+            EXPECT(restored.backupBytes == backup.backupBytes);
+            EXPECT(restored.verifiedAttachments == 1);
+            EXPECT(restored.reasonEn.empty());
+
+            auto const restoredDigest = mayasaba::Sha256HexFile(target);
+            EXPECT(restoredDigest.has_value() && *restoredDigest == backup.backupSha256);
+
+            auto const restoredManaged = target.parent_path() / L"attachments" / relative;
+            EXPECT(fs::exists(restoredManaged));
+            auto const restoredManagedDigest = mayasaba::Sha256HexFile(restoredManaged);
+            auto const sourceManagedDigest = mayasaba::Sha256HexFile(staged);
+            EXPECT(restoredManagedDigest.has_value() && sourceManagedDigest.has_value() &&
+                   *restoredManagedDigest == *sourceManagedDigest);
+
+            {
+                mayasaba::Storage reopened(target);
+                EXPECT(reopened.Project("proj-130").has_value());
+                auto const contributions = reopened.Contributions("proj-130");
+                EXPECT(contributions.size() == 1);
+                EXPECT(contributions[0].body == "Backup round-trip body");
+                auto const drafts = reopened.GetDraftAttachments("proj-130");
+                EXPECT(drafts.size() == 1);
+                EXPECT(drafts[0].sha256 == *sourceManagedDigest);
+            }
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("131. Corrupted backup is refused");
+            auto const base = folder / L"backup-131";
+            auto const backupPath = CreateVerifiedBackup(base, "proj-131");
+
+            // 1. A single changed database byte.
+            {
+                auto const size = fs::file_size(backupPath);
+                std::fstream file(backupPath, std::ios::in | std::ios::out | std::ios::binary);
+                EXPECT(file.is_open());
+                auto const offset = static_cast<std::streamoff>(size / 2);
+                file.seekg(offset);
+                char value = 0;
+                file.read(&value, 1);
+                value = static_cast<char>(value ^ 0x5A);
+                file.seekp(offset);
+                file.write(&value, 1);
+                file.flush();
+            }
+            auto const target = base / L"restored.db";
+            auto const restore = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(!restore.ok);
+            EXPECT(!restore.reasonEn.empty());
+            EXPECT(!fs::exists(target));
+
+            // 2. A tampered manifest is refused even when the database is intact.
+            auto const base2 = folder / L"backup-131b";
+            auto const backupPath2 = CreateVerifiedBackup(base2, "proj-131b");
+            {
+                std::ofstream out(fs::path(backupPath2.wstring() + L".manifest"), std::ios::binary | std::ios::app);
+                out << "entry ATTACHMENT A " << std::string(64, 'b') << " 1 6161\n";
+            }
+            auto const target2 = base2 / L"restored.db";
+            auto const restore2 = mayasaba::Storage::VerifyAndRestoreBackup(backupPath2, target2);
+            EXPECT(!restore2.ok);
+            EXPECT(restore2.reasonEn.find("manifest") != std::string::npos);
+            EXPECT(!fs::exists(target2));
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("132. Schema-version mismatch is refused");
+            auto const base = folder / L"backup-132";
+            auto const backupPath = CreateVerifiedBackup(base, "proj-132");
+            sqlite3* raw = nullptr;
+            EXPECT(sqlite3_open16(backupPath.wstring().c_str(), &raw) == SQLITE_OK);
+            EXPECT(sqlite3_exec(raw, "PRAGMA user_version=6;", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(raw);
+
+            auto const target = base / L"restored.db";
+            auto const restore = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(!restore.ok);
+            EXPECT(!restore.schemaCompatible);
+            EXPECT(restore.reasonEn.find("schema version") != std::string::npos);
+            EXPECT(!fs::exists(target));
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("133. Restore refuses an existing newer target");
+            auto const base = folder / L"backup-133";
+            auto const backupPath = CreateVerifiedBackup(base, "proj-133");
+            auto const target = base / L"existing.db";
+            std::string const original = "user data that must survive";
+            WriteTextFile(target, original);
+            auto const backupTime = fs::last_write_time(backupPath);
+            fs::last_write_time(target, backupTime + std::chrono::hours(1));
+
+            auto const refused = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(!refused.ok);
+            EXPECT(refused.reasonEn.find("newer") != std::string::npos);
+            // The backup itself verified; only the target was refused.
+            EXPECT(refused.integrityOk);
+            EXPECT(refused.schemaCompatible);
+            EXPECT(refused.manifestComplete);
+            EXPECT(refused.byteDigestsVerified);
+            EXPECT(ReadTextFile(target) == original);
+
+            // An older target is replaceable, so the refusal is about the newer
+            // file rather than about the target existing at all.
+            fs::last_write_time(target, backupTime - std::chrono::hours(1));
+            auto const replaced = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(replaced.ok);
+            auto const replacedDigest = mayasaba::Sha256HexFile(target);
+            EXPECT(replacedDigest.has_value() && *replacedDigest == refused.backupSha256);
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("134. Managed byte mismatch is detected");
+            // 1. At backup time: the SQLite-recorded digest is authoritative.
+            auto const base = folder / L"backup-134a";
+            fs::create_directories(base / L"source");
+            fs::create_directories(base / L"verify");
+            auto const staged = SeedBackupSource(base / L"source", "proj-134a");
+            {
+                // Same size, different bytes: only the digest can detect this.
+                std::fstream file(staged, std::ios::in | std::ios::out | std::ios::binary);
+                EXPECT(file.is_open());
+                char value = 0;
+                file.read(&value, 1);
+                value = static_cast<char>(value ^ 0x5A);
+                file.seekp(0);
+                file.write(&value, 1);
+                file.flush();
+            }
+            {
+                mayasaba::Storage store(base / L"source" / L"store.db");
+                auto const backupPath = base / L"snapshot.db";
+                auto const result = store.CreateAndVerifyBackup(backupPath, base / L"verify");
+                EXPECT(!result.ok);
+                EXPECT(result.reasonEn.find("SHA-256 recorded in SQLite") != std::string::npos);
+                EXPECT(!fs::exists(backupPath));
+                EXPECT(!fs::exists(fs::path(backupPath.wstring() + L".manifest")));
+            }
+
+            // 2. At restore time: the backup copy is checked against the
+            // manifest digest before anything is restored.
+            auto const base2 = folder / L"backup-134b";
+            auto const backupPath = CreateVerifiedBackup(base2, "proj-134b");
+            auto const managedDir = fs::path(backupPath.wstring() + L".managed");
+            bool corrupted = false;
+            for (auto const& item : fs::directory_iterator(managedDir))
+            {
+                if (corrupted) continue;
+                // Same size, different bytes: only the digest can detect this.
+                std::fstream file(item.path(), std::ios::in | std::ios::out | std::ios::binary);
+                EXPECT(file.is_open());
+                char value = 0;
+                file.read(&value, 1);
+                value = static_cast<char>(value ^ 0x5A);
+                file.seekp(0);
+                file.write(&value, 1);
+                file.flush();
+                corrupted = true;
+            }
+            EXPECT(corrupted);
+            auto const target = base2 / L"restored.db";
+            auto const restore = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(!restore.ok);
+            EXPECT(!restore.byteDigestsVerified);
+            EXPECT(restore.reasonEn.find("managed file in the backup") != std::string::npos);
+            EXPECT(!fs::exists(target));
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("135. Interrupted restore leaves no valid destination");
+            auto const base = folder / L"backup-135";
+            auto const backupPath = CreateVerifiedBackup(base, "proj-135");
+            auto const target = base / L"restored.db";
+
+            // An earlier attempt died after writing only a temporary sibling.
+            auto const staleTemp = fs::path(target.wstring() + L".restore-tmp.stale");
+            WriteTextFile(staleTemp, "an interrupted copy, never a verified database");
+
+            // Make verification fail so the restore stops after recovery.
+            auto const managedDir = fs::path(backupPath.wstring() + L".managed");
+            bool corrupted = false;
+            for (auto const& item : fs::directory_iterator(managedDir))
+            {
+                if (corrupted) continue;
+                // Same size, different bytes: only the digest can detect this.
+                std::fstream file(item.path(), std::ios::in | std::ios::out | std::ios::binary);
+                EXPECT(file.is_open());
+                char value = 0;
+                file.read(&value, 1);
+                value = static_cast<char>(value ^ 0x5A);
+                file.seekp(0);
+                file.write(&value, 1);
+                file.flush();
+                corrupted = true;
+            }
+            EXPECT(corrupted);
+
+            auto const restore = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(!restore.ok);
+            EXPECT(!fs::exists(target));
+            bool leftoverTemp = false;
+            for (auto const& item : fs::directory_iterator(base))
+            {
+                auto const name = item.path().filename().wstring();
+                if (name.rfind(target.filename().wstring() + L".restore-tmp.", 0) == 0) leftoverTemp = true;
+            }
+            EXPECT(!leftoverTemp);
+            CASES_END();
+        }
+
+        {
+            CASES_BEGIN("136. Diff-content managed bytes use an observed digest and are verified on restore");
+            auto const base = folder / L"backup-136";
+            fs::create_directories(base / L"source");
+            fs::create_directories(base / L"verify");
+            auto const sourceDb = base / L"source" / L"store.db";
+            {
+                mayasaba::Storage store(sourceDb);
+                store.BindProject("proj-136", "Backup Source", "C:/Projects/BackupSource");
+            }
+
+            // Diff-content blobs record no digest of their stored bytes, only
+            // a size, so this row exercises the observed-digest branch.
+            std::string const contentHash(64, 'a');
+            auto const blobPath = base / L"source" / L"attachments" / L"diff-content" / L"proj-136" /
+                                  L"aa" / (std::wstring(contentHash.begin(), contentHash.end()) + L".dcz");
+            fs::create_directories(blobPath.parent_path());
+            WriteTextFile(blobPath, "stored diff-content bytes");
+            auto const blobSize = fs::file_size(blobPath);
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(sourceDb.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const sql =
+                    "INSERT INTO diff_content_blobs(project_id,content_hash,stored_path,plaintext_size,stored_size) "
+                    "VALUES('proj-136','" + contentHash + "','" + WideToUtf8(blobPath.wstring()) + "',24," +
+                    std::to_string(blobSize) + ");";
+                EXPECT(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+
+            auto const backupPath = base / L"snapshot.db";
+            {
+                mayasaba::Storage store(sourceDb);
+                auto const backup = store.CreateAndVerifyBackup(backupPath, base / L"verify");
+                EXPECT(backup.ok);
+                EXPECT(backup.verifiedAttachments == 1);
+            }
+            auto const manifestText = ReadTextFile(fs::path(backupPath.wstring() + L".manifest"));
+            EXPECT(manifestText.find("entry DIFF_CONTENT O ") != std::string::npos);
+
+            auto const observed = mayasaba::Sha256HexFile(blobPath);
+            EXPECT(observed.has_value());
+            auto const backedUpBlob = fs::path(backupPath.wstring() + L".managed") /
+                                      std::wstring(observed->begin(), observed->end());
+            EXPECT(fs::exists(backedUpBlob));
+            {
+                // Same size, different bytes: only the digest can detect this.
+                std::fstream file(backedUpBlob, std::ios::in | std::ios::out | std::ios::binary);
+                EXPECT(file.is_open());
+                char value = 0;
+                file.read(&value, 1);
+                value = static_cast<char>(value ^ 0x5A);
+                file.seekp(0);
+                file.write(&value, 1);
+                file.flush();
+            }
+            auto const target = base / L"restored.db";
+            auto const restore = mayasaba::Storage::VerifyAndRestoreBackup(backupPath, target);
+            EXPECT(!restore.ok);
+            EXPECT(!restore.byteDigestsVerified);
+            EXPECT(!fs::exists(target));
             CASES_END();
         }
         }

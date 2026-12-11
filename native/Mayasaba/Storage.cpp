@@ -21,6 +21,7 @@
 #include <memory>
 #include <cctype>
 #include <cstdint>
+#include <ctime>
 #ifdef _WIN32
 #include <shlobj.h>
 #include <bcrypt.h>
@@ -7427,6 +7428,452 @@ namespace mayasaba
         Check(sqlite3_bind_int(q.value,3,closed?1:0),db_);
         Check(sqlite3_step(q.value),db_);
         return sqlite3_changes(db_)==1;
+    }
+
+    // ----------------------------------------------------------------------
+    // Project closure owner path (C08 machine #1, AGENTS.md §8)
+    //
+    // Closure is an explicit authorized action recorded durably here after a
+    // quiescence check drawn from the owner records themselves. It is never
+    // implied by switching projects, inactivity or exit. A refusal writes
+    // nothing; a committed closure writes its history row and the project
+    // update in the same transaction.
+    // ----------------------------------------------------------------------
+
+    namespace
+    {
+        // Council phases are persisted as the integer values of
+        // CouncilRoundPhase (CouncilEngine.h). Storage is a lower layer and
+        // must not include a service header, so the values this check needs
+        // are restated here with their source named. A test pins the
+        // in-flight/complete distinction.
+        constexpr int kCouncilRoundPhaseComplete = 7;
+
+        char const* CouncilPhaseNameForClosure(int phase) noexcept
+        {
+            switch (phase)
+            {
+            case 0: return "ALLOCATED";
+            case 1: return "COLLECTING_PROPOSALS";
+            case 2: return "PROPOSALS_FROZEN";
+            case 3: return "COLLECTING_CRITIQUES";
+            case 4: return "COLLECTING_REBUTTALS";
+            case 5: return "SYNTHESIZING";
+            case 6: return "AWAITING_SYNTHESIS_REVIEWS";
+            case 7: return "COMPLETE";
+            case 8: return "BLOCKED";
+            case 9: return "PAUSED";
+            }
+            return "UNRECOGNIZED";
+        }
+    }
+
+    ProjectClosureCheck Storage::CanCloseProject(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        return CanCloseProject_locked(projectId);
+    }
+
+    ProjectClosureCheck Storage::CanCloseProject_locked(std::string const& projectId)
+    {
+        ProjectClosureCheck check;
+        {
+            Statement q(db_, "SELECT version, approved_epoch, closed, "
+                             "coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END) "
+                             "FROM projects WHERE id=?1;");
+            Bind(q.value, 1, projectId);
+            int const rc = sqlite3_step(q.value);
+            Check(rc, db_);
+            if (rc != SQLITE_ROW)
+            {
+                check.summaryEn = "Project " + projectId + " was not found.";
+                return check;
+            }
+            check.projectFound = true;
+            check.currentVersion = sqlite3_column_int(q.value, 0);
+            check.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 1));
+            check.alreadyClosed = sqlite3_column_int(q.value, 2) != 0 || Text(q.value, 3) == "CLOSED";
+        }
+
+        auto addBlocker = [&check](std::string klass, std::string owner, std::string type,
+                                  std::string id, std::string state, std::string reason)
+        {
+            check.blockers.push_back(ProjectClosureBlocker{std::move(klass), std::move(owner), std::move(type),
+                                                           std::move(id), std::move(state), std::move(reason)});
+        };
+        auto addPending = [&check](std::string klass, std::string owner, std::string type,
+                                   std::string id, std::string state, std::string reason)
+        {
+            check.pendingItems.push_back(ProjectClosureBlocker{std::move(klass), std::move(owner), std::move(type),
+                                                               std::move(id), std::move(state), std::move(reason)});
+        };
+
+        // 1. Active leases. RELEASED, EXPIRED and REVOKED are terminal; every
+        //    other state (including BLOCKED and UNKNOWN) still holds work.
+        {
+            Statement q(db_, "SELECT lease_id, state, task_id, cli_key FROM leases "
+                             "WHERE project_id=?1 AND state NOT IN ('RELEASED','EXPIRED','REVOKED') "
+                             "ORDER BY lease_id;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                std::string const state = Text(q.value, 1);
+                addBlocker("ACTIVE_LEASE", "TASK_DAG_ENGINE", "Lease", id, state,
+                    "Lease " + id + " for task " + Text(q.value, 2) + " assigned to " + Text(q.value, 3) +
+                    " is " + state + "; it must be released, expired or revoked before the project can close.");
+            }
+            Check(rc, db_);
+        }
+
+        // 2. Running processes: the durable agent-session record is the process
+        //    record this schema has. STOPPED, FAILED, ABSENT and RETIRED own no
+        //    live process; every other state, including UNKNOWN, is treated as
+        //    still running.
+        {
+            Statement q(db_, "SELECT session_id, state, cli_key FROM agent_sessions "
+                             "WHERE project_id=?1 AND state NOT IN ('STOPPED','FAILED','ABSENT','RETIRED') "
+                             "ORDER BY cli_key;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                std::string const state = Text(q.value, 1);
+                addBlocker("RUNNING_PROCESS", "AGENT_GATEWAY", "AgentSession", id, state,
+                    "Agent session " + id + " for " + Text(q.value, 2) + " is " + state +
+                    "; stop it and confirm the process has exited before closing.");
+            }
+            Check(rc, db_);
+        }
+
+        // 3. Non-terminal publication journals. PUBLISHED and ROLLED_BACK are
+        //    settled; INTENDED through INTERRUPTED_UNKNOWN and CONFLICT_DETECTED
+        //    are not, and must go through publication recovery first.
+        {
+            Statement q(db_, "SELECT publication_id, state, task_id FROM publication_journals "
+                             "WHERE project_id=?1 AND state NOT IN ('PUBLISHED','ROLLED_BACK') "
+                             "ORDER BY publication_id;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                std::string const state = Text(q.value, 1);
+                addBlocker("PUBLICATION_IN_FLIGHT", "WORKSPACE_MANAGER", "PublicationJournal", id, state,
+                    "Publication " + id + " for task " + Text(q.value, 2) + " is " + state +
+                    "; resolve it through publication recovery before closing.");
+            }
+            Check(rc, db_);
+        }
+
+        // 4. Unresolved operation outcomes. A staged submission has no recorded
+        //    final outcome until it is reconciled, and the project-scoped owner
+        //    record is the pending row itself. (command_receipts is an
+        //    append-only attempt log with no project column, so an UNKNOWN
+        //    receipt there cannot be attributed to a project without inventing
+        //    a join; the project-scoped pending submission is the authoritative
+        //    unresolved-outcome record.)
+        {
+            Statement q(db_, "SELECT submission_id FROM pending_submissions WHERE project_id=?1 "
+                             "ORDER BY submission_id;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                addBlocker("UNKNOWN_OPERATION_OUTCOME", "MESSAGE_CONTRIBUTION_SERVICE", "PendingSubmission",
+                    id, "PENDING",
+                    "Submission " + id + " has no recorded outcome; reconcile it before closing so it is not lost.");
+            }
+            Check(rc, db_);
+        }
+
+        // 5. In-flight council rounds: the latest round of a non-terminal
+        //    decision point that is not COMPLETE. BLOCKED and PAUSED are
+        //    reported with their exact state and still block, because the
+        //    decision point is unresolved and closure must not certify it.
+        {
+            Statement q(db_, "SELECT r.round_id, r.phase, r.round_number, p.decision_point_id "
+                             "FROM council_rounds r "
+                             "JOIN council_decision_points p ON p.decision_point_id=r.decision_point_id "
+                             "WHERE p.project_id=?1 AND p.terminal=0 "
+                             "  AND r.round_number=(SELECT MAX(x.round_number) FROM council_rounds x "
+                             "                      WHERE x.decision_point_id=r.decision_point_id) "
+                             "  AND r.phase<>?2 "
+                             "ORDER BY p.project_point_ordinal, r.round_number;");
+            Bind(q.value, 1, projectId);
+            Check(sqlite3_bind_int(q.value, 2, kCouncilRoundPhaseComplete), db_);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                int const phase = sqlite3_column_int(q.value, 1);
+                std::string const state = CouncilPhaseNameForClosure(phase);
+                addBlocker("COUNCIL_ROUND_IN_FLIGHT", "COUNCIL_ENGINE", "CouncilRound", id, state,
+                    "Council round " + std::to_string(sqlite3_column_int(q.value, 2)) + " for decision point " +
+                    Text(q.value, 3) + " is " + state + "; let it complete or record its outcome before closing.");
+            }
+            Check(rc, db_);
+        }
+
+        // Pending questions and approvals are preserved and listed, but they are
+        // not work in flight and do not independently block closure.
+        {
+            Statement q(db_, "SELECT question_id, question_text_en FROM material_questions "
+                             "WHERE project_id=?1 AND resolved=0 AND timed_out=0 ORDER BY question_id;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                addPending("PENDING_QUESTION", "REQUIREMENT_SERVICE", "MaterialQuestion", id, "OPEN",
+                    "Question " + id + " awaits an answer; it is preserved and does not block closure: " +
+                    Text(q.value, 1));
+            }
+            Check(rc, db_);
+        }
+        {
+            Statement q(db_, "SELECT requirement_id, status FROM requirements "
+                             "WHERE project_id=?1 AND status='PROPOSED' ORDER BY requirement_id;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                addPending("PENDING_APPROVAL", "REQUIREMENT_SERVICE", "Requirement", id, Text(q.value, 1),
+                    "Requirement " + id + " awaits user approval; it is preserved and does not block closure.");
+            }
+            Check(rc, db_);
+        }
+        {
+            Statement q(db_, "SELECT work_request_id, status FROM work_requests "
+                             "WHERE project_id=?1 AND status IN ('REQUESTED','BLOCKED') ORDER BY work_request_id;");
+            Bind(q.value, 1, projectId);
+            int rc{};
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                std::string const id = Text(q.value, 0);
+                addPending("PENDING_APPROVAL", "WORK_REQUEST_AUTHORITY_SERVICE", "WorkRequest", id, Text(q.value, 1),
+                    "Work request " + id + " awaits authorization; it is preserved and does not block closure.");
+            }
+            Check(rc, db_);
+        }
+
+        check.canClose = !check.alreadyClosed && check.blockers.empty();
+        if (check.alreadyClosed)
+            check.summaryEn = "Project is already closed; no closure is needed.";
+        else if (!check.blockers.empty())
+            check.summaryEn = "Closure is refused: " + std::to_string(check.blockers.size()) +
+                (check.blockers.size() == 1 ? " record must" : " records must") + " settle first.";
+        else
+            check.summaryEn = "Project is quiescent and can be closed.";
+        if (!check.pendingItems.empty())
+            check.summaryEn += " " + std::to_string(check.pendingItems.size()) +
+                " pending question or approval record(s) will be preserved.";
+        return check;
+    }
+
+    ProjectClosureOutcome Storage::CloseProject(std::string const& projectId, int expectedVersion,
+                                                std::string const& operationId, std::string const& reason)
+    {
+        std::lock_guard lock(mutex_);
+        return ChangeProjectClosure_locked(projectId, expectedVersion, true, operationId, reason);
+    }
+
+    ProjectClosureOutcome Storage::ReopenProject(std::string const& projectId, int expectedVersion,
+                                                 std::string const& operationId, std::string const& reason)
+    {
+        std::lock_guard lock(mutex_);
+        return ChangeProjectClosure_locked(projectId, expectedVersion, false, operationId, reason);
+    }
+
+    ProjectClosureOutcome Storage::ChangeProjectClosure_locked(std::string const& projectId, int expectedVersion,
+                                                               bool close, std::string const& operationId,
+                                                               std::string const& reason)
+    {
+        ProjectClosureOutcome outcome;
+        std::string const action = close ? "COMMIT_CLOSE" : "REOPEN";
+        std::string const opId = operationId.empty() ? NewUuid() : operationId;
+        if (!IsUuid(opId))
+            throw std::runtime_error("Invalid project closure operation identity");
+
+        // Admission precedes every statement (AGENTS.md §11).
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            int version{};
+            std::uint64_t fenceGeneration{};
+            {
+                Statement q(db_, "SELECT version, closed, "
+                                 "coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), "
+                                 "admission_fence_generation FROM projects WHERE id=?1;");
+                Bind(q.value, 1, projectId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc != SQLITE_ROW)
+                {
+                    Exec("ROLLBACK;");
+                    outcome.reasonEn = "Project " + projectId + " was not found; no closure was recorded.";
+                    return outcome;
+                }
+                version = sqlite3_column_int(q.value, 0);
+                bool const closed = sqlite3_column_int(q.value, 1) != 0;
+                std::string const closureStatus = Text(q.value, 2);
+                fenceGeneration = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3)) + 1;
+                outcome.version = version;
+                outcome.alreadyInTargetState = close ? (closed || closureStatus == "CLOSED")
+                                                     : (!closed && closureStatus != "CLOSED");
+            }
+
+            // Operation replay is authoritative even if the project state moved
+            // afterwards, so it is checked before the target state and version.
+            {
+                Statement q(db_, "SELECT closure_id, action, resulting_version FROM project_closures "
+                                 "WHERE operation_id=?1 ORDER BY rowid ASC LIMIT 1;");
+                Bind(q.value, 1, opId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    std::string const recordedAction = Text(q.value, 1);
+                    if (recordedAction != action)
+                        throw std::runtime_error("Closure operation identity was already used for action " +
+                                                 recordedAction);
+                    outcome.ok = true;
+                    outcome.closureId = Text(q.value, 0);
+                    outcome.version = sqlite3_column_int(q.value, 2);
+                    outcome.reasonEn = "Closure operation was already recorded; no change was made.";
+                    Exec("COMMIT;");
+                    return outcome;
+                }
+            }
+
+            if (outcome.alreadyInTargetState)
+            {
+                outcome.ok = true;
+                outcome.reasonEn = close ? "Project is already closed; no closure was recorded."
+                                         : "Project is already open; no reopening was recorded.";
+                Exec("COMMIT;");
+                return outcome;
+            }
+
+            // A new closure must be bound to the version the caller observed.
+            // There is no sentinel that skips this check: an operation replay was
+            // already answered above, and everything else gets the stale result.
+            if (expectedVersion != version)
+            {
+                outcome.staleVersion = true;
+                outcome.reasonEn = "Project version changed from " + std::to_string(expectedVersion) + " to " +
+                                   std::to_string(version) + "; reload the project and try again.";
+                Exec("COMMIT;");
+                return outcome;
+            }
+
+            if (close)
+            {
+                ProjectClosureCheck const check = CanCloseProject_locked(projectId);
+                outcome.pendingItems = check.pendingItems;
+                if (!check.blockers.empty())
+                {
+                    outcome.blockers = check.blockers;
+                    outcome.refusedQuiescence = true;
+                    outcome.reasonEn = check.summaryEn;
+                    Exec("COMMIT;");
+                    return outcome;
+                }
+            }
+
+            std::string predecessor;
+            {
+                Statement q(db_, "SELECT closure_id FROM project_closures WHERE project_id=?1 "
+                                 "ORDER BY rowid DESC LIMIT 1;");
+                Bind(q.value, 1, projectId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW) predecessor = Text(q.value, 0);
+            }
+
+            std::string const reasonEn = reason.empty()
+                ? (close ? "User requested project closure." : "User requested project reopening.")
+                : reason;
+            outcome.closureId = NewUuid();
+            {
+                Statement q(db_, "INSERT INTO project_closures(closure_id, project_id, action, operation_id, "
+                                 "expected_version, resulting_version, predecessor_closure_id, fence_generation, "
+                                 "blockers_json, reason_en) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'[]',?9);");
+                Bind(q.value, 1, outcome.closureId);
+                Bind(q.value, 2, projectId);
+                Bind(q.value, 3, action);
+                Bind(q.value, 4, opId);
+                // The version the update is conditional on, recorded as the basis.
+                Check(sqlite3_bind_int(q.value, 5, version), db_);
+                Check(sqlite3_bind_int(q.value, 6, version + 1), db_);
+                Bind(q.value, 7, predecessor);
+                sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(fenceGeneration));
+                Bind(q.value, 9, reasonEn);
+                Check(sqlite3_step(q.value), db_);
+            }
+            {
+                Statement q(db_, "UPDATE projects SET closed=?3, closure_status=?4, version=version+1, "
+                                 "admission_fence_generation=?5 WHERE id=?1 AND version=?2;");
+                Bind(q.value, 1, projectId);
+                Check(sqlite3_bind_int(q.value, 2, version), db_);
+                Check(sqlite3_bind_int(q.value, 3, close ? 1 : 0), db_);
+                Bind(q.value, 4, close ? "CLOSED" : "OPEN");
+                sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(fenceGeneration));
+                Check(sqlite3_step(q.value), db_);
+                if (sqlite3_changes(db_) != 1)
+                    throw std::runtime_error("Project version changed during closure");
+            }
+            Exec("COMMIT;");
+            outcome.ok = true;
+            outcome.version = version + 1;
+            outcome.reasonEn = close ? "Project closed." : "Project reopened.";
+            return outcome;
+        }
+        catch (...)
+        {
+            // Checked cleanup: a refusal must leave every record and byte
+            // untouched, and an unproven rollback quarantines the store.
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::vector<ProjectClosureRecord> Storage::LoadProjectClosures(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        // Append-only history is read in durable insertion order. Recorded
+        // timestamps can tie at millisecond resolution, so rowid is the order;
+        // nothing here is ever rewritten or deleted.
+        Statement q(db_, "SELECT closure_id, project_id, action, operation_id, expected_version, "
+                         "resulting_version, predecessor_closure_id, fence_generation, blockers_json, "
+                         "reason_en, recorded_at_utc FROM project_closures WHERE project_id=?1 "
+                         "ORDER BY rowid ASC;");
+        Bind(q.value, 1, projectId);
+        std::vector<ProjectClosureRecord> records;
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            ProjectClosureRecord r;
+            r.closureId = Text(q.value, 0);
+            r.projectId = Text(q.value, 1);
+            r.action = Text(q.value, 2);
+            r.operationId = Text(q.value, 3);
+            r.expectedVersion = sqlite3_column_int(q.value, 4);
+            r.resultingVersion = sqlite3_column_int(q.value, 5);
+            r.predecessorClosureId = Text(q.value, 6);
+            r.fenceGeneration = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+            r.blockersJson = Text(q.value, 8);
+            r.reasonEn = Text(q.value, 9);
+            r.recordedAtUtc = Text(q.value, 10);
+            records.push_back(std::move(r));
+        }
+        Check(rc, db_);
+        return records;
     }
     SaveDisposition Storage::SaveContribution(std::string const& id, std::string const& submission, std::string const& body)
     {
@@ -15090,5 +15537,1424 @@ namespace mayasaba
         }
         Check(rc, db_);
         return out;
+    }
+
+    // =======================================================================
+    // B2 backup and restore.
+    //
+    // The database snapshot is taken with the SQLite online backup API from
+    // this store's owning connection, under the store mutex so no write of
+    // this process can interleave with it. The managed-byte reference set is
+    // read from that same snapshot moment, and each referenced immutable byte
+    // is copied after the mutex is released, content-addressed by its digest.
+    //
+    // The manifest is the authority for what a backup contains. It carries a
+    // trailing checksum over its own body, so a truncated or edited manifest
+    // is refused instead of being interpreted as a smaller backup. The store
+    // identity binds the schema version, the database digest and every entry,
+    // so a manifest cannot be silently recombined with another database.
+    // =======================================================================
+    namespace
+    {
+        constexpr char const* kBackupManifestMagic = "MAYASABA-BACKUP-MANIFEST 1";
+        constexpr wchar_t const* kBackupManifestSuffix = L".manifest";
+        constexpr wchar_t const* kBackupManagedSuffix = L".managed";
+        constexpr wchar_t const* kBackupIncompleteSuffix = L".incomplete";
+
+        std::string BackupHexEncode(std::string const& bytes)
+        {
+            static constexpr char digits[] = "0123456789abcdef";
+            std::string out;
+            out.reserve(bytes.size() * 2);
+            for (unsigned char c : bytes)
+            {
+                out.push_back(digits[c >> 4]);
+                out.push_back(digits[c & 0x0F]);
+            }
+            return out;
+        }
+
+        bool BackupHexDecode(std::string const& hex, std::string* out)
+        {
+            if (hex.size() % 2 != 0) return false;
+            auto nibble = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            out->clear();
+            out->reserve(hex.size() / 2);
+            for (std::size_t i = 0; i < hex.size(); i += 2)
+            {
+                int const hi = nibble(hex[i]);
+                int const lo = nibble(hex[i + 1]);
+                if (hi < 0 || lo < 0) return false;
+                out->push_back(static_cast<char>((hi << 4) | lo));
+            }
+            return true;
+        }
+
+        bool IsLowerHexSha256(std::string const& s)
+        {
+            if (s.size() != 64) return false;
+            for (char c : s)
+            {
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            return true;
+        }
+
+        std::string BackupColumnText(sqlite3_stmt* statement, int column)
+        {
+            auto const* text = sqlite3_column_text(statement, column);
+            return text ? std::string(reinterpret_cast<char const*>(text)) : std::string();
+        }
+
+        bool ReadWholeFile(std::filesystem::path const& path, std::string* out)
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (!in.is_open()) return false;
+            std::ostringstream buffer;
+            buffer << in.rdbuf();
+            if (in.bad()) return false;
+            *out = buffer.str();
+            return true;
+        }
+
+        // Replaces `to` with `from` in one filesystem step. A caller that sees
+        // failure still owns `from` and may clean it up; it never leaves a
+        // half-written `to`.
+        bool ReplacePathAtomically(std::filesystem::path const& from, std::filesystem::path const& to)
+        {
+#ifdef _WIN32
+            return MoveFileExW(from.c_str(), to.c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+            std::error_code ec;
+            std::filesystem::rename(from, to, ec);
+            return !ec;
+#endif
+        }
+
+        bool WriteFileAtomically(std::filesystem::path const& target, std::string const& bytes, std::string* reason)
+        {
+            auto const temp = std::filesystem::path(target.wstring() + L".tmp." + Utf8ToWide(NewUuid()));
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                if (!out.is_open())
+                {
+                    *reason = "A temporary file for " + WideToUtf8(target.filename().wstring()) + " could not be created.";
+                    return false;
+                }
+                out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                out.flush();
+                if (!out)
+                {
+                    out.close();
+                    std::error_code ignored;
+                    std::filesystem::remove(temp, ignored);
+                    *reason = "A temporary file for " + WideToUtf8(target.filename().wstring()) + " could not be written completely.";
+                    return false;
+                }
+            }
+            if (!ReplacePathAtomically(temp, target))
+            {
+                std::error_code ignored;
+                std::filesystem::remove(temp, ignored);
+                *reason = "The verified temporary file could not be moved into place at " + WideToUtf8(target.wstring()) + ".";
+                return false;
+            }
+            return true;
+        }
+
+        // A managed relative path is one path component sequence inside the
+        // store's attachments root. Anything that could escape it - an absolute
+        // path, a root name, a parent segment - is refused at both backup and
+        // restore rather than resolved.
+        bool IsSafeManagedRelativePath(std::filesystem::path const& path)
+        {
+            if (path.empty() || path.is_absolute() || path.has_root_name() || path.has_root_directory()) return false;
+            for (auto const& part : path)
+            {
+                if (part == L"." || part == L"..") return false;
+            }
+            return true;
+        }
+
+        void RemoveTempSiblingsWithPrefix(std::filesystem::path const& base, std::wstring const& suffix)
+        {
+            std::error_code ec;
+            auto const directory = base.has_parent_path() ? base.parent_path() : std::filesystem::path(L".");
+            auto const prefix = base.filename().wstring() + suffix;
+            std::filesystem::directory_iterator it(directory, ec);
+            std::filesystem::directory_iterator const end;
+            if (ec) return;
+            for (; it != end; it.increment(ec))
+            {
+                if (ec) return;
+                auto const name = it->path().filename().wstring();
+                if (name.rfind(prefix, 0) == 0)
+                {
+                    std::error_code ignored;
+                    std::filesystem::remove(it->path(), ignored);
+                }
+            }
+        }
+
+        void RemoveBackupTempSiblings(std::filesystem::path const& base)
+        {
+            RemoveTempSiblingsWithPrefix(base, L".tmp.");
+        }
+
+        // An attempt that did not finish left the incomplete marker behind. Its
+        // temporary siblings are incomplete by construction, so they are
+        // removed before a new attempt starts; a complete destination and
+        // manifest are left alone and are refused by verification if they
+        // disagree with each other.
+        void RecoverInterruptedBackupArtifacts(std::filesystem::path const& destination)
+        {
+            auto const marker = std::filesystem::path(destination.wstring() + kBackupIncompleteSuffix);
+            std::error_code ec;
+            if (!std::filesystem::exists(marker, ec) || ec) return;
+            RemoveBackupTempSiblings(destination);
+            RemoveBackupTempSiblings(std::filesystem::path(destination.wstring() + kBackupManifestSuffix));
+            std::filesystem::remove(marker, ec);
+        }
+
+        std::string BackupNowUtc()
+        {
+            std::time_t const now = std::time(nullptr);
+            std::tm utc{};
+            gmtime_s(&utc, &now);
+            char buffer[32]{};
+            std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
+            return buffer;
+        }
+
+        struct BackupManifestEntry
+        {
+            std::string storageClass;   // ATTACHMENT, DRAFT_ATTACHMENT, DIFF_CONTENT
+            bool digestAuthoritative{false}; // true when SQLite records the SHA-256
+            std::string sha256;         // lowercase hex of the managed bytes
+            std::uint64_t size{0};
+            std::string relativePath;   // UTF-8, relative to the managed attachment root
+        };
+
+        struct BackupManifest
+        {
+            int schemaVersion{0};
+            std::string dbSha256;
+            std::uint64_t dbBytes{0};
+            std::string storeIdentity;
+            std::string createdUtc;
+            std::vector<BackupManifestEntry> entries;
+            std::vector<std::pair<std::string, std::string>> uncovered; // class, English reason
+        };
+
+        std::optional<std::string> BackupStoreIdentity(BackupManifest const& manifest)
+        {
+            std::string body = "mayasaba-backup-identity-1\n";
+            body += std::to_string(manifest.schemaVersion) + "\n";
+            body += manifest.dbSha256 + "\n";
+            body += std::to_string(manifest.dbBytes) + "\n";
+            auto entries = manifest.entries;
+            std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) {
+                if (a.storageClass != b.storageClass) return a.storageClass < b.storageClass;
+                if (a.relativePath != b.relativePath) return a.relativePath < b.relativePath;
+                if (a.sha256 != b.sha256) return a.sha256 < b.sha256;
+                return a.size < b.size;
+            });
+            for (auto const& entry : entries)
+            {
+                body += entry.storageClass + " " + (entry.digestAuthoritative ? "A" : "O") + " " +
+                        entry.sha256 + " " + std::to_string(entry.size) + " " + entry.relativePath + "\n";
+            }
+            return Sha256Hex(body);
+        }
+
+        std::string BackupManifestBody(BackupManifest const& manifest)
+        {
+            std::string body;
+            body += std::string(kBackupManifestMagic) + "\n";
+            body += "created_utc " + BackupHexEncode(manifest.createdUtc) + "\n";
+            body += "schema_version " + std::to_string(manifest.schemaVersion) + "\n";
+            body += "db_sha256 " + manifest.dbSha256 + "\n";
+            body += "db_bytes " + std::to_string(manifest.dbBytes) + "\n";
+            body += "store_identity " + manifest.storeIdentity + "\n";
+            for (auto const& entry : manifest.entries)
+            {
+                body += "entry " + entry.storageClass + " " + (entry.digestAuthoritative ? "A" : "O") + " " +
+                        entry.sha256 + " " + std::to_string(entry.size) + " " +
+                        BackupHexEncode(entry.relativePath) + "\n";
+            }
+            for (auto const& item : manifest.uncovered)
+            {
+                body += "uncovered " + item.first + " " + BackupHexEncode(item.second) + "\n";
+            }
+            return body;
+        }
+
+        std::string BackupManifestText(BackupManifest const& manifest)
+        {
+            std::string const body = BackupManifestBody(manifest);
+            auto const digest = Sha256Hex(body);
+            return body + "checksum " + (digest ? *digest : std::string()) + "\n";
+        }
+
+        std::vector<std::string> BackupSplitFields(std::string const& line)
+        {
+            std::vector<std::string> fields;
+            std::size_t start = 0;
+            while (true)
+            {
+                auto const position = line.find(' ', start);
+                if (position == std::string::npos)
+                {
+                    fields.push_back(line.substr(start));
+                    break;
+                }
+                fields.push_back(line.substr(start, position - start));
+                start = position + 1;
+            }
+            return fields;
+        }
+
+        bool ParseBackupSize(std::string const& text, std::uint64_t* out)
+        {
+            if (text.empty()) return false;
+            for (char c : text)
+            {
+                if (c < '0' || c > '9') return false;
+            }
+            try
+            {
+                std::size_t used = 0;
+                auto const value = std::stoull(text, &used, 10);
+                if (used != text.size()) return false;
+                *out = static_cast<std::uint64_t>(value);
+                return true;
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+
+        bool ParseBackupManifest(std::string const& text, BackupManifest* out, std::string* reason)
+        {
+            if (text.empty() || text.back() != '\n')
+            {
+                *reason = "The backup manifest is empty or truncated.";
+                return false;
+            }
+
+            std::vector<std::string> lines;
+            std::size_t start = 0;
+            while (start < text.size())
+            {
+                auto const position = text.find('\n', start);
+                if (position == std::string::npos) break;
+                lines.push_back(text.substr(start, position - start));
+                start = position + 1;
+            }
+            if (lines.size() < 6)
+            {
+                *reason = "The backup manifest is incomplete.";
+                return false;
+            }
+
+            std::string const checksumPrefix = "checksum ";
+            auto const& last = lines.back();
+            if (last.rfind(checksumPrefix, 0) != 0)
+            {
+                *reason = "The backup manifest has no trailing checksum.";
+                return false;
+            }
+            std::string const recordedChecksum = last.substr(checksumPrefix.size());
+            std::string const body = text.substr(0, text.size() - last.size() - 1);
+            auto const computed = Sha256Hex(body);
+            if (!computed || *computed != recordedChecksum)
+            {
+                *reason = "The backup manifest checksum does not match its contents.";
+                return false;
+            }
+
+            BackupManifest manifest;
+            bool sawCreated = false;
+            bool sawSchema = false;
+            bool sawDbSha = false;
+            bool sawDbBytes = false;
+            bool sawIdentity = false;
+            for (std::size_t i = 0; i + 1 < lines.size(); ++i)
+            {
+                auto const& line = lines[i];
+                if (i == 0)
+                {
+                    if (line != kBackupManifestMagic)
+                    {
+                        *reason = "The backup manifest has an unsupported format version.";
+                        return false;
+                    }
+                    continue;
+                }
+                auto const fields = BackupSplitFields(line);
+                if (fields.empty() || fields[0].empty())
+                {
+                    *reason = "The backup manifest contains an empty record.";
+                    return false;
+                }
+                auto const& kind = fields[0];
+                if (kind == "created_utc")
+                {
+                    if (fields.size() != 2 || !BackupHexDecode(fields[1], &manifest.createdUtc))
+                    {
+                        *reason = "The backup manifest has a malformed creation record.";
+                        return false;
+                    }
+                    sawCreated = true;
+                }
+                else if (kind == "schema_version")
+                {
+                    std::uint64_t value = 0;
+                    if (fields.size() != 2 || !ParseBackupSize(fields[1], &value) || value > 1000000)
+                    {
+                        *reason = "The backup manifest has a malformed schema version.";
+                        return false;
+                    }
+                    manifest.schemaVersion = static_cast<int>(value);
+                    sawSchema = true;
+                }
+                else if (kind == "db_sha256")
+                {
+                    if (fields.size() != 2 || !IsLowerHexSha256(fields[1]))
+                    {
+                        *reason = "The backup manifest has a malformed database digest.";
+                        return false;
+                    }
+                    manifest.dbSha256 = fields[1];
+                    sawDbSha = true;
+                }
+                else if (kind == "db_bytes")
+                {
+                    if (fields.size() != 2 || !ParseBackupSize(fields[1], &manifest.dbBytes))
+                    {
+                        *reason = "The backup manifest has a malformed database size.";
+                        return false;
+                    }
+                    sawDbBytes = true;
+                }
+                else if (kind == "store_identity")
+                {
+                    if (fields.size() != 2 || !IsLowerHexSha256(fields[1]))
+                    {
+                        *reason = "The backup manifest has a malformed store identity.";
+                        return false;
+                    }
+                    manifest.storeIdentity = fields[1];
+                    sawIdentity = true;
+                }
+                else if (kind == "entry")
+                {
+                    if (fields.size() != 6)
+                    {
+                        *reason = "The backup manifest has a malformed managed-byte entry.";
+                        return false;
+                    }
+                    BackupManifestEntry entry;
+                    entry.storageClass = fields[1];
+                    if (entry.storageClass != "ATTACHMENT" && entry.storageClass != "DRAFT_ATTACHMENT" &&
+                        entry.storageClass != "DIFF_CONTENT")
+                    {
+                        *reason = "The backup manifest names an unknown managed-byte class.";
+                        return false;
+                    }
+                    if (fields[2] == "A") entry.digestAuthoritative = true;
+                    else if (fields[2] == "O") entry.digestAuthoritative = false;
+                    else
+                    {
+                        *reason = "The backup manifest has an unknown digest kind.";
+                        return false;
+                    }
+                    if (!IsLowerHexSha256(fields[3]))
+                    {
+                        *reason = "The backup manifest has a malformed managed-byte digest.";
+                        return false;
+                    }
+                    entry.sha256 = fields[3];
+                    if (!ParseBackupSize(fields[4], &entry.size))
+                    {
+                        *reason = "The backup manifest has a malformed managed-byte size.";
+                        return false;
+                    }
+                    if (!BackupHexDecode(fields[5], &entry.relativePath) ||
+                        !IsSafeManagedRelativePath(std::filesystem::path(Utf8ToWide(entry.relativePath))))
+                    {
+                        *reason = "The backup manifest names an unsafe managed-byte path.";
+                        return false;
+                    }
+                    manifest.entries.push_back(std::move(entry));
+                }
+                else if (kind == "uncovered")
+                {
+                    if (fields.size() != 3)
+                    {
+                        *reason = "The backup manifest has a malformed uncovered-class record.";
+                        return false;
+                    }
+                    std::string explanation;
+                    if (!BackupHexDecode(fields[2], &explanation))
+                    {
+                        *reason = "The backup manifest has a malformed uncovered-class explanation.";
+                        return false;
+                    }
+                    manifest.uncovered.emplace_back(fields[1], std::move(explanation));
+                }
+                else
+                {
+                    *reason = "The backup manifest contains an unknown record '" + kind + "'.";
+                    return false;
+                }
+            }
+
+            if (!sawCreated || !sawSchema || !sawDbSha || !sawDbBytes || !sawIdentity)
+            {
+                *reason = "The backup manifest is missing a required field.";
+                return false;
+            }
+            auto const identity = BackupStoreIdentity(manifest);
+            if (!identity || *identity != manifest.storeIdentity)
+            {
+                *reason = "The backup manifest's store identity does not match its recorded contents.";
+                return false;
+            }
+            *out = std::move(manifest);
+            return true;
+        }
+
+        struct BackupTableCount
+        {
+            std::string name;
+            sqlite3_int64 rows{0};
+        };
+
+        bool SameBackupTableCounts(std::vector<BackupTableCount> const& a, std::vector<BackupTableCount> const& b)
+        {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i)
+            {
+                if (a[i].name != b[i].name || a[i].rows != b[i].rows) return false;
+            }
+            return true;
+        }
+
+        bool CollectBackupTableCounts(sqlite3* db, std::vector<BackupTableCount>* out, std::string* reason)
+        {
+            out->clear();
+            sqlite3_stmt* names = nullptr;
+            if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+                                  -1, &names, nullptr) != SQLITE_OK)
+            {
+                *reason = std::string("The store's table list could not be read: ") + sqlite3_errmsg(db);
+                return false;
+            }
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(names)) == SQLITE_ROW)
+            {
+                std::string const name = BackupColumnText(names, 0);
+                std::string const sql = "SELECT count(*) FROM \"" + name + "\";";
+                sqlite3_stmt* count = nullptr;
+                if (sqlite3_prepare_v2(db, sql.c_str(), -1, &count, nullptr) != SQLITE_OK)
+                {
+                    sqlite3_finalize(names);
+                    *reason = "A store table could not be counted: " + name;
+                    return false;
+                }
+                int const countRc = sqlite3_step(count);
+                if (countRc != SQLITE_ROW)
+                {
+                    sqlite3_finalize(count);
+                    sqlite3_finalize(names);
+                    *reason = "A store table could not be counted: " + name;
+                    return false;
+                }
+                out->push_back(BackupTableCount{name, sqlite3_column_int64(count, 0)});
+                sqlite3_finalize(count);
+            }
+            if (rc != SQLITE_DONE)
+            {
+                sqlite3_finalize(names);
+                *reason = std::string("The store's table list could not be read completely: ") + sqlite3_errmsg(db);
+                return false;
+            }
+            sqlite3_finalize(names);
+            return true;
+        }
+
+        bool RunBackupIntegrityCheck(sqlite3* db, std::string* reason)
+        {
+            sqlite3_stmt* statement = nullptr;
+            if (sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &statement, nullptr) != SQLITE_OK)
+            {
+                *reason = std::string("The SQLite integrity check could not run: ") + sqlite3_errmsg(db);
+                return false;
+            }
+            int rows = 0;
+            bool ok = true;
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(statement)) == SQLITE_ROW)
+            {
+                ++rows;
+                std::string const value = BackupColumnText(statement, 0);
+                if (value != "ok")
+                {
+                    ok = false;
+                    if (reason->empty()) *reason = "The SQLite integrity check reported: " + value;
+                }
+            }
+            sqlite3_finalize(statement);
+            if (rc != SQLITE_DONE)
+            {
+                *reason = std::string("The SQLite integrity check did not finish: ") + sqlite3_errmsg(db);
+                return false;
+            }
+            if (rows != 1 || !ok)
+            {
+                if (reason->empty()) *reason = "The SQLite integrity check did not return a single ok row.";
+                return false;
+            }
+            return true;
+        }
+
+        int ReadBackupUserVersion(sqlite3* db)
+        {
+            sqlite3_stmt* statement = nullptr;
+            if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &statement, nullptr) != SQLITE_OK) return -1;
+            int version = -1;
+            if (sqlite3_step(statement) == SQLITE_ROW) version = sqlite3_column_int(statement, 0);
+            sqlite3_finalize(statement);
+            return version;
+        }
+
+        bool ForEachManagedRow(sqlite3* db, char const* sql, char const* storageClass, bool authoritative,
+                               std::vector<BackupManifestEntry>* entries, std::filesystem::path const& managedRoot,
+                               std::string* reason)
+        {
+            sqlite3_stmt* statement = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) != SQLITE_OK)
+            {
+                *reason = std::string("The ") + storageClass + " reference set could not be read: " + sqlite3_errmsg(db);
+                return false;
+            }
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(statement)) == SQLITE_ROW)
+            {
+                std::string const path = BackupColumnText(statement, 0);
+                BackupManifestEntry entry;
+                entry.storageClass = storageClass;
+                entry.digestAuthoritative = authoritative;
+                if (authoritative)
+                {
+                    entry.sha256 = BackupColumnText(statement, 1);
+                    entry.size = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 2));
+                    if (!IsLowerHexSha256(entry.sha256))
+                    {
+                        sqlite3_finalize(statement);
+                        *reason = std::string("A ") + storageClass +
+                                  " record has no verified lowercase SHA-256 yet; finish or remove the pending item before backing up.";
+                        return false;
+                    }
+                }
+                else
+                {
+                    // This class records no digest of its stored bytes, so the
+                    // digest is observed while copying and recorded then.
+                    entry.size = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 1));
+                }
+                if (path.empty())
+                {
+                    sqlite3_finalize(statement);
+                    *reason = std::string("A ") + storageClass + " record names no managed path.";
+                    return false;
+                }
+                std::error_code ec;
+                auto const relative = std::filesystem::relative(std::filesystem::path(Utf8ToWide(path)), managedRoot, ec);
+                if (ec || !IsSafeManagedRelativePath(relative))
+                {
+                    sqlite3_finalize(statement);
+                    *reason = std::string("A ") + storageClass + " record names a file outside the store's managed attachment root.";
+                    return false;
+                }
+                entry.relativePath = WideToUtf8(relative.wstring());
+                entries->push_back(std::move(entry));
+            }
+            if (rc != SQLITE_DONE)
+            {
+                sqlite3_finalize(statement);
+                *reason = std::string("The ") + storageClass + " reference set could not be read completely: " + sqlite3_errmsg(db);
+                return false;
+            }
+            sqlite3_finalize(statement);
+            return true;
+        }
+
+        bool CollectManagedEntries(sqlite3* db, std::filesystem::path const& managedRoot,
+                                   std::vector<BackupManifestEntry>* entries,
+                                   std::vector<std::pair<std::string, std::string>>* uncovered,
+                                   std::string* reason)
+        {
+            if (!ForEachManagedRow(db, "SELECT storage_path, sha256, file_size FROM attachments ORDER BY rowid;",
+                                   "ATTACHMENT", true, entries, managedRoot, reason)) return false;
+            if (!ForEachManagedRow(db, "SELECT staged_path, sha256, file_size FROM draft_attachments ORDER BY rowid;",
+                                   "DRAFT_ATTACHMENT", true, entries, managedRoot, reason)) return false;
+            if (!ForEachManagedRow(db, "SELECT stored_path, stored_size FROM diff_content_blobs ORDER BY rowid;",
+                                   "DIFF_CONTENT", false, entries, managedRoot, reason)) return false;
+
+            // Named rather than omitted: a manifest that is silent about a class
+            // reads as if the class did not exist.
+            uncovered->emplace_back("EVIDENCE",
+                "Evidence manifests record workspace artifact digests inside payload JSON. Workspace artifacts are not "
+                "Mayasaba-managed bytes, so this backup does not copy them.");
+            uncovered->emplace_back("STAGING",
+                "Staging and cleanup-journal copies are reclaimable temporary data under the retention policy, not "
+                "authoritative references, so they are not backed up.");
+            uncovered->emplace_back("MIGRATION_BACKUP",
+                "Pre-migration database backups are retained separately by the cleanup policy and are not part of a "
+                "project backup.");
+            return true;
+        }
+
+        bool CopyManagedBytesToBackup(BackupManifest* manifest, std::filesystem::path const& managedRoot,
+                                      std::filesystem::path const& backupManagedDir,
+                                      std::uint64_t* verifiedCount, std::string* reason)
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(backupManagedDir, ec);
+            if (ec)
+            {
+                *reason = "The backup managed-byte folder could not be created.";
+                return false;
+            }
+            // Leftover temporary copies from an interrupted attempt are not
+            // content-addressed, so they can never be mistaken for a complete
+            // managed byte. They are removed before a new attempt copies.
+            {
+                std::filesystem::directory_iterator it(backupManagedDir, ec);
+                std::filesystem::directory_iterator const end;
+                if (!ec)
+                {
+                    for (; it != end; it.increment(ec))
+                    {
+                        if (ec) break;
+                        if (!IsLowerHexSha256(WideToUtf8(it->path().filename().wstring())))
+                        {
+                            std::error_code ignored;
+                            std::filesystem::remove(it->path(), ignored);
+                        }
+                    }
+                }
+                ec.clear();
+            }
+
+            std::unordered_map<std::string, bool> verifiedDigests;
+            std::uint64_t verified = 0;
+            for (auto& entry : manifest->entries)
+            {
+                auto const source = managedRoot / Utf8ToWide(entry.relativePath);
+                auto const size = std::filesystem::file_size(source, ec);
+                if (ec)
+                {
+                    *reason = "A managed file recorded by SQLite is missing: " + entry.relativePath;
+                    return false;
+                }
+                if (static_cast<std::uint64_t>(size) != entry.size)
+                {
+                    *reason = "A managed file's size does not match its SQLite record: " + entry.relativePath;
+                    return false;
+                }
+                auto const digest = Sha256HexFile(source);
+                if (!digest)
+                {
+                    *reason = "A managed file could not be hashed: " + entry.relativePath;
+                    return false;
+                }
+                if (entry.digestAuthoritative)
+                {
+                    if (*digest != entry.sha256)
+                    {
+                        *reason = "A managed file's bytes do not match the SHA-256 recorded in SQLite: " + entry.relativePath;
+                        return false;
+                    }
+                }
+                else
+                {
+                    entry.sha256 = *digest;
+                }
+
+                if (!verifiedDigests.count(entry.sha256))
+                {
+                    auto const target = backupManagedDir / Utf8ToWide(entry.sha256);
+                    bool exists = false;
+                    if (std::filesystem::exists(target, ec))
+                    {
+                        if (ec)
+                        {
+                            *reason = "An existing backup managed file could not be inspected.";
+                            return false;
+                        }
+                        exists = true;
+                    }
+                    else if (ec)
+                    {
+                        *reason = "An existing backup managed file could not be inspected.";
+                        return false;
+                    }
+
+                    if (exists)
+                    {
+                        auto const existing = Sha256HexFile(target);
+                        if (!existing || *existing != entry.sha256)
+                        {
+                            *reason = "An existing backup managed file does not match its content address.";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        auto const temp = std::filesystem::path(target.wstring() + L".tmp." + Utf8ToWide(NewUuid()));
+                        {
+                            std::ifstream in(source, std::ios::binary);
+                            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                            if (!in.is_open() || !out.is_open())
+                            {
+                                *reason = "A managed file could not be copied into the backup.";
+                                return false;
+                            }
+                            out << in.rdbuf();
+                            out.flush();
+                            if (in.bad() || !out)
+                            {
+                                out.close();
+                                std::error_code ignored;
+                                std::filesystem::remove(temp, ignored);
+                                *reason = "A managed file could not be copied into the backup completely.";
+                                return false;
+                            }
+                        }
+                        auto const copied = Sha256HexFile(temp);
+                        if (!copied || *copied != entry.sha256 || !ReplacePathAtomically(temp, target))
+                        {
+                            std::error_code ignored;
+                            std::filesystem::remove(temp, ignored);
+                            *reason = "A copied managed file did not verify inside the backup.";
+                            return false;
+                        }
+                    }
+                    verifiedDigests[entry.sha256] = true;
+                }
+                ++verified;
+            }
+            *verifiedCount = verified;
+            return true;
+        }
+
+        bool VerifyIsolatedRestore(std::filesystem::path const& sourceDb, std::filesystem::path const& verifyDir,
+                                   std::vector<BackupTableCount> const& expectedCounts, std::string* reason)
+        {
+            auto const isolated = verifyDir / (L"isolated-restore-" + Utf8ToWide(NewUuid()) + L".db");
+            std::error_code ec;
+            std::filesystem::copy_file(sourceDb, isolated, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec)
+            {
+                *reason = "The backup could not be copied to the isolated verification location.";
+                return false;
+            }
+            struct Cleaner
+            {
+                std::filesystem::path path;
+                ~Cleaner()
+                {
+                    std::error_code ignored;
+                    std::filesystem::remove(path, ignored);
+                }
+            } cleaner{isolated};
+
+            sqlite3* db = nullptr;
+            // winsqlite3 does not expose sqlite3_open_v2; query_only keeps this
+            // inspection connection unable to write to the isolated copy.
+            if (sqlite3_open16(isolated.wstring().c_str(), &db) != SQLITE_OK || !db)
+            {
+                if (db) sqlite3_close(db);
+                *reason = "The isolated backup copy could not be opened.";
+                return false;
+            }
+            sqlite3_exec(db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr);
+            struct Closer
+            {
+                sqlite3* db;
+                ~Closer() { if (db) sqlite3_close(db); }
+            } closer{db};
+
+            if (!RunBackupIntegrityCheck(db, reason)) return false;
+            if (ReadBackupUserVersion(db) != Storage::SchemaVersion())
+            {
+                *reason = "The isolated backup copy has the wrong schema version.";
+                return false;
+            }
+            std::vector<BackupTableCount> counts;
+            if (!CollectBackupTableCounts(db, &counts, reason)) return false;
+            if (!SameBackupTableCounts(expectedCounts, counts))
+            {
+                *reason = "The isolated backup copy does not reproduce the source row counts.";
+                return false;
+            }
+            return true;
+        }
+
+        bool VerifyBackupManagedBytes(BackupManifest const& manifest, std::filesystem::path const& backupManagedDir,
+                                      std::string* reason)
+        {
+            std::unordered_map<std::string, bool> verified;
+            for (auto const& entry : manifest.entries)
+            {
+                if (verified.count(entry.sha256)) continue;
+                auto const path = backupManagedDir / Utf8ToWide(entry.sha256);
+                std::error_code ec;
+                auto const size = std::filesystem::file_size(path, ec);
+                if (ec || static_cast<std::uint64_t>(size) != entry.size)
+                {
+                    *reason = "A managed file in the backup is missing or has the wrong size.";
+                    return false;
+                }
+                auto const digest = Sha256HexFile(path);
+                if (!digest || *digest != entry.sha256)
+                {
+                    *reason = "A managed file in the backup does not match its recorded SHA-256.";
+                    return false;
+                }
+                verified[entry.sha256] = true;
+            }
+            return true;
+        }
+
+        bool PrepareTargetManagedBytes(BackupManifest const& manifest, std::filesystem::path const& backupManagedDir,
+                                       std::filesystem::path const& targetManagedRoot, std::string* reason)
+        {
+            for (auto const& entry : manifest.entries)
+            {
+                auto const source = backupManagedDir / Utf8ToWide(entry.sha256);
+                auto const destination = targetManagedRoot / Utf8ToWide(entry.relativePath);
+                std::error_code ec;
+                bool exists = false;
+                if (std::filesystem::exists(destination, ec))
+                {
+                    if (ec)
+                    {
+                        *reason = "A restored managed file's destination could not be inspected.";
+                        return false;
+                    }
+                    exists = true;
+                }
+                else if (ec)
+                {
+                    *reason = "A restored managed file's destination could not be inspected.";
+                    return false;
+                }
+
+                if (exists)
+                {
+                    auto const existing = Sha256HexFile(destination);
+                    if (existing && *existing == entry.sha256) continue;
+                    *reason = "A different managed file already exists at the restore target and was not overwritten: " +
+                              entry.relativePath;
+                    return false;
+                }
+
+                std::filesystem::create_directories(destination.parent_path(), ec);
+                if (ec)
+                {
+                    *reason = "A restored managed file's folder could not be created.";
+                    return false;
+                }
+                // An interrupted copy left only a temporary sibling, which is
+                // never a complete managed byte.
+                RemoveTempSiblingsWithPrefix(destination, L".tmp.");
+                auto const temp = std::filesystem::path(destination.wstring() + L".tmp." + Utf8ToWide(NewUuid()));
+                std::filesystem::copy_file(source, temp, std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec)
+                {
+                    *reason = "A managed file could not be copied to the restore target.";
+                    return false;
+                }
+                auto const copied = Sha256HexFile(temp);
+                if (!copied || *copied != entry.sha256 || !ReplacePathAtomically(temp, destination))
+                {
+                    std::error_code ignored;
+                    std::filesystem::remove(temp, ignored);
+                    *reason = "A copied managed file did not verify at the restore target.";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // The backup database records absolute managed paths from the store
+        // that produced it. A restore never rewrites those authoritative path
+        // strings, and it cannot reconstruct their relative layout without the
+        // source root, so manifest completeness is compared per class by digest
+        // and size multiset instead.
+        bool BackupManifestMatchesDatabase(sqlite3* db, BackupManifest const& manifest, std::string* reason)
+        {
+            auto compareClass = [&](char const* sql, char const* storageClass, bool authoritative) -> bool {
+                std::vector<std::string> dbValues;
+                sqlite3_stmt* statement = nullptr;
+                if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) != SQLITE_OK)
+                {
+                    *reason = std::string("The ") + storageClass + " reference set in the backup could not be read.";
+                    return false;
+                }
+                int rc = SQLITE_OK;
+                while ((rc = sqlite3_step(statement)) == SQLITE_ROW)
+                {
+                    if (authoritative)
+                    {
+                        dbValues.push_back(BackupColumnText(statement, 0) + ":" +
+                                           std::to_string(sqlite3_column_int64(statement, 1)));
+                    }
+                    else
+                    {
+                        dbValues.push_back(std::to_string(sqlite3_column_int64(statement, 0)));
+                    }
+                }
+                if (rc != SQLITE_DONE)
+                {
+                    sqlite3_finalize(statement);
+                    *reason = std::string("The ") + storageClass + " reference set in the backup could not be read completely.";
+                    return false;
+                }
+                sqlite3_finalize(statement);
+
+                std::vector<std::string> manifestValues;
+                for (auto const& entry : manifest.entries)
+                {
+                    if (entry.storageClass != storageClass) continue;
+                    manifestValues.push_back(authoritative
+                        ? entry.sha256 + ":" + std::to_string(entry.size)
+                        : std::to_string(entry.size));
+                }
+                std::sort(dbValues.begin(), dbValues.end());
+                std::sort(manifestValues.begin(), manifestValues.end());
+                if (dbValues != manifestValues)
+                {
+                    *reason = std::string("The backup manifest does not list every ") + storageClass +
+                              " byte the backup database references.";
+                    return false;
+                }
+                return true;
+            };
+
+            return compareClass("SELECT sha256, file_size FROM attachments;", "ATTACHMENT", true) &&
+                   compareClass("SELECT sha256, file_size FROM draft_attachments;", "DRAFT_ATTACHMENT", true) &&
+                   compareClass("SELECT stored_size FROM diff_content_blobs;", "DIFF_CONTENT", false);
+        }
+    }
+
+    BackupVerificationResult Storage::CreateAndVerifyBackup(std::filesystem::path const& destDbPath,
+                                                            std::filesystem::path const& verifyTempDir)
+    {
+        BackupVerificationResult result;
+        result.backupPath = WideToUtf8(destDbPath.wstring());
+
+        auto const manifestPath = std::filesystem::path(destDbPath.wstring() + kBackupManifestSuffix);
+        auto const managedDir = std::filesystem::path(destDbPath.wstring() + kBackupManagedSuffix);
+        auto const markerPath = std::filesystem::path(destDbPath.wstring() + kBackupIncompleteSuffix);
+        auto const dbTemp = std::filesystem::path(destDbPath.wstring() + L".tmp." + Utf8ToWide(NewUuid()));
+        std::vector<BackupTableCount> sourceCounts;
+
+        auto cleanup = [&] {
+            std::error_code ignored;
+            std::filesystem::remove(dbTemp, ignored);
+            std::filesystem::remove(markerPath, ignored);
+            RemoveBackupTempSiblings(manifestPath);
+        };
+
+        try
+        {
+            std::error_code ec;
+            auto const parent = destDbPath.has_parent_path() ? destDbPath.parent_path() : std::filesystem::path(L".");
+            if (destDbPath.filename().empty() || !std::filesystem::is_directory(parent, ec) || ec)
+            {
+                result.reasonEn = "The backup destination folder does not exist.";
+                return result;
+            }
+            if (!std::filesystem::is_directory(verifyTempDir, ec) || ec)
+            {
+                result.reasonEn = "The backup verification folder does not exist.";
+                return result;
+            }
+
+            RecoverInterruptedBackupArtifacts(destDbPath);
+            {
+                std::ofstream marker(markerPath, std::ios::binary | std::ios::trunc);
+                if (!marker.is_open())
+                {
+                    result.reasonEn = "The backup could not record its incomplete marker.";
+                    return result;
+                }
+                marker << "incomplete\n";
+            }
+
+            BackupManifest manifest;
+            manifest.schemaVersion = SchemaVersion();
+            manifest.createdUtc = BackupNowUtc();
+
+            {
+                std::lock_guard lock(mutex_);
+
+                // 1. One consistent snapshot from the owning connection. The
+                // mutex is held so no write of this process can interleave.
+                sqlite3* destination = nullptr;
+                struct DestinationCloser
+                {
+                    sqlite3* db{nullptr};
+                    ~DestinationCloser() { if (db) sqlite3_close(db); }
+                } destinationCloser;
+                if (sqlite3_open16(dbTemp.wstring().c_str(), &destination) != SQLITE_OK || !destination)
+                {
+                    if (destination) sqlite3_close(destination);
+                    throw std::runtime_error("The temporary backup database could not be created.");
+                }
+                destinationCloser.db = destination;
+
+                sqlite3_backup* backup = sqlite3_backup_init(destination, "main", db_, "main");
+                if (!backup)
+                {
+                    throw std::runtime_error(std::string("The online backup could not start: ") + sqlite3_errmsg(destination));
+                }
+                int const stepRc = sqlite3_backup_step(backup, -1);
+                int const finishRc = sqlite3_backup_finish(backup);
+                if (stepRc != SQLITE_DONE || finishRc != SQLITE_OK)
+                {
+                    throw std::runtime_error(std::string("The online backup did not complete: ") +
+                                             sqlite3_errmsg(destination));
+                }
+
+                std::string reason;
+                if (!RunBackupIntegrityCheck(destination, &reason))
+                {
+                    throw std::runtime_error(reason);
+                }
+                result.integrityOk = true;
+
+                int const backupVersion = ReadBackupUserVersion(destination);
+                int const sourceVersion = ReadBackupUserVersion(db_);
+                result.backupSchemaVersion = backupVersion;
+                if (backupVersion != SchemaVersion() || sourceVersion != backupVersion)
+                {
+                    result.schemaCompatible = false;
+                    throw std::runtime_error("The backup's schema version does not match the current store schema.");
+                }
+                result.schemaCompatible = true;
+
+                if (!CollectBackupTableCounts(db_, &sourceCounts, &reason))
+                {
+                    throw std::runtime_error(reason);
+                }
+                std::vector<BackupTableCount> backupCounts;
+                if (!CollectBackupTableCounts(destination, &backupCounts, &reason))
+                {
+                    throw std::runtime_error(reason);
+                }
+                if (!SameBackupTableCounts(sourceCounts, backupCounts))
+                {
+                    throw std::runtime_error("The backup's table row counts differ from the source store.");
+                }
+
+                if (!CollectManagedEntries(db_, ManagedAttachmentRoot(), &manifest.entries,
+                                           &manifest.uncovered, &reason))
+                {
+                    throw std::runtime_error(reason);
+                }
+            }
+
+            // 2. Hash the finished snapshot, then copy every referenced managed
+            // byte outside the store mutex. Referenced bytes are immutable, and
+            // the digest is re-checked against SQLite's record on every entry.
+            auto const dbDigest = Sha256HexFile(dbTemp);
+            if (!dbDigest)
+            {
+                throw std::runtime_error("The backup database could not be hashed.");
+            }
+            manifest.dbSha256 = *dbDigest;
+            manifest.dbBytes = static_cast<std::uint64_t>(std::filesystem::file_size(dbTemp, ec));
+            if (ec)
+            {
+                throw std::runtime_error("The backup database size could not be read.");
+            }
+
+            std::uint64_t verifiedManaged = 0;
+            std::string reason;
+            if (!CopyManagedBytesToBackup(&manifest, ManagedAttachmentRoot(), managedDir, &verifiedManaged, &reason))
+            {
+                throw std::runtime_error(reason);
+            }
+            result.verifiedAttachments = static_cast<std::size_t>(verifiedManaged);
+            result.byteDigestsVerified = true;
+            result.backupSha256 = manifest.dbSha256;
+            result.backupBytes = manifest.dbBytes;
+            result.backupSchemaVersion = manifest.schemaVersion;
+
+            auto const identity = BackupStoreIdentity(manifest);
+            if (!identity)
+            {
+                throw std::runtime_error("The backup identity could not be computed.");
+            }
+            manifest.storeIdentity = *identity;
+
+            // 3. B2 requires a clean restore of the finished snapshot to an
+            // isolated location before it may be called verified.
+            if (!VerifyIsolatedRestore(dbTemp, verifyTempDir, sourceCounts, &reason))
+            {
+                throw std::runtime_error(reason);
+            }
+
+            // 4. The database and the manifest become visible only now. The
+            // database is renamed first: a crash between the two leaves a
+            // mismatched pair that verification refuses, never a pair that
+            // looks complete.
+            if (!ReplacePathAtomically(dbTemp, destDbPath))
+            {
+                throw std::runtime_error("The verified backup database could not be moved into place.");
+            }
+            if (!WriteFileAtomically(manifestPath, BackupManifestText(manifest), &reason))
+            {
+                throw std::runtime_error(reason);
+            }
+            result.manifestComplete = true;
+
+            std::filesystem::remove(markerPath, ec);
+            result.ok = true;
+            return result;
+        }
+        catch (std::exception const& error)
+        {
+            cleanup();
+            result.ok = false;
+            result.reasonEn = std::string("The backup was not created: ") + error.what();
+            return result;
+        }
+    }
+
+    BackupVerificationResult Storage::VerifyAndRestoreBackup(std::filesystem::path const& backupDbPath,
+                                                             std::filesystem::path const& restoreTargetPath)
+    {
+        BackupVerificationResult result;
+        result.backupPath = WideToUtf8(backupDbPath.wstring());
+
+        auto const manifestPath = std::filesystem::path(backupDbPath.wstring() + kBackupManifestSuffix);
+        auto const managedDir = std::filesystem::path(backupDbPath.wstring() + kBackupManagedSuffix);
+        auto const targetTemp = std::filesystem::path(restoreTargetPath.wstring() + L".restore-tmp." + Utf8ToWide(NewUuid()));
+        auto cleanup = [&] {
+            std::error_code ignored;
+            std::filesystem::remove(targetTemp, ignored);
+        };
+
+        try
+        {
+            // A previous attempt that did not finish left only a temporary
+            // sibling. It is removed before verification so an interrupted
+            // restore can never be mistaken for a restored database.
+            RemoveTempSiblingsWithPrefix(restoreTargetPath, L".restore-tmp.");
+
+            std::string manifestText;
+            if (!ReadWholeFile(manifestPath, &manifestText))
+            {
+                result.reasonEn = "The backup manifest is missing; the backup was not restored.";
+                return result;
+            }
+            BackupManifest manifest;
+            std::string reason;
+            if (!ParseBackupManifest(manifestText, &manifest, &reason))
+            {
+                result.reasonEn = reason + " The backup was not restored.";
+                return result;
+            }
+            result.manifestComplete = true;
+            result.backupSchemaVersion = manifest.schemaVersion;
+            result.backupSha256 = manifest.dbSha256;
+            result.backupBytes = manifest.dbBytes;
+
+            sqlite3* db = nullptr;
+            // winsqlite3 does not expose sqlite3_open_v2; query_only keeps this
+            // verification connection unable to write to the backup.
+            if (sqlite3_open16(backupDbPath.wstring().c_str(), &db) != SQLITE_OK || !db)
+            {
+                if (db) sqlite3_close(db);
+                result.reasonEn = "The backup database could not be opened; the backup was not restored.";
+                return result;
+            }
+            sqlite3_exec(db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr);
+            struct DatabaseCloser
+            {
+                sqlite3* db{nullptr};
+                ~DatabaseCloser() { if (db) sqlite3_close(db); }
+            } databaseCloser{db};
+
+            if (!RunBackupIntegrityCheck(db, &reason))
+            {
+                result.reasonEn = reason + " The backup was not restored.";
+                return result;
+            }
+            result.integrityOk = true;
+
+            if (ReadBackupUserVersion(db) != manifest.schemaVersion || manifest.schemaVersion != SchemaVersion())
+            {
+                result.schemaCompatible = false;
+                result.reasonEn = "The backup's schema version (" + std::to_string(manifest.schemaVersion) +
+                                  ") does not match the supported schema version (" +
+                                  std::to_string(SchemaVersion()) + "); the backup was not restored.";
+                return result;
+            }
+            result.schemaCompatible = true;
+
+            // The database's size and digest are checked after the cheap
+            // integrity and schema reads, but before anything can be restored
+            // from it.
+            std::error_code ec;
+            auto const backupSize = std::filesystem::file_size(backupDbPath, ec);
+            if (ec)
+            {
+                result.reasonEn = "The backup database file is missing; the backup was not restored.";
+                return result;
+            }
+            if (static_cast<std::uint64_t>(backupSize) != manifest.dbBytes)
+            {
+                result.reasonEn = "The backup database size does not match its manifest; the backup was not restored.";
+                return result;
+            }
+            auto const backupDigest = Sha256HexFile(backupDbPath);
+            if (!backupDigest || *backupDigest != manifest.dbSha256)
+            {
+                result.reasonEn = "The backup database digest does not match its manifest; the backup was not restored.";
+                return result;
+            }
+
+            auto const identity = BackupStoreIdentity(manifest);
+            if (!identity || *identity != manifest.storeIdentity)
+            {
+                result.reasonEn = "The backup manifest's store identity is not consistent with its contents; the backup was not restored.";
+                return result;
+            }
+
+            if (!BackupManifestMatchesDatabase(db, manifest, &reason))
+            {
+                result.manifestComplete = false;
+                result.reasonEn = reason + " The backup was not restored.";
+                return result;
+            }
+
+            if (!VerifyBackupManagedBytes(manifest, managedDir, &reason))
+            {
+                result.byteDigestsVerified = false;
+                result.reasonEn = reason + " The backup was not restored.";
+                return result;
+            }
+            result.byteDigestsVerified = true;
+            result.verifiedAttachments = manifest.entries.size();
+
+            // Target checks: never overwrite a newer user file, and never
+            // replace a database whose write-ahead log still holds newer data.
+            bool targetExists = false;
+            if (std::filesystem::exists(restoreTargetPath, ec))
+            {
+                if (ec)
+                {
+                    result.reasonEn = "The restore target could not be inspected; the backup was not restored.";
+                    return result;
+                }
+                targetExists = true;
+            }
+            else if (ec)
+            {
+                result.reasonEn = "The restore target could not be inspected; the backup was not restored.";
+                return result;
+            }
+            if (targetExists)
+            {
+                if (!std::filesystem::is_regular_file(restoreTargetPath, ec) || ec)
+                {
+                    result.reasonEn = "The restore target exists but is not a regular file; it was not overwritten.";
+                    return result;
+                }
+                auto const targetTime = std::filesystem::last_write_time(restoreTargetPath, ec);
+                if (ec)
+                {
+                    result.reasonEn = "The restore target's timestamp could not be read; the backup was not restored.";
+                    return result;
+                }
+                auto const backupTime = std::filesystem::last_write_time(backupDbPath, ec);
+                if (ec)
+                {
+                    result.reasonEn = "The backup's timestamp could not be read; the backup was not restored.";
+                    return result;
+                }
+                if (targetTime > backupTime)
+                {
+                    result.reasonEn = "The restore target is newer than the backup; it was not overwritten.";
+                    return result;
+                }
+                auto const walSize = std::filesystem::file_size(
+                    std::filesystem::path(restoreTargetPath.wstring() + L"-wal"), ec);
+                if (!ec && walSize > 0)
+                {
+                    result.reasonEn = "The restore target has a non-empty write-ahead log; close the application using it before restoring.";
+                    return result;
+                }
+                ec.clear();
+            }
+
+            auto const targetManagedRoot = restoreTargetPath.parent_path() / L"attachments";
+            if (!PrepareTargetManagedBytes(manifest, managedDir, targetManagedRoot, &reason))
+            {
+                result.reasonEn = reason + " The backup was not restored.";
+                return result;
+            }
+
+            // The database is restored last, through a verified temporary
+            // sibling, so a failure anywhere above leaves the target untouched.
+            std::filesystem::copy_file(backupDbPath, targetTemp, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec)
+            {
+                result.reasonEn = "The backup database could not be copied to a temporary restore file; the target was not changed.";
+                return result;
+            }
+            auto const tempDigest = Sha256HexFile(targetTemp);
+            if (!tempDigest || *tempDigest != manifest.dbSha256)
+            {
+                result.reasonEn = "The temporary restore copy did not match the verified backup digest; the target was not changed.";
+                return result;
+            }
+            if (!ReplacePathAtomically(targetTemp, restoreTargetPath))
+            {
+                result.reasonEn = "The verified restore copy could not be moved into place; the target was not changed.";
+                return result;
+            }
+
+            // The replaced database's sidecars describe a database that no
+            // longer exists. The non-empty WAL case was refused above.
+            std::error_code ignored;
+            std::filesystem::remove(std::filesystem::path(restoreTargetPath.wstring() + L"-shm"), ignored);
+            std::filesystem::remove(std::filesystem::path(restoreTargetPath.wstring() + L"-wal"), ignored);
+
+            result.ok = true;
+            return result;
+        }
+        catch (std::exception const& error)
+        {
+            cleanup();
+            result.ok = false;
+            result.reasonEn = std::string("The backup was not restored: ") + error.what();
+            return result;
+        }
     }
 }
