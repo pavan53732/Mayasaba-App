@@ -8001,3 +8001,32 @@ Artifact identity is the same as §49 (`Mayasaba.exe` `6EC0666892B92C488C8513FB0
 The verdict stays `BLOCKED`, exactly as observed. It is consistent with §36's recorded finding that the external CLIs fail under the required `RestrictedLowIntegrity` confinement (`0xC0000142` / Access denied) and that the product refuses to fall back to unconfined execution.
 
 One pin observation, recorded without a verdict: a first attempt invoked the two candidate buttons 1.5 s apart and only the second pin was persisted; after waiting for each selection's readiness to settle before starting the next, both persisted. Whether the first miss is a product race or a probe artifact was not investigated.
+## 50. Research engine, first slice (2026-12-12)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `D27740B9E21090691AA0557B7AE57E6E81314DF23ED96DD07D464CEC3C95BB00`
+- `MainWindow.xbf` SHA-256 `E0F1D3E19FCACC0F164C72D13FF3C8D6C67D8F844C1608C429263522A66D514A` (unchanged: this slice relinked the executable without touching XAML)
+
+### 50.1 Implemented
+
+- `ResearchEngine.h/.cpp` (`mayasaba::research`): the first real slice of the UXE-08 engine that the records and viewer were missing. It conducts one authorized assignment by sending the same frozen question separately to Hermes, Kilo Code and Claude through an injected dispatcher, parses a pinned bounded output grammar all-or-nothing, applies the product's single English-only gate (`ValidationRepairEngine::CheckEnglishProseOnly`), and persists the session and findings through `Storage`.
+- The session is saved `PLANNED`, then `RUNNING`, then `COMPLETE` (three findings), `PARTIAL` (at least one) or `BLOCKED` (none). An unavailable, failed, empty, malformed or non-English answer is recorded as such and never filled in with a fabricated finding.
+- Every citation is recorded `verified=false` with `verificationState = UNVERIFIED`: this slice observed no fetch, so no source can earn `VERIFIED` (a CLI-reported URL or digest is attribution, not verification).
+- Registered pch-free in `Mayasaba.vcxproj`, so the application build compiles it; no product caller is wired yet.
+
+### 50.2 Executed results
+
+| Suite | Result |
+|---|---|
+| `research_engine_tests.exe` | exit 0: `PASS: 8 groups executed, 124 checks, 0 failure(s)` |
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 |
+| `test_full_ui_acceptance.py` (rerun against this binary) | 20 PASS, 3 INCONCLUSIVE (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed by the window), 0 FAIL, 0 NOT_RUN |
+
+The eight groups cover: a complete run with per-CLI attribution, duplicate-source dedup and unverified citations; a partial run naming the unavailable CLI; all-unavailable recorded `BLOCKED`; six malformed/oversized rejection classes; a non-English claim rejected with the text proven absent from the store bytes; prompt isolation (each prompt carries the question and no peer output); an unauthorized refusal that writes nothing; and a round trip through `LoadResearchSessions`/`LoadResearchFindings` into the viewer projection.
+
+### 50.3 Remaining limitations
+
+- No UI entry point and no `ResearchAssignment` owner record yet; the engine has no product caller.
+- No per-CLI native web-tool capability observation; the dispatcher is where that would be decided, and in tests it is a fake.
+- Live research remains blocked for the same measured reason as live CLI turns: no admitted web tools, and the installed CLIs cannot initialize under the required confinement. All findings in this slice come from a fake dispatcher, never from a CLI or the web.

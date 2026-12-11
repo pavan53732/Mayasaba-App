@@ -673,4 +673,10 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A payload-bound MSI verification must run on an MSI built from the current Release output.** `verify_msi.ps1` compares the `Mayasaba.exe` inside the MSI with the current build; after rebuilding the app, run `build_msi.ps1` first or verification fails at the payload-hash step naming the old and new hashes. The MSI is generated, gitignored output: rebuild it, never commit it.
 - **"All tests pass" requires the full matrix.** Build every project and run every suite after a batch of changes, recording each suite's own exit code; a subset run, or a run against a stale binary, cannot support a whole-product claim.
 
+### 17.23 Durable rules from the research engine slice (2026-12-12)
+
+- **A finding's source is UNVERIFIED unless the controller observed the fetch.** A CLI-reported URL, excerpt or digest is attribution, never verification; only deterministically confirmed controller-observable evidence earns `VERIFIED`. The research engine records every citation `verified=false` with `UNVERIFIED` while no fetch is observable.
+- **An engine that drives CLIs takes an injected dispatcher, and builds each prompt from the request alone.** That keeps it testable headlessly without launching a CLI, and makes it structurally impossible for one agent's output to reach another's prompt; a test asserts the isolation rather than trusting it.
+- **Reuse the single English-only gate** (`ValidationRepairEngine::CheckEnglishProseOnly`) instead of writing a second word list. A rejected non-English finding is not recorded, and the test proves the rejected text is absent from the store bytes rather than only absent from the returned value.
+
 
