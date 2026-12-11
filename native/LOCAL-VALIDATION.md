@@ -7971,7 +7971,7 @@ Artifact identity:
 
 | Suite | Result |
 |---|---|
-| All 28 `.vcxproj` projects (app + 27 test/tool projects) | build exit 0 for every project |
+| All 30 `.vcxproj` projects (the app + 29 test/tool projects) | build exit 0 for every project |
 | The 23 C++ suites in `native/tests/bin` | exit 0 for every suite (canonical vectors, command palette, council comparison, council, diff content, evidence export, evidence grammar, evidence timeline, execution, gateway, layout budget, MCF, native diff projection, recovery inspector, research viewer, root isolation, storage, task dependency, task/workspace, turn orchestration, validation/publication, ask-AI, workflow integration) |
 | `validate_contract_registry.py` | PASS: 124 checks |
 | `test_harness_oracles.py` | PASS: 0 failure(s) |
@@ -7988,3 +7988,16 @@ The first MSI verification in this pass failed at step 5 with `Hash mismatch for
 ### 49.2 What this does and does not establish
 
 This establishes that on this machine the current `main` tree builds every project and passes every executable suite, including the end-to-end WinUI workflow. It does not establish the items §48.3 leaves external: live three-CLI evidence, per-profile CLI containment certification, the signed MSI lifecycle (live per-machine install/repair/upgrade/uninstall), and the I8 release matrix. Criteria 11/12 remain INCONCLUSIVE for the documented OLE drag-drop environment limit, and the research engine (UXE-08) is still absent.
+### 49.3 Live three-CLI attempt through the product UI (BLOCKED)
+
+Artifact identity is the same as §49 (`Mayasaba.exe` `6EC0666892B92C488C8513FB0BC2128845463F5202F85671914B1B0D265CB49E`, `MainWindow.xbf` `E0F1D3E19FCACC0F164C72D13FF3C8D6C67D8F844C1608C429263522A66D514A`). The run used an isolated store, `scratch/live-cli/store.db`, copied from the seeded fixture store; the production store was not touched.
+
+- D-11 pins, made through the product's own candidate buttons after the user's choice: `hermes` -> `C:\Users\pavan\AppData\Local\hermes\bin\hermes.cmd`; `claude-code` -> `C:\Users\pavan\AppData\Local\nvm\v24.21.0\claude.cmd`. `kilo-code` was already `READY` with its discovered pin. The pinned rows were read back from `cli_pins`.
+- Readiness after the pins: `Hermes Agent CLI · READY`, `Kilo Code CLI · READY`, `Claude Code CLI · READY`.
+- Start: `Started: all three project-scoped CLI sessions (Hermes Agent CLI, Kilo Code CLI, Claude Code CLI) admitted and IDLE.`
+- One Chat message was sent (`Reply with the single word OK.`).
+- Result: `Turn #0 · BLOCKED`. `chat_turns.failure_reason` = `Hermes Agent CLI failed: Access is denied.`; the hermes `agent_sessions` row is `FAILED` with `last_error = Access is denied.`; the kilo and claude sessions stayed `IDLE`; no agent reply was produced or displayed.
+
+The verdict stays `BLOCKED`, exactly as observed. It is consistent with §36's recorded finding that the external CLIs fail under the required `RestrictedLowIntegrity` confinement (`0xC0000142` / Access denied) and that the product refuses to fall back to unconfined execution.
+
+One pin observation, recorded without a verdict: a first attempt invoked the two candidate buttons 1.5 s apart and only the second pin was persisted; after waiting for each selection's readiness to settle before starting the next, both persisted. Whether the first miss is a product race or a probe artifact was not investigated.
