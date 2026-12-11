@@ -7960,3 +7960,31 @@ A class-body audit of `Storage.h` against `Storage.cpp` (declarations at class d
 - Backup covers ATTACHMENT, DRAFT_ATTACHMENT and DIFF_CONTENT; EVIDENCE, STAGING and MIGRATION_BACKUP are declared uncovered in the manifest with reasons.
 - A restored database keeps its original absolute managed-path strings; in-place restore is the self-consistent case. Concurrent backup/restore against one destination is unsupported.
 - Live three-CLI evidence, per-profile CLI containment, the signed MSI lifecycle and the I8 release matrix remain external.
+## 49. Full-matrix re-verification on main (2026-12-12)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `6EC0666892B92C488C8513FB0BC2128845463F5202F85671914B1B0D265CB49E`
+- `MainWindow.xbf` SHA-256 `E0F1D3E19FCACC0F164C72D13FF3C8D6C67D8F844C1608C429263522A66D514A`
+
+### 49.1 Executed results
+
+| Suite | Result |
+|---|---|
+| All 28 `.vcxproj` projects (app + 27 test/tool projects) | build exit 0 for every project |
+| The 23 C++ suites in `native/tests/bin` | exit 0 for every suite (canonical vectors, command palette, council comparison, council, diff content, evidence export, evidence grammar, evidence timeline, execution, gateway, layout budget, MCF, native diff projection, recovery inspector, research viewer, root isolation, storage, task dependency, task/workspace, turn orchestration, validation/publication, ask-AI, workflow integration) |
+| `validate_contract_registry.py` | PASS: 124 checks |
+| `test_harness_oracles.py` | PASS: 0 failure(s) |
+| `test_full_ui_acceptance.py` (fresh seeded store) | **21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN**: criteria 11/12 (OLE drag-drop) are the environment limit; criterion 20 (reduced motion) PASSED in this run |
+| `test_accessibility_native.py` | **18 PASS, 2 INCONCLUSIVE, 0 FAIL** (20 total): C6/C7 remain environment limits; C8-C14 PASS |
+| `verify_phase23_native.py` | 11/11 PASS |
+| `verify_turn_native.py` | exit 0 (receipt-loss reconcile, live Start refusal, controlled-CLI turns, Stop, restart); production DB unchanged |
+| `verify_e2e_workflow_native.py` | exit 0: Test A and Test B PASSED; production DB unchanged |
+| `walkthrough_run.py` | all checks PASS |
+| `native/Installer/build_msi.ps1` + `verify_msi.ps1` | MSI rebuilt from the current payload (ICE warnings only, no errors; SHA-256 `5449B6930C612228DC6D3345441A69D238813997CF73FA9AF93ECF278EF790E8`), then verification exit 0: all non-destructive checks passed, 124 payload files, the extracted `Mayasaba.exe` hash equals the current build, standalone launch responding |
+
+The first MSI verification in this pass failed at step 5 with `Hash mismatch for Mayasaba.exe (F58B6E19... != 6EC06668...)`: the previously built MSI embedded an older payload. Rebuilding the MSI from the current Release output resolved it. The MSI is generated, gitignored output; only the coupling is a durable rule (AGENTS.md §17.22).
+
+### 49.2 What this does and does not establish
+
+This establishes that on this machine the current `main` tree builds every project and passes every executable suite, including the end-to-end WinUI workflow. It does not establish the items §48.3 leaves external: live three-CLI evidence, per-profile CLI containment certification, the signed MSI lifecycle (live per-machine install/repair/upgrade/uninstall), and the I8 release matrix. Criteria 11/12 remain INCONCLUSIVE for the documented OLE drag-drop environment limit, and the research engine (UXE-08) is still absent.

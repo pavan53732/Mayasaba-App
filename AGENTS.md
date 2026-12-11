@@ -668,4 +668,9 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A menu-opened sheet criterion must open the flyout first and poll for the item.** Flyout items are not realized until the menu opens, so a lookup before that reports a false absence.
 - **Audit declared owner APIs against their definitions, not their callers, and parse the class body properly.** A line-based grep misses multi-line declarations (it missed `CloseProject` and both backup methods). Strip comments, brace-match the class body, collect declarations at class depth only, and compare with `Storage::name(` definitions plus namespace-level free functions. An uncalled undefined method is invisible to the linker and to every test.
 
+### 17.22 Durable rules from the full-matrix re-verification (2026-12-12)
+
+- **A payload-bound MSI verification must run on an MSI built from the current Release output.** `verify_msi.ps1` compares the `Mayasaba.exe` inside the MSI with the current build; after rebuilding the app, run `build_msi.ps1` first or verification fails at the payload-hash step naming the old and new hashes. The MSI is generated, gitignored output: rebuild it, never commit it.
+- **"All tests pass" requires the full matrix.** Build every project and run every suite after a batch of changes, recording each suite's own exit code; a subset run, or a run against a stale binary, cannot support a whole-product claim.
+
 
