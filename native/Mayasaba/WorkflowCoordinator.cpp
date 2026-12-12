@@ -2286,6 +2286,90 @@ namespace mayasaba::orchestrator
         return storage_.ValidateTaskFencingVersion(projectId, taskId, fencingVersion, reasonEn);
     }
 
+    ResearchAssignmentOutcome WorkflowCoordinator::AuthorizeResearchAssignment(
+        ProjectRecord const& project,
+        std::string const& question,
+        std::string const& contextDigest)
+    {
+        std::lock_guard lock(mutex_);
+        ResearchAssignmentOutcome out;
+
+        if (project.id.empty())
+        {
+            out.errorEn = "The bound project has no identity, so research was not authorized.";
+            return out;
+        }
+        if (question.empty())
+        {
+            out.errorEn = "A research question is required before research can be authorized.";
+            return out;
+        }
+
+        // Context identity: the caller's frozen context digest when one exists,
+        // otherwise the bound project's own identity (project, epoch, folder)
+        // canonicalized under the registered JCS profile. This slice has no
+        // frozen context snapshot, so the derived identity is what the
+        // assignment is bound to.
+        std::string effectiveContext = contextDigest;
+        if (effectiveContext.empty())
+        {
+            std::string const contextJson =
+                "{\"project_id\":" + decisions::JsonQuote(project.id) +
+                ",\"approved_epoch\":" + decisions::JsonQuote(std::to_string(project.approvedEpoch)) +
+                ",\"canonical_path\":" + decisions::JsonQuote(project.canonicalPath) + "}";
+            auto const canonical = canonical::Canonicalize(contextJson);
+            if (!canonical.ok())
+            {
+                out.errorEn = std::string{ "The bound project context could not be canonicalized (" } +
+                    canonical::ErrorCodeText(canonical.error) + "), so research was not authorized.";
+                return out;
+            }
+            auto const digest = mayasaba::Sha256Hex(canonical.bytes);
+            if (!digest)
+            {
+                out.errorEn = "The bound project context digest could not be computed, so research was not authorized.";
+                return out;
+            }
+            effectiveContext = *digest;
+        }
+
+        // A retry for the same project and question resolves to the same
+        // assignment: both the idempotency key and the authorization command
+        // identity are derived from the project identity and the question
+        // digest, never from a per-press nonce.
+        std::string const questionDigest = Sha256Utf8(question);
+        if (questionDigest.empty())
+        {
+            out.errorEn = "The research question digest could not be computed, so research was not authorized.";
+            return out;
+        }
+
+        auto const authorized = decisionService_.AuthorizeResearchAssignment(
+            project.id,
+            project.approvedEpoch,
+            effectiveContext,
+            question,
+            std::string(kResearchScopeEn),
+            std::string(kResearchEvidenceRequirementsEn),
+            std::string(kResearchBudgetRequirementsEn),
+            "research.run:" + project.id + ":" + questionDigest,
+            project.id + ":" + questionDigest);
+
+        if (!authorized.ok || !authorized.value)
+        {
+            out.errorEn = authorized.messageEn.empty()
+                ? "Research was not authorized, so research did not run."
+                : authorized.messageEn;
+            return out;
+        }
+
+        out.ok = true;
+        out.assignmentId = authorized.value->assignmentId;
+        out.questionId = authorized.value->questionId;
+        out.scopeDigest = authorized.value->authorizedScopeDigest;
+        return out;
+    }
+
     std::vector<WorkflowRunRecord> WorkflowCoordinator::LoadWorkflowRuns(std::string const& projectId, bool activeOnly) const
     {
         return storage_.LoadWorkflowRuns(projectId, activeOnly);

@@ -461,7 +461,6 @@ namespace winrt::Mayasaba::implementation
                 std::string const question = Utf8(questionText);
                 auto const detections = readiness_;
                 std::string const sessionId = mayasaba::NewUuid();
-                std::string const questionId = mayasaba::NewUuid();
 
                 RunResearchButton().IsEnabled(false);
                 ResearchViewerStatusText().Text(
@@ -487,61 +486,26 @@ namespace winrt::Mayasaba::implementation
                     {
                         failure = "The bound project has no canonical folder path, so research did not run.";
                     }
+                    else if (!workflow_)
+                    {
+                        failure = "The workflow coordinator is unavailable, so research did not run.";
+                    }
                     else
                     {
-                        // authorizedScopeDigest is the lowercase SHA-256 hex of
-                        // the canonical JSON of exactly what this run is
-                        // authorized for. CanonicalJson is the one registered
-                        // JCS profile; the escaping below only builds its input
-                        // and is not a second JSON implementation.
-                        auto const jsonString = [](std::string const& value)
+                        // The durable ResearchAssignment owner record is this
+                        // run's authorization: the Work-request authority
+                        // service records which question is authorized, at
+                        // which project epoch and context, under which scope,
+                        // before any CLI is dispatched. The explicit button
+                        // press is the user's command; the assignment is the
+                        // authority record the run cites.
+                        auto const assignment =
+                            workflow_->AuthorizeResearchAssignment(*project, question, "");
+                        if (!assignment.ok)
                         {
-                            std::string out = "\"";
-                            for (unsigned char const c : value)
-                            {
-                                switch (c)
-                                {
-                                case '"': out += "\\\""; break;
-                                case '\\': out += "\\\\"; break;
-                                case '\b': out += "\\b"; break;
-                                case '\f': out += "\\f"; break;
-                                case '\n': out += "\\n"; break;
-                                case '\r': out += "\\r"; break;
-                                case '\t': out += "\\t"; break;
-                                default:
-                                    if (c < 0x20)
-                                    {
-                                        char escaped[8]{};
-                                        sprintf_s(escaped, "\\u%04x", static_cast<unsigned>(c));
-                                        out += escaped;
-                                    }
-                                    else
-                                    {
-                                        out += static_cast<char>(c);
-                                    }
-                                }
-                            }
-                            out += '"';
-                            return out;
-                        };
-
-                        std::string const scopeJson =
-                            "{\"project_id\":" + jsonString(projectId) +
-                            ",\"question\":" + jsonString(question) +
-                            ",\"approved_epoch\":" + std::to_string(project->approvedEpoch) + "}";
-                        auto const canonical = mayasaba::canonical::Canonicalize(scopeJson);
-                        std::optional<std::string> scopeDigest;
-                        if (canonical.ok()) scopeDigest = mayasaba::Sha256Hex(canonical.bytes);
-
-                        if (!canonical.ok())
-                        {
-                            failure = std::string{ "The authorized scope could not be canonicalized (" } +
-                                mayasaba::canonical::ErrorCodeText(canonical.error) +
-                                "), so research did not run.";
-                        }
-                        else if (!scopeDigest)
-                        {
-                            failure = "The authorized scope digest could not be computed, so research did not run.";
+                            failure = assignment.errorEn.empty()
+                                ? "Research was not authorized, so research did not run."
+                                : assignment.errorEn;
                         }
                         else
                         {
@@ -556,17 +520,14 @@ namespace winrt::Mayasaba::implementation
                             mayasaba::research::ResearchRequest request;
                             request.sessionId = sessionId;
                             request.projectId = projectId;
-                            request.questionId = questionId;
+                            request.questionId = assignment.questionId;
                             request.questionEn = question;
-                            request.authorizedScopeDigest = *scopeDigest;
-                            // contextDigest stays empty: this slice has no
-                            // frozen context snapshot to cite and the engine
-                            // accepts an empty one.
+                            request.authorizedScopeDigest = assignment.scopeDigest;
+                            // contextDigest stays empty: the research engine
+                            // accepts an empty one, and the durable assignment
+                            // carries the bound context identity it was
+                            // authorized under.
                             request.approvedEpoch = project->approvedEpoch;
-                            // The explicit button press is this run's user
-                            // authorization. The durable Work-request
-                            // ResearchAssignment owner record remains an open
-                            // item for a later slice.
                             request.researchAuthorized = true;
 
                             outcome = mayasaba::research::ConductResearch(

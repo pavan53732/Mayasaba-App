@@ -251,6 +251,30 @@ namespace mayasaba::decisions
         std::string updatedAtUtc;
     };
 
+    // Durable owner record for one research assignment (Storage schema v8).
+    // It mirrors mayasaba::ResearchAssignmentStorageRecord field for field so the
+    // SQLite repository can delegate without a second representation. `state` is
+    // one of AUTHORIZED | CONSUMED | REVOKED | STALE: a field on this record, not
+    // an additional authoritative state machine (AGENTS.md §4.3).
+    struct ResearchAssignmentRecord
+    {
+        std::string assignmentId;
+        std::string projectId;
+        std::string questionId;
+        std::string questionEn;
+        std::uint64_t approvedEpoch{ 0 };
+        std::string contextDigest;
+        std::string authorizedScopeDigest;
+        std::string researchScope;
+        std::string evidenceRequirements;
+        std::string budgetRequirements;
+        std::string state; // AUTHORIZED | CONSUMED | REVOKED | STALE
+        std::string authorizationCommandId;
+        std::string policyRuleId;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
     struct ExecutionGateResult
     {
         bool authorized{ false };
@@ -296,6 +320,10 @@ namespace mayasaba::decisions
         virtual std::optional<WorkRequestRecord> GetWorkRequest(std::string const& workRequestId) const = 0;
         virtual std::vector<WorkRequestRecord> ListWorkRequests(std::string const& projectId) const = 0;
 
+        virtual bool SaveResearchAssignment(ResearchAssignmentRecord const& record, std::string& errorEn) = 0;
+        virtual std::optional<ResearchAssignmentRecord> GetResearchAssignment(std::string const& assignmentId) const = 0;
+        virtual std::vector<ResearchAssignmentRecord> ListResearchAssignments(std::string const& projectId) const = 0;
+
         virtual std::optional<std::pair<std::string, std::string>> FindIdempotency(std::string const& key) const = 0;
         virtual bool SaveIdempotency(std::string const& key, std::string const& payloadDigest,
                                      std::string const& resultRecordId, std::string& errorEn) = 0;
@@ -321,6 +349,10 @@ namespace mayasaba::decisions
         std::optional<WorkRequestRecord> GetWorkRequest(std::string const& workRequestId) const override;
         std::vector<WorkRequestRecord> ListWorkRequests(std::string const& projectId) const override;
 
+        bool SaveResearchAssignment(ResearchAssignmentRecord const& record, std::string& errorEn) override;
+        std::optional<ResearchAssignmentRecord> GetResearchAssignment(std::string const& assignmentId) const override;
+        std::vector<ResearchAssignmentRecord> ListResearchAssignments(std::string const& projectId) const override;
+
         std::optional<std::pair<std::string, std::string>> FindIdempotency(std::string const& key) const override;
         bool SaveIdempotency(std::string const& key, std::string const& payloadDigest,
                              std::string const& resultRecordId, std::string& errorEn) override;
@@ -331,6 +363,7 @@ namespace mayasaba::decisions
         std::unordered_map<std::string, DecisionRecord> decisions_;
         std::unordered_map<std::string, std::vector<DecisionValidityAssessment>> assessments_;
         std::unordered_map<std::string, WorkRequestRecord> workRequests_;
+        std::unordered_map<std::string, ResearchAssignmentRecord> researchAssignments_;
         std::unordered_map<std::string, std::pair<std::string, std::string>> idempotency_;
     };
 
@@ -360,6 +393,10 @@ namespace mayasaba::decisions
         bool SaveWorkRequest(WorkRequestRecord const& record, std::string& errorEn) override;
         std::optional<WorkRequestRecord> GetWorkRequest(std::string const& workRequestId) const override;
         std::vector<WorkRequestRecord> ListWorkRequests(std::string const& projectId) const override;
+
+        bool SaveResearchAssignment(ResearchAssignmentRecord const& record, std::string& errorEn) override;
+        std::optional<ResearchAssignmentRecord> GetResearchAssignment(std::string const& assignmentId) const override;
+        std::vector<ResearchAssignmentRecord> ListResearchAssignments(std::string const& projectId) const override;
 
         std::optional<std::pair<std::string, std::string>> FindIdempotency(std::string const& key) const override;
         bool SaveIdempotency(std::string const& key, std::string const& payloadDigest,
@@ -456,6 +493,23 @@ namespace mayasaba::decisions
             std::uint64_t expectedEpoch,
             std::string const& commandId,
             PolicyCheckResult const& policyCheck);
+
+        // Records the durable research assignment that authorizes one research
+        // run. Refuses (writing nothing) an empty project, question, context
+        // digest, scope or command, a zero approved epoch, or question/scope text
+        // that fails the shared fail-closed English prose gate. Idempotent under
+        // the caller's key: a retry with the same identity returns the existing
+        // assignment, and a reused key with a different payload is refused.
+        ServiceResult<ResearchAssignmentRecord> AuthorizeResearchAssignment(
+            std::string const& projectId,
+            std::uint64_t approvedEpoch,
+            std::string const& contextDigest,
+            std::string const& questionEn,
+            std::string const& researchScope,
+            std::string const& evidenceRequirements,
+            std::string const& budgetRequirements,
+            std::string const& authorizationCommandId,
+            std::string const& idempotencyKey);
 
         // Positive execution gate check over requirement/decision sets.
         // Returns authorized=false if any decision is ASSUMPTION or OPEN,

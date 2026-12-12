@@ -363,6 +363,38 @@ namespace mayasaba::decisions
         return out;
     }
 
+    bool InMemoryRequirementDecisionRepository::SaveResearchAssignment(ResearchAssignmentRecord const& record, std::string&)
+    {
+        std::lock_guard lock(mutex_);
+        researchAssignments_[record.assignmentId] = record;
+        return true;
+    }
+
+    std::optional<ResearchAssignmentRecord> InMemoryRequirementDecisionRepository::GetResearchAssignment(
+        std::string const& assignmentId) const
+    {
+        std::lock_guard lock(mutex_);
+        auto it = researchAssignments_.find(assignmentId);
+        if (it == researchAssignments_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    std::vector<ResearchAssignmentRecord> InMemoryRequirementDecisionRepository::ListResearchAssignments(
+        std::string const& projectId) const
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ResearchAssignmentRecord> out;
+        for (auto const& [id, rec] : researchAssignments_)
+        {
+            if (rec.projectId == projectId) out.push_back(rec);
+        }
+        std::sort(out.begin(), out.end(), [](auto const& a, auto const& b) {
+            if (a.createdAtUtc != b.createdAtUtc) return a.createdAtUtc < b.createdAtUtc;
+            return a.assignmentId < b.assignmentId;
+        });
+        return out;
+    }
+
     std::optional<std::pair<std::string, std::string>> InMemoryRequirementDecisionRepository::FindIdempotency(
         std::string const& key) const
     {
@@ -563,6 +595,48 @@ namespace mayasaba::decisions
             w.updatedAtUtc = s.updatedAtUtc;
             return w;
         }
+
+        ResearchAssignmentStorageRecord ToStorageRa(ResearchAssignmentRecord const& a)
+        {
+            ResearchAssignmentStorageRecord s;
+            s.assignmentId = a.assignmentId;
+            s.projectId = a.projectId;
+            s.questionId = a.questionId;
+            s.questionEn = a.questionEn;
+            s.approvedEpoch = a.approvedEpoch;
+            s.contextDigest = a.contextDigest;
+            s.authorizedScopeDigest = a.authorizedScopeDigest;
+            s.researchScope = a.researchScope;
+            s.evidenceRequirements = a.evidenceRequirements;
+            s.budgetRequirements = a.budgetRequirements;
+            s.state = a.state;
+            s.authorizationCommandId = a.authorizationCommandId;
+            s.policyRuleId = a.policyRuleId;
+            s.createdAtUtc = a.createdAtUtc;
+            s.updatedAtUtc = a.updatedAtUtc;
+            return s;
+        }
+
+        ResearchAssignmentRecord FromStorageRa(ResearchAssignmentStorageRecord const& s)
+        {
+            ResearchAssignmentRecord a;
+            a.assignmentId = s.assignmentId;
+            a.projectId = s.projectId;
+            a.questionId = s.questionId;
+            a.questionEn = s.questionEn;
+            a.approvedEpoch = s.approvedEpoch;
+            a.contextDigest = s.contextDigest;
+            a.authorizedScopeDigest = s.authorizedScopeDigest;
+            a.researchScope = s.researchScope;
+            a.evidenceRequirements = s.evidenceRequirements;
+            a.budgetRequirements = s.budgetRequirements;
+            a.state = s.state;
+            a.authorizationCommandId = s.authorizationCommandId;
+            a.policyRuleId = s.policyRuleId;
+            a.createdAtUtc = s.createdAtUtc;
+            a.updatedAtUtc = s.updatedAtUtc;
+            return a;
+        }
     }
 
     SqliteRequirementDecisionRepository::SqliteRequirementDecisionRepository(mayasaba::Storage& storage)
@@ -727,6 +801,38 @@ namespace mayasaba::decisions
         std::vector<WorkRequestRecord> out;
         for (auto const& rec : impl_->storage.ListWorkRequests(projectId))
             out.push_back(FromStorageWr(rec));
+        return out;
+    }
+
+    bool SqliteRequirementDecisionRepository::SaveResearchAssignment(
+        ResearchAssignmentRecord const& a, std::string& errorEn)
+    {
+        try
+        {
+            impl_->storage.SaveResearchAssignment(ToStorageRa(a));
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            errorEn = ex.what();
+            return false;
+        }
+    }
+
+    std::optional<ResearchAssignmentRecord> SqliteRequirementDecisionRepository::GetResearchAssignment(
+        std::string const& assignmentId) const
+    {
+        auto rec = impl_->storage.GetResearchAssignment(assignmentId);
+        if (!rec.has_value()) return std::nullopt;
+        return FromStorageRa(*rec);
+    }
+
+    std::vector<ResearchAssignmentRecord> SqliteRequirementDecisionRepository::ListResearchAssignments(
+        std::string const& projectId) const
+    {
+        std::vector<ResearchAssignmentRecord> out;
+        for (auto const& rec : impl_->storage.ListResearchAssignments(projectId))
+            out.push_back(FromStorageRa(rec));
         return out;
     }
 
@@ -1642,6 +1748,142 @@ namespace mayasaba::decisions
         res.ok = true;
         res.value = auth;
         res.messageEn = "WorkRequest authorized.";
+        return res;
+    }
+
+    ServiceResult<ResearchAssignmentRecord> RequirementDecisionService::AuthorizeResearchAssignment(
+        std::string const& projectId,
+        std::uint64_t approvedEpoch,
+        std::string const& contextDigest,
+        std::string const& questionEn,
+        std::string const& researchScope,
+        std::string const& evidenceRequirements,
+        std::string const& budgetRequirements,
+        std::string const& authorizationCommandId,
+        std::string const& idempotencyKey)
+    {
+        std::lock_guard lock(mutex_);
+        ServiceResult<ResearchAssignmentRecord> res;
+
+        if (projectId.empty() || questionEn.empty() || contextDigest.empty() ||
+            researchScope.empty() || authorizationCommandId.empty())
+        {
+            res.errorCode = "SCHEMA_INVALID";
+            res.messageEn = "A research assignment requires a project, question, context digest, research scope, and authorization command.";
+            return res;
+        }
+        if (approvedEpoch == 0)
+        {
+            res.errorCode = "EPOCH_INVALID";
+            res.messageEn = "A research assignment requires a positive approved project epoch.";
+            return res;
+        }
+        // The shared fail-closed English prose gate (mayasaba::IsEnglishAgentProse,
+        // the same gate the council and research paths use). No local word list:
+        // unrecognized text is refused rather than previewed.
+        if (!mayasaba::IsEnglishAgentProse(questionEn))
+        {
+            res.errorCode = "LANGUAGE_ADMISSION_BLOCKED";
+            res.messageEn = "The research question failed the fail-closed English prose gate; nothing was recorded.";
+            return res;
+        }
+        if (!mayasaba::IsEnglishAgentProse(researchScope))
+        {
+            res.errorCode = "LANGUAGE_ADMISSION_BLOCKED";
+            res.messageEn = "The research scope failed the fail-closed English prose gate; nothing was recorded.";
+            return res;
+        }
+
+        // authorizedScopeDigest is the lowercase SHA-256 hex of the JCS form of
+        // exactly what this assignment authorizes: project, question and epoch.
+        // The epoch is encoded as a JSON string, matching this service's other
+        // digest inputs, so a uint64 counter never becomes a non-I-JSON number.
+        std::string const scopeJson =
+            "{\"project_id\":" + JsonQuote(projectId) +
+            ",\"question\":" + JsonQuote(questionEn) +
+            ",\"approved_epoch\":" + JsonQuote(std::to_string(approvedEpoch)) + "}";
+        auto const scopeDigest = ComputeJcsSha256(scopeJson);
+        if (!scopeDigest)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Failed to canonicalize the research assignment scope.";
+            return res;
+        }
+
+        // Idempotency payload: every field that makes this assignment a distinct
+        // authorization. A retry for the same question therefore matches, while a
+        // reused key naming another project, epoch, context or scope conflicts.
+        std::string const payloadJson =
+            "{\"project_id\":" + JsonQuote(projectId) +
+            ",\"question\":" + JsonQuote(questionEn) +
+            ",\"approved_epoch\":" + JsonQuote(std::to_string(approvedEpoch)) +
+            ",\"context_digest\":" + JsonQuote(contextDigest) +
+            ",\"research_scope\":" + JsonQuote(researchScope) + "}";
+        auto const payloadDigest = ComputeJcsSha256(payloadJson);
+        if (!payloadDigest)
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = "Failed to canonicalize the research assignment idempotency payload.";
+            return res;
+        }
+
+        if (!idempotencyKey.empty())
+        {
+            if (auto prior = repo_.FindIdempotency("research_assign:" + idempotencyKey))
+            {
+                if (prior->first != *payloadDigest)
+                {
+                    res.errorCode = "IDEMPOTENCY_CONFLICT";
+                    res.messageEn = "Idempotency key reused with a different research assignment payload.";
+                    return res;
+                }
+                auto existing = repo_.GetResearchAssignment(prior->second);
+                if (!existing)
+                {
+                    res.errorCode = "PRECONDITION_FAILED";
+                    res.messageEn = "The recorded research assignment for this idempotency key is missing.";
+                    return res;
+                }
+                res.ok = true;
+                res.duplicate = true;
+                res.value = std::move(existing);
+                res.messageEn = "Duplicate research assignment reconciled to the existing record.";
+                return res;
+            }
+        }
+
+        ResearchAssignmentRecord rec;
+        rec.assignmentId = NewUuid();
+        rec.projectId = projectId;
+        rec.questionId = NewUuid();
+        rec.questionEn = questionEn;
+        rec.approvedEpoch = approvedEpoch;
+        rec.contextDigest = contextDigest;
+        rec.authorizedScopeDigest = *scopeDigest;
+        rec.researchScope = researchScope;
+        rec.evidenceRequirements = evidenceRequirements;
+        rec.budgetRequirements = budgetRequirements;
+        rec.state = "AUTHORIZED";
+        rec.authorizationCommandId = authorizationCommandId;
+        rec.policyRuleId = "RESEARCH_NATIVE_WEB_READ_ONLY";
+        rec.createdAtUtc = UtcTimestampNow();
+        rec.updatedAtUtc = rec.createdAtUtc;
+
+        std::string err;
+        if (!repo_.SaveResearchAssignment(rec, err))
+        {
+            res.errorCode = "INTERNAL_ERROR";
+            res.messageEn = err;
+            return res;
+        }
+        if (!idempotencyKey.empty())
+        {
+            repo_.SaveIdempotency("research_assign:" + idempotencyKey, *payloadDigest, rec.assignmentId, err);
+        }
+
+        res.ok = true;
+        res.value = std::move(rec);
+        res.messageEn = "Research assignment authorized and recorded.";
         return res;
     }
 

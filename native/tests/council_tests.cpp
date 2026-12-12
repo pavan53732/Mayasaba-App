@@ -2,6 +2,7 @@
 #include "PlanSyncService.h"
 #include "RequirementDecisionService.h"
 #include "Storage.h"
+#include "WorkflowCoordinator.h"
 
 #include <chrono>
 #include <filesystem>
@@ -672,6 +673,107 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // Test 8: Research assignment authority record (schema v8 owner record)
+    // ------------------------------------------------------------------
+    void TestResearchAssignmentAuthority()
+    {
+        auto tmp = MakeTempTestDir("m3-8");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteRequirementDecisionRepository repo(storage);
+        RequirementDecisionService service(repo);
+
+        std::string const projId = "proj-research-1";
+        std::uint64_t const epoch = 1;
+        std::string const ctxDigest = std::string(64, '2');
+        // research_assignments references projects(id), so the project must exist.
+        storage.BindProject(projId, "Research Project", "C:/Projects/Research");
+
+        // The exact scope strings the coordinator records must pass the same
+        // shared English prose gate the service applies. They are asserted from
+        // the one definition, not a copy, so a rejected scope fails here rather
+        // than silently blocking research at runtime.
+        EXPECT(IsEnglishAgentProse(mayasaba::orchestrator::kResearchScopeEn));
+        EXPECT(IsEnglishAgentProse(mayasaba::orchestrator::kResearchEvidenceRequirementsEn));
+        EXPECT(IsEnglishAgentProse(mayasaba::orchestrator::kResearchBudgetRequirementsEn));
+
+        std::string const question = "Does the module parse input correctly?";
+        std::string const scope = "Read-only native web search and fetch only.";
+        std::string const idem = "research-idem-1";
+
+        auto first = service.AuthorizeResearchAssignment(
+            projId, epoch, ctxDigest, question, scope,
+            "Every finding cites its source.", "Ninety seconds for each agent.",
+            "cmd-research-1", idem);
+        EXPECT_OP(first);
+        EXPECT(first.value.has_value());
+        EXPECT(!first.duplicate);
+        EXPECT(first.value->state == "AUTHORIZED");
+        EXPECT(first.value->policyRuleId == "RESEARCH_NATIVE_WEB_READ_ONLY");
+        EXPECT(first.value->authorizedScopeDigest.size() == 64);
+        std::string const assignmentId = first.value->assignmentId;
+        std::string const questionId = first.value->questionId;
+        EXPECT(!assignmentId.empty());
+        EXPECT(!questionId.empty());
+
+        // Persisted and readable through Storage.
+        auto stored = storage.GetResearchAssignment(assignmentId);
+        EXPECT(stored.has_value());
+        EXPECT(stored->projectId == projId);
+        EXPECT(stored->questionEn == question);
+        EXPECT(stored->approvedEpoch == epoch);
+        EXPECT(stored->authorizedScopeDigest == first.value->authorizedScopeDigest);
+        EXPECT(stored->state == "AUTHORIZED");
+
+        // The same idempotency key with the same identity returns the same
+        // assignment instead of recording a second one.
+        auto duplicate = service.AuthorizeResearchAssignment(
+            projId, epoch, ctxDigest, question, scope,
+            "Every finding cites its source.", "Ninety seconds for each agent.",
+            "cmd-research-2", idem);
+        EXPECT(duplicate.ok);
+        EXPECT(duplicate.duplicate);
+        EXPECT(duplicate.value.has_value());
+        EXPECT(duplicate.value->assignmentId == assignmentId);
+        EXPECT(duplicate.value->questionId == questionId);
+        EXPECT(storage.ListResearchAssignments(projId).size() == 1);
+
+        // A non-English question is refused and nothing is stored.
+        auto nonEnglish = service.AuthorizeResearchAssignment(
+            projId, epoch, ctxDigest, "Dies ist ein deutscher Text.", scope,
+            "Every finding cites its source.", "Ninety seconds for each agent.",
+            "cmd-research-3", "research-idem-2");
+        EXPECT(!nonEnglish.ok);
+        EXPECT(nonEnglish.errorCode == "LANGUAGE_ADMISSION_BLOCKED");
+        EXPECT(!nonEnglish.value.has_value());
+        EXPECT(storage.ListResearchAssignments(projId).size() == 1);
+
+        // An empty research scope is refused and nothing is stored.
+        auto emptyScope = service.AuthorizeResearchAssignment(
+            projId, epoch, ctxDigest, question, "",
+            "Every finding cites its source.", "Ninety seconds for each agent.",
+            "cmd-research-4", "research-idem-3");
+        EXPECT(!emptyScope.ok);
+        EXPECT(emptyScope.errorCode == "SCHEMA_INVALID");
+        EXPECT(storage.ListResearchAssignments(projId).size() == 1);
+
+        // A zero approved epoch is refused and nothing is stored.
+        auto zeroEpoch = service.AuthorizeResearchAssignment(
+            projId, 0, ctxDigest, question, scope,
+            "Every finding cites its source.", "Ninety seconds for each agent.",
+            "cmd-research-5", "research-idem-4");
+        EXPECT(!zeroEpoch.ok);
+        EXPECT(zeroEpoch.errorCode == "EPOCH_INVALID");
+        EXPECT(storage.ListResearchAssignments(projId).size() == 1);
+
+        // State changes AUTHORIZED -> CONSUMED are persisted.
+        EXPECT(storage.SetResearchAssignmentState(assignmentId, "CONSUMED", UtcTimestampNow()));
+        auto consumed = storage.GetResearchAssignment(assignmentId);
+        EXPECT(consumed.has_value());
+        EXPECT(consumed->state == "CONSUMED");
+    }
+
+    // ------------------------------------------------------------------
     // Test 5: Six-step PlanSyncService & Synchronization Barrier (#8)
     // ------------------------------------------------------------------
     void TestSixStepPlanSyncWorkflowAndBarrier()
@@ -1250,6 +1352,7 @@ int main()
     Run("M3-5", "Six-step PlanSyncService & Synchronization Barrier (#8)", TestSixStepPlanSyncWorkflowAndBarrier);
     Run("M3-6", "Unified Storage reopen persistence & quarantine admission refusal", TestUnifiedStorageReopenAndQuarantine);
     Run("M3-7", "Context Synchronizer ownership, idempotency and all-three barrier", TestContextSynchronizerOwnershipAndBarrier);
+    Run("M3-8", "Research assignment authority record persistence, idempotency & guards", TestResearchAssignmentAuthority);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

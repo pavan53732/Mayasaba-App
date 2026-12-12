@@ -38,10 +38,35 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mayasaba::orchestrator
 {
+    // The bounds stated in the durable research assignment. They describe what
+    // the assignment authorizes and are recorded verbatim, so the record and the
+    // run cannot drift apart. Every word must pass the shared English prose gate
+    // (mayasaba::IsEnglishAgentProse); council_tests asserts exactly these
+    // strings rather than a copy, so a rejected scope fails a test instead of
+    // silently blocking research at runtime.
+    inline constexpr std::string_view kResearchScopeEn =
+        "Read-only native web search and fetch only, without file writes, without a shell, "
+        "and without network access beyond the three coding agents.";
+    inline constexpr std::string_view kResearchEvidenceRequirementsEn =
+        "Each finding must cite the source address it was read from. "
+        "A source stays unverified until the controller observes the fetch.";
+    inline constexpr std::string_view kResearchBudgetRequirementsEn =
+        "Ninety seconds for each of the three coding agents.";
+
+    struct ResearchAssignmentOutcome
+    {
+        bool ok{ false };
+        std::string assignmentId;
+        std::string questionId;
+        std::string scopeDigest;
+        std::string errorEn;
+    };
+
     struct WorkflowOutcome
     {
         bool ok{ false };
@@ -113,6 +138,18 @@ namespace mayasaba::orchestrator
             std::string const& workflowId,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections,
             std::chrono::milliseconds perInvocationBudget = std::chrono::milliseconds(90000));
+
+        // Records the durable ResearchAssignment owner record for one research
+        // run and returns its identities. The assignment is the authority for
+        // the run: the caller dispatches no CLI until this succeeds. A retry for
+        // the same project and question resolves to the same assignment through
+        // a deterministic idempotency key. When `contextDigest` is empty the
+        // bound project's own context identity is derived (project, epoch,
+        // canonical folder), because this slice has no frozen context snapshot.
+        ResearchAssignmentOutcome AuthorizeResearchAssignment(
+            ProjectRecord const& project,
+            std::string const& question,
+            std::string const& contextDigest);
 
         // Validates a fencingVersion against the durable Storage watermark for a task.
         bool ValidateTaskFencingVersion(

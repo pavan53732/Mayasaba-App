@@ -685,4 +685,11 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A UI action that authorizes work must record what authority it actually used.** The research entry authorizes with the explicit button press and a scope digest; the code states that the durable owner record (`ResearchAssignment`) is still missing rather than presenting the press as the complete authority chain.
 - **A capability observation at dispatch is not a web-tool probe.** Readiness and pinning prove a CLI can be launched; they say nothing about whether its native search/extract tools are configured. Never upgrade a dispatch reason into a research-capability claim.
 
+### 17.25 Durable rules from the ResearchAssignment owner-record milestone (2026-12-13)
+
+- **A schema version bump is a sweep, not a constant.** Move every assumption together: the newer-store refusal, the pre-migration backup gate, the `PRAGMA user_version` write, `SchemaVersion()`, backup manifest comparisons and the tests that assert the number. One left behind either refuses a valid store or accepts a newer one.
+- **Say what a schema bump does to existing backups.** `VerifyAndRestoreBackup` requires exact schema equality, so a backup taken before an upgrade becomes unrestorable after it. Record that consequence when bumping; deciding whether to restore-and-migrate is a policy decision, never a silent change.
+- **An owner record is written and authorized before the action it authorizes.** The research assignment is persisted through the Work-request authority before the engine runs, and the UI uses the assignment's identity and digest instead of recomputing authority itself.
+- **A user action's idempotency key is derived from its content, not a per-press nonce.** A retry of the same project and question then returns the same assignment rather than creating a second authority record.
+
 

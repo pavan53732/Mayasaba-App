@@ -8058,3 +8058,32 @@ Artifact identity:
 - No `ResearchAssignment` owner record: authorization is the explicit user action plus the recorded scope digest for this slice.
 - Capability observation is at dispatch (readiness and pin), not a probe of each CLI's native web-search/extract toolset.
 - Live research remains blocked: no admitted web tools, and the installed CLIs cannot initialize under the required confinement. No real CLI or web source produced any finding in these runs.
+## 52. ResearchAssignment owner record; schema v8; service and UI wiring (2026-12-13)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `61975C249006F841E75B4446D6AC720ECFB114E7C5E2E2C8A50115208457405D`
+- `MainWindow.xbf` SHA-256 `C4F85672757D5CDCAF010EB6E722C98574B7EC3F1357F195C1253D7CCD72D390`
+
+### 52.1 Implemented
+
+- **Storage schema v8** (committed separately): a durable `research_assignments` owner table with `ResearchAssignmentStorageRecord` and `Save/Get/List/SetState`, FK to projects, unique (project, question, epoch), admission before every mutation, immutable identity fields, and a four-value state. The version guard, pre-migration backup gate, `PRAGMA user_version` and `SchemaVersion()` all moved from 7 to 8 together, and a v9 store is still refused.
+- **Owner service**: `RequirementDecisionService::AuthorizeResearchAssignment` persists a `ResearchAssignmentRecord` through the repository. It refuses empty identity, epoch 0 and non-English question/scope (the shared gate, no new word list), sets the JCS scope digest, `AUTHORIZED`, the `RESEARCH_NATIVE_WEB_READ_ONLY` policy rule, and an idempotency key derived from the content.
+- **Coordinator and UI**: `WorkflowCoordinator::AuthorizeResearchAssignment` records the read-only native web scope, evidence and budget requirements. The Run research handler authorizes the assignment first and uses its question identity and scope digest for the engine; a refusal runs nothing.
+
+### 52.2 Executed results
+
+| Suite | Result |
+|---|---|
+| `storage_tests.exe` | exit 0: `PASS: 137 of 137 executed native regression groups` (group 137 covers the record, guards, and the reconstructed v7-to-v8 migration) |
+| `council_tests.exe` | exit 0: 8 passed, 0 failed; `M3-8` proves persistence through Storage, duplicate idempotency returning one row, and refusals for non-English, empty scope and epoch 0 with nothing stored |
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 |
+| `test_accessibility_native.py` | exit 0: 18 PASS, 2 INCONCLUSIVE (C6/C7 environment limits), 0 FAIL |
+| `test_full_ui_acceptance.py` | exit 0: 20 PASS, 3 INCONCLUSIVE (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed), 0 FAIL, 0 NOT_RUN |
+
+### 52.3 Remaining sequence items and their disposition
+
+- **Per-CLI web-tool capability observation** is not implemented. It requires observing each CLI's actual tool events (search/fetch availability, permissions, output handling); without live CLI evidence any code would be a guess. The dispatcher already records the CLI's own `UNAVAILABLE` answer truthfully.
+- **Backup coverage classes** need no change: `EVIDENCE` names workspace artifacts that are not Mayasaba-managed bytes, `STAGING` is reclaimable under the retention policy, and `MIGRATION_BACKUP` is retained separately. The manifest declares each exclusion with its reason, which is the honest state; copying them into project backups would preserve data the retention policy exists to reclaim.
+- **Open finding**: `VerifyAndRestoreBackup` requires the backup's schema version to equal the current one exactly, so a backup taken before the v8 upgrade is refused rather than restored and migrated. This is a restore-policy decision left unchanged.
+- Live research and live three-CLI turns remain blocked by the measured confinement incompatibility; no real CLI or web source produced any finding.
