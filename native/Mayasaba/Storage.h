@@ -756,6 +756,33 @@ namespace mayasaba
         std::string updatedAtUtc;
     };
 
+    // Schema v8: the durable owner record for one research assignment, owned by
+    // the Work-Request authority service. It records which question was
+    // authorized, at which approved project epoch and context digest, under
+    // which authorized scope, with what evidence and budget requirements. A
+    // state value (AUTHORIZED | CONSUMED | REVOKED | STALE) is a field on this
+    // record, not an additional authoritative state machine (AGENTS.md §4.3).
+    // Recording an assignment neither performs research nor grants a capability
+    // beyond the scope digest it names.
+    struct ResearchAssignmentStorageRecord
+    {
+        std::string assignmentId;
+        std::string projectId;
+        std::string questionId;
+        std::string questionEn;
+        std::uint64_t approvedEpoch{0};
+        std::string contextDigest;
+        std::string authorizedScopeDigest;
+        std::string researchScope;
+        std::string evidenceRequirements;
+        std::string budgetRequirements;
+        std::string state;  // AUTHORIZED | CONSUMED | REVOKED | STALE
+        std::string authorizationCommandId;
+        std::string policyRuleId;
+        std::string createdAtUtc;
+        std::string updatedAtUtc;
+    };
+
     struct CouncilDecisionPointStorageRecord
     {
         std::string decisionPointId;
@@ -1794,6 +1821,21 @@ namespace mayasaba
         void SaveSynchronizationBarrier(SynchronizationBarrierStorageRecord const& barrier);
         std::optional<SynchronizationBarrierStorageRecord> GetSynchronizationBarrier(std::string const& barrierId);
 
+        // ------------------------------------------------------------------
+        // Schema v8: research assignment owner record.
+        //
+        // Save is an upsert keyed on assignmentId that refuses to change the
+        // immutable identity (project, question, approved epoch, context digest,
+        // authorized scope digest and research scope) of an existing record.
+        // State changes are limited to AUTHORIZED, CONSUMED, REVOKED or STALE;
+        // an unknown state is refused. Reads are project-scoped for listing.
+        // ------------------------------------------------------------------
+        void SaveResearchAssignment(ResearchAssignmentStorageRecord const& record);
+        std::optional<ResearchAssignmentStorageRecord> GetResearchAssignment(std::string const& assignmentId);
+        std::vector<ResearchAssignmentStorageRecord> ListResearchAssignments(std::string const& projectId);
+        bool SetResearchAssignmentState(std::string const& assignmentId, std::string const& state,
+                                        std::string const& updatedAtUtc);
+
         ProjectClosureCheck CanCloseProject(std::string const& projectId);
         ProjectClosureOutcome CloseProject(std::string const& projectId, int expectedVersion,
                                            std::string const& operationId = "", std::string const& reason = "");
@@ -1851,7 +1893,7 @@ namespace mayasaba
                                                        std::filesystem::path const& verifyTempDir);
         static BackupVerificationResult VerifyAndRestoreBackup(std::filesystem::path const& backupDbPath,
                                                                std::filesystem::path const& restoreTargetPath);
-        static int SchemaVersion() noexcept { return 7; }
+        static int SchemaVersion() noexcept { return 8; }
 
         // ------------------------------------------------------------------
         // UXE-03 durable diff-content metadata and references.

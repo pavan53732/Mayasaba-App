@@ -9561,16 +9561,16 @@ fs::remove(bigManaged);
             CASES_END();
         }
 
-        // 118. Schema v7 migration from empty & v6 stores (PRAGMA user_version=7)
+        // 118. Schema v8 migration from empty & v6 stores (PRAGMA user_version=8)
         {
-            CASES_BEGIN("118. Schema v7 migration from empty & v6 stores");
-            EXPECT(mayasaba::Storage::SchemaVersion() == 7);
+            CASES_BEGIN("118. Schema v8 migration from empty & v6 stores");
+            EXPECT(mayasaba::Storage::SchemaVersion() == 8);
 
-            // Empty store initializes directly to user_version=7 with all v7 tables
-            auto freshDb = folder / "case118_fresh_v7.db";
+            // Empty store initializes directly to user_version=8 with every expected table
+            auto freshDb = folder / "case118_fresh_v8.db";
             {
                 mayasaba::Storage store(freshDb);
-                EXPECT(store.SchemaVersion() == 7);
+                EXPECT(store.SchemaVersion() == 8);
             }
             {
                 sqlite3* raw = nullptr;
@@ -9578,7 +9578,7 @@ fs::remove(bigManaged);
                 sqlite3_stmt* st = nullptr;
                 EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
                 EXPECT(sqlite3_step(st) == SQLITE_ROW);
-                EXPECT(sqlite3_column_int(st, 0) == 7);
+                EXPECT(sqlite3_column_int(st, 0) == 8);
                 sqlite3_finalize(st);
 
                 for (char const* tbl : {
@@ -9587,7 +9587,8 @@ fs::remove(bigManaged);
                     "engineering_requests", "request_context_snapshots", "cli_intakes", "material_questions",
                     "plan_graph_revisions", "task_contract_drafts", "synchronization_barriers", "cli_plan_applications",
                     "fencing_watermarks", "scheduling_holds", "handoffs", "workflow_runs", "task_workspaces",
-                    "evidence_manifests", "validation_verdicts", "repair_attempts", "publication_journals", "delivery_summaries"
+                    "evidence_manifests", "validation_verdicts", "repair_attempts", "publication_journals", "delivery_summaries",
+                    "research_assignments"
                 })
                 {
                     std::string sql = std::string("SELECT name FROM sqlite_master WHERE type='table' AND name='") + tbl + "';";
@@ -9599,7 +9600,7 @@ fs::remove(bigManaged);
                 sqlite3_close(raw);
             }
 
-            // Simulate a v6 store (legacy tasks/leases shape + user_version=6) and verify lossless migration to v7
+            // Simulate a v6 store (legacy tasks/leases shape + user_version=6) and verify lossless migration to v8
             auto v6Db = folder / "case118_v6_to_v7.db";
             {
                 mayasaba::Storage seed(v6Db);
@@ -9657,7 +9658,7 @@ fs::remove(bigManaged);
                 sqlite3_stmt* st = nullptr;
                 EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
                 EXPECT(sqlite3_step(st) == SQLITE_ROW);
-                EXPECT(sqlite3_column_int(st, 0) == 7);
+                EXPECT(sqlite3_column_int(st, 0) == 8);
                 sqlite3_finalize(st);
                 sqlite3_close(raw);
             }
@@ -9983,6 +9984,11 @@ fs::remove(bigManaged);
 
             mayasaba::EngineeringRequestStorageRecord er; er.requestId = "er-q"; er.projectId = projId;
             expectRefused([&]() { store.SaveEngineeringRequest(er); });
+
+            mayasaba::ResearchAssignmentStorageRecord rqa; rqa.assignmentId = "rqa-q"; rqa.projectId = projId;
+            rqa.questionId = "q-q"; rqa.state = "AUTHORIZED";
+            expectRefused([&]() { store.SaveResearchAssignment(rqa); });
+            expectRefused([&]() { (void)store.SetResearchAssignmentState("rqa-q", "CONSUMED", ""); });
 
             EXPECT(store.LoadTasks(projId).empty());
             EXPECT(store.LoadHandoffs(projId).empty());
@@ -11176,6 +11182,174 @@ fs::remove(bigManaged);
             EXPECT(!restore.ok);
             EXPECT(!restore.byteDigestsVerified);
             EXPECT(!fs::exists(target));
+            CASES_END();
+        }
+
+        // 137. Schema v8 research assignment owner record and v7 -> v8 migration
+        {
+            CASES_BEGIN("137. Research assignment owner record and v7 to v8 migration");
+            auto const dbFile = folder / "case137_research_assignment.db";
+            std::string const projA = "proj-137a";
+            std::string const projB = "proj-137b";
+
+            auto makeAssignment = [](std::string id, std::string project, std::string question,
+                                     std::uint64_t epoch, std::string state) {
+                mayasaba::ResearchAssignmentStorageRecord r;
+                r.assignmentId = std::move(id);
+                r.projectId = std::move(project);
+                r.questionId = std::move(question);
+                r.questionEn = "Which files implement the feature?";
+                r.approvedEpoch = epoch;
+                r.contextDigest = "ctx-digest";
+                r.authorizedScopeDigest = "scope-digest";
+                r.researchScope = "repository read-only";
+                r.evidenceRequirements = "cite every claim";
+                r.budgetRequirements = "three CLI invocations";
+                r.state = std::move(state);
+                r.authorizationCommandId = "cmd-1";
+                r.policyRuleId = "rule-1";
+                r.createdAtUtc = "2026-01-01T00:00:00.000Z";
+                r.updatedAtUtc = "2026-01-01T00:00:00.000Z";
+                return r;
+            };
+
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(projA, "Case 137 A", "C:/Projects/Case137a");
+                store.BindProject(projB, "Case 137 B", "C:/Projects/Case137b");
+
+                auto const a1 = makeAssignment("ra-1", projA, "q-1", 3, "AUTHORIZED");
+                store.SaveResearchAssignment(a1);
+
+                auto const loaded = store.GetResearchAssignment("ra-1");
+                EXPECT(loaded.has_value());
+                EXPECT(loaded->assignmentId == "ra-1");
+                EXPECT(loaded->projectId == projA);
+                EXPECT(loaded->questionId == "q-1");
+                EXPECT(loaded->questionEn == "Which files implement the feature?");
+                EXPECT(loaded->approvedEpoch == 3);
+                EXPECT(loaded->contextDigest == "ctx-digest");
+                EXPECT(loaded->authorizedScopeDigest == "scope-digest");
+                EXPECT(loaded->researchScope == "repository read-only");
+                EXPECT(loaded->evidenceRequirements == "cite every claim");
+                EXPECT(loaded->budgetRequirements == "three CLI invocations");
+                EXPECT(loaded->state == "AUTHORIZED");
+                EXPECT(loaded->authorizationCommandId == "cmd-1");
+                EXPECT(loaded->policyRuleId == "rule-1");
+                EXPECT(loaded->createdAtUtc == "2026-01-01T00:00:00.000Z");
+
+                // A re-save of the same identity updates the mutable fields.
+                auto updated = a1;
+                updated.state = "CONSUMED";
+                updated.updatedAtUtc = "2026-01-02T00:00:00.000Z";
+                store.SaveResearchAssignment(updated);
+                EXPECT(store.GetResearchAssignment("ra-1")->state == "CONSUMED");
+
+                // Changing an immutable identity field is refused.
+                auto changed = updated;
+                changed.authorizedScopeDigest = "other-scope";
+                bool refused = false;
+                try { store.SaveResearchAssignment(changed); }
+                catch (std::exception const&) { refused = true; }
+                EXPECT(refused);
+                EXPECT(store.GetResearchAssignment("ra-1")->authorizedScopeDigest == "scope-digest");
+
+                // A second assignment for the same project/question/epoch is refused by the unique identity.
+                refused = false;
+                try { store.SaveResearchAssignment(makeAssignment("ra-dup", projA, "q-1", 3, "AUTHORIZED")); }
+                catch (std::exception const&) { refused = true; }
+                EXPECT(refused);
+                EXPECT(!store.GetResearchAssignment("ra-dup").has_value());
+
+                // Listing is project-scoped.
+                store.SaveResearchAssignment(makeAssignment("ra-2", projB, "q-2", 1, "AUTHORIZED"));
+                auto const listA = store.ListResearchAssignments(projA);
+                EXPECT(listA.size() == 1);
+                EXPECT(listA[0].assignmentId == "ra-1");
+                auto const listB = store.ListResearchAssignments(projB);
+                EXPECT(listB.size() == 1);
+                EXPECT(listB[0].assignmentId == "ra-2");
+
+                // Every allowed state transition succeeds; an unknown state is refused.
+                EXPECT(store.SetResearchAssignmentState("ra-1", "REVOKED", "2026-01-03T00:00:00.000Z"));
+                EXPECT(store.GetResearchAssignment("ra-1")->state == "REVOKED");
+                EXPECT(store.SetResearchAssignmentState("ra-1", "STALE", "2026-01-04T00:00:00.000Z"));
+                EXPECT(store.GetResearchAssignment("ra-1")->state == "STALE");
+                EXPECT(store.SetResearchAssignmentState("ra-1", "AUTHORIZED", "2026-01-05T00:00:00.000Z"));
+                EXPECT(store.SetResearchAssignmentState("ra-1", "CONSUMED", "2026-01-06T00:00:00.000Z"));
+                EXPECT(store.GetResearchAssignment("ra-1")->state == "CONSUMED");
+                refused = false;
+                try { store.SetResearchAssignmentState("ra-1", "BOGUS", "2026-01-07T00:00:00.000Z"); }
+                catch (std::exception const&) { refused = true; }
+                EXPECT(refused);
+                EXPECT(store.GetResearchAssignment("ra-1")->state == "CONSUMED");
+                EXPECT(!store.SetResearchAssignmentState("missing", "CONSUMED", "2026-01-07T00:00:00.000Z"));
+            }
+
+            // v7 -> v8 migration by reconstructing the real v7 shape: drop only the
+            // table v8 adds and reset user_version, then reopen.
+            {
+                auto const v7Db = folder / "case137_v7_to_v8.db";
+                {
+                    mayasaba::Storage seed(v7Db);
+                    seed.BindProject("proj-v7", "V7 Project", "C:/Projects/V7");
+                    seed.SaveDraft("proj-v7", "preserved v7 draft");
+                }
+                {
+                    sqlite3* raw = nullptr;
+                    EXPECT(sqlite3_open16(v7Db.wstring().c_str(), &raw) == SQLITE_OK);
+                    EXPECT(sqlite3_exec(raw, "DROP TABLE research_assignments; PRAGMA user_version=7;",
+                                        nullptr, nullptr, nullptr) == SQLITE_OK);
+                    sqlite3_close(raw);
+                }
+                {
+                    mayasaba::Storage migrated(v7Db);
+                    EXPECT(mayasaba::Storage::SchemaVersion() == 8);
+                    EXPECT(migrated.SchemaVersion() == 8);
+                    auto const p = migrated.Project("proj-v7");
+                    EXPECT(p.has_value());
+                    EXPECT(p->draft == "preserved v7 draft");
+                    EXPECT(migrated.ListResearchAssignments("proj-v7").empty());
+
+                    // The migrated store accepts the new owner record.
+                    auto r = makeAssignment("ra-migrated", "proj-v7", "q-migrated", 2, "AUTHORIZED");
+                    migrated.SaveResearchAssignment(r);
+                    EXPECT(migrated.GetResearchAssignment("ra-migrated").has_value());
+                }
+                {
+                    sqlite3* raw = nullptr;
+                    EXPECT(sqlite3_open16(v7Db.wstring().c_str(), &raw) == SQLITE_OK);
+                    sqlite3_stmt* st = nullptr;
+                    EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
+                    EXPECT(sqlite3_step(st) == SQLITE_ROW);
+                    EXPECT(sqlite3_column_int(st, 0) == 8);
+                    sqlite3_finalize(st);
+                    sqlite3_stmt* qt = nullptr;
+                    EXPECT(sqlite3_prepare_v2(raw,
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='research_assignments';",
+                        -1, &qt, nullptr) == SQLITE_OK);
+                    EXPECT(sqlite3_step(qt) == SQLITE_ROW);
+                    sqlite3_finalize(qt);
+                    sqlite3_close(raw);
+                }
+                EXPECT(fs::exists(v7Db.wstring() + L".pre_migration.bak"));
+            }
+
+            // A store newer than this application is still refused.
+            {
+                auto const v9Db = folder / "case137_v9_refused.db";
+                { mayasaba::Storage seed(v9Db); }
+                {
+                    sqlite3* raw = nullptr;
+                    EXPECT(sqlite3_open16(v9Db.wstring().c_str(), &raw) == SQLITE_OK);
+                    EXPECT(sqlite3_exec(raw, "PRAGMA user_version=9;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                    sqlite3_close(raw);
+                }
+                bool refused = false;
+                try { mayasaba::Storage newer(v9Db); }
+                catch (std::exception const&) { refused = true; }
+                EXPECT(refused);
+            }
             CASES_END();
         }
         }

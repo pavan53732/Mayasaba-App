@@ -3682,7 +3682,7 @@ namespace mayasaba
                 Statement version(db_, "PRAGMA user_version;");
                 Check(sqlite3_step(version.value), db_);
                 schemaVersion = sqlite3_column_int(version.value, 0);
-                if (schemaVersion > 7) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
+                if (schemaVersion > 8) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
             }
             Exec("PRAGMA foreign_keys=ON;");
             Exec("PRAGMA journal_mode=WAL;");
@@ -3725,7 +3725,7 @@ namespace mayasaba
 
             // If migration is needed, perform consistent verified pre-migration online backup first
             std::wstring backupPathForManifest;
-            if (hasProjectsTable && schemaVersion < 7)
+            if (hasProjectsTable && schemaVersion < 8)
             {
                 auto backupPath = file.wstring() + L".pre_migration.bak";
                 if (std::filesystem::exists(backupPath)) backupPath += L".v2." + Utf8ToWide(NewUuid());
@@ -4939,7 +4939,33 @@ namespace mayasaba
                  "PRIMARY KEY(finding_id, ordinal));");
             Exec("CREATE INDEX IF NOT EXISTS research_finding_sources_project ON research_finding_sources(project_id, finding_id);");
 
-            Exec("PRAGMA user_version=7;");
+            // ------------------------------------------------------------------
+            // Schema v8: durable research assignment owner record.
+            //
+            // Additive to the v7 shape: a v7 store migrates by creating this
+            // table, and the unique identity prevents two assignments for the
+            // same question at the same approved epoch within one project.
+            // ------------------------------------------------------------------
+            Exec("CREATE TABLE IF NOT EXISTS research_assignments("
+                 "assignment_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL REFERENCES projects(id),"
+                 "question_id TEXT NOT NULL,"
+                 "question_en TEXT NOT NULL DEFAULT '',"
+                 "approved_epoch INTEGER NOT NULL DEFAULT 0,"
+                 "context_digest TEXT NOT NULL DEFAULT '',"
+                 "authorized_scope_digest TEXT NOT NULL DEFAULT '',"
+                 "research_scope TEXT NOT NULL DEFAULT '',"
+                 "evidence_requirements TEXT NOT NULL DEFAULT '',"
+                 "budget_requirements TEXT NOT NULL DEFAULT '',"
+                 "state TEXT NOT NULL,"
+                 "authorization_command_id TEXT NOT NULL DEFAULT '',"
+                 "policy_rule_id TEXT NOT NULL DEFAULT '',"
+                 "created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "UNIQUE(project_id, question_id, approved_epoch));");
+            Exec("CREATE INDEX IF NOT EXISTS research_assignments_project_state ON research_assignments(project_id, state);");
+
+            Exec("PRAGMA user_version=8;");
             Exec("COMMIT;");
             if (!backupPathForManifest.empty())
             {
@@ -12709,6 +12735,37 @@ namespace mayasaba
                     throw std::runtime_error("A source citation line range ends before it starts");
             }
         }
+
+        // The four states a research assignment may record. This is a field on
+        // the assignment record, not a separate authoritative state machine.
+        void ValidateResearchAssignmentState(std::string const& state)
+        {
+            if (state == "AUTHORIZED" || state == "CONSUMED" || state == "REVOKED" || state == "STALE") return;
+            throw std::runtime_error(
+                "Research assignment state '" + state +
+                "' is not one of AUTHORIZED, CONSUMED, REVOKED or STALE; nothing was recorded");
+        }
+
+        void ValidateResearchAssignment(ResearchAssignmentStorageRecord const& a)
+        {
+            if (a.assignmentId.empty() || a.projectId.empty() || a.questionId.empty() || a.state.empty())
+                throw std::runtime_error(
+                    "Invalid ResearchAssignmentStorageRecord: assignmentId, projectId, questionId and state are required");
+            RequireBoundedResearchField(a.assignmentId, kMaxResearchIdBytes, "assignmentId");
+            RequireBoundedResearchField(a.projectId, kMaxResearchIdBytes, "projectId");
+            RequireBoundedResearchField(a.questionId, kMaxResearchIdBytes, "questionId");
+            RequireBoundedResearchField(a.questionEn, kMaxResearchQuestionBytes, "questionEn");
+            RequireBoundedResearchField(a.contextDigest, kMaxResearchDigestBytes, "contextDigest");
+            RequireBoundedResearchField(a.authorizedScopeDigest, kMaxResearchDigestBytes, "authorizedScopeDigest");
+            RequireBoundedResearchField(a.researchScope, kMaxResearchClaimBytes, "researchScope");
+            RequireBoundedResearchField(a.evidenceRequirements, kMaxResearchClaimBytes, "evidenceRequirements");
+            RequireBoundedResearchField(a.budgetRequirements, kMaxResearchClaimBytes, "budgetRequirements");
+            RequireBoundedResearchField(a.authorizationCommandId, kMaxResearchIdBytes, "authorizationCommandId");
+            RequireBoundedResearchField(a.policyRuleId, kMaxResearchIdBytes, "policyRuleId");
+            RequireBoundedResearchField(a.createdAtUtc, kMaxResearchTimestampBytes, "createdAtUtc");
+            RequireBoundedResearchField(a.updatedAtUtc, kMaxResearchTimestampBytes, "updatedAtUtc");
+            ValidateResearchAssignmentState(a.state);
+        }
     }
 
     void Storage::SaveResearchSession(ResearchSessionStorageRecord const& s)
@@ -13010,6 +13067,174 @@ namespace mayasaba
         Check(rc, db_);
         AttachResearchSources_locked(out, projectId);
         return out;
+    }
+
+    // ----------------------------------------------------------------------
+    // Schema v8: research assignment owner record
+    // ----------------------------------------------------------------------
+
+    namespace
+    {
+        ResearchAssignmentStorageRecord ReadResearchAssignmentRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            ResearchAssignmentStorageRecord r;
+            r.assignmentId = col(0);
+            r.projectId = col(1);
+            r.questionId = col(2);
+            r.questionEn = col(3);
+            r.approvedEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(s, 4));
+            r.contextDigest = col(5);
+            r.authorizedScopeDigest = col(6);
+            r.researchScope = col(7);
+            r.evidenceRequirements = col(8);
+            r.budgetRequirements = col(9);
+            r.state = col(10);
+            r.authorizationCommandId = col(11);
+            r.policyRuleId = col(12);
+            r.createdAtUtc = col(13);
+            r.updatedAtUtc = col(14);
+            return r;
+        }
+
+        char const* const kResearchAssignmentColumns =
+            "assignment_id, project_id, question_id, question_en, approved_epoch, context_digest, "
+            "authorized_scope_digest, research_scope, evidence_requirements, budget_requirements, state, "
+            "authorization_command_id, policy_rule_id, created_at_utc, updated_at_utc";
+    }
+
+    void Storage::SaveResearchAssignment(ResearchAssignmentStorageRecord const& record)
+    {
+        ValidateResearchAssignment(record);
+        std::lock_guard lock(mutex_);
+        // Admission before any statement is prepared (AGENTS.md §11).
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            // Identity is immutable once recorded: a re-save may update the
+            // state and descriptive fields, never the authorization identity.
+            {
+                Statement existing(db_,
+                    "SELECT project_id, question_id, question_en, approved_epoch, context_digest, "
+                    "authorized_scope_digest, research_scope FROM research_assignments WHERE assignment_id=?1;");
+                Bind(existing.value, 1, record.assignmentId);
+                int const rc = sqlite3_step(existing.value);
+                if (rc == SQLITE_ROW)
+                {
+                    bool const sameIdentity =
+                        Text(existing.value, 0) == record.projectId &&
+                        Text(existing.value, 1) == record.questionId &&
+                        Text(existing.value, 2) == record.questionEn &&
+                        static_cast<std::uint64_t>(sqlite3_column_int64(existing.value, 3)) == record.approvedEpoch &&
+                        Text(existing.value, 4) == record.contextDigest &&
+                        Text(existing.value, 5) == record.authorizedScopeDigest &&
+                        Text(existing.value, 6) == record.researchScope;
+                    if (!sameIdentity)
+                        throw std::runtime_error(
+                            "A research assignment with id '" + record.assignmentId +
+                            "' already exists with a different project, question, epoch, digest or scope identity; "
+                            "nothing was recorded.");
+                }
+                else Check(rc, db_);
+            }
+            Statement q(db_,
+                "INSERT INTO research_assignments(assignment_id, project_id, question_id, question_en, "
+                "approved_epoch, context_digest, authorized_scope_digest, research_scope, evidence_requirements, "
+                "budget_requirements, state, authorization_command_id, policy_rule_id, created_at_utc, updated_at_utc) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,"
+                "CASE WHEN ?14='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?14 END,"
+                "CASE WHEN ?15='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?15 END) "
+                "ON CONFLICT(assignment_id) DO UPDATE SET "
+                "evidence_requirements=excluded.evidence_requirements, "
+                "budget_requirements=excluded.budget_requirements, state=excluded.state, "
+                "authorization_command_id=excluded.authorization_command_id, "
+                "policy_rule_id=excluded.policy_rule_id, updated_at_utc=excluded.updated_at_utc;");
+            Bind(q.value, 1, record.assignmentId);
+            Bind(q.value, 2, record.projectId);
+            Bind(q.value, 3, record.questionId);
+            Bind(q.value, 4, record.questionEn);
+            sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(record.approvedEpoch));
+            Bind(q.value, 6, record.contextDigest);
+            Bind(q.value, 7, record.authorizedScopeDigest);
+            Bind(q.value, 8, record.researchScope);
+            Bind(q.value, 9, record.evidenceRequirements);
+            Bind(q.value, 10, record.budgetRequirements);
+            Bind(q.value, 11, record.state);
+            Bind(q.value, 12, record.authorizationCommandId);
+            Bind(q.value, 13, record.policyRuleId);
+            Bind(q.value, 14, record.createdAtUtc);
+            Bind(q.value, 15, record.updatedAtUtc);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::optional<ResearchAssignmentStorageRecord> Storage::GetResearchAssignment(std::string const& assignmentId)
+    {
+        std::lock_guard lock(mutex_);
+        std::string const sql = std::string("SELECT ") + kResearchAssignmentColumns +
+                                " FROM research_assignments WHERE assignment_id=?1;";
+        Statement q(db_, sql.c_str());
+        Bind(q.value, 1, assignmentId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadResearchAssignmentRow(q.value);
+    }
+
+    std::vector<ResearchAssignmentStorageRecord> Storage::ListResearchAssignments(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ResearchAssignmentStorageRecord> out;
+        std::string const sql = std::string("SELECT ") + kResearchAssignmentColumns +
+                                " FROM research_assignments WHERE project_id=?1 "
+                                "ORDER BY created_at_utc ASC, assignment_id ASC;";
+        Statement q(db_, sql.c_str());
+        Bind(q.value, 1, projectId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadResearchAssignmentRow(q.value));
+        Check(rc, db_);
+        return out;
+    }
+
+    bool Storage::SetResearchAssignmentState(std::string const& assignmentId, std::string const& state,
+                                             std::string const& updatedAtUtc)
+    {
+        // Validate the state before any store work: an unknown value is refused.
+        ValidateResearchAssignmentState(state);
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "UPDATE research_assignments SET state=?1, "
+                "updated_at_utc=CASE WHEN ?2='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?2 END "
+                "WHERE assignment_id=?3;");
+            Bind(q.value, 1, state);
+            Bind(q.value, 2, updatedAtUtc);
+            Bind(q.value, 3, assignmentId);
+            Check(sqlite3_step(q.value), db_);
+            bool const found = sqlite3_changes(db_) > 0;
+            Exec("COMMIT;");
+            return found;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
     }
 
     // ----------------------------------------------------------------------
