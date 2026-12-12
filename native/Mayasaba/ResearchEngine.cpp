@@ -294,6 +294,16 @@ namespace mayasaba::research
         if (request.projectId.empty()) return refuse("The research request has no project identity.");
         if (request.questionId.empty()) return refuse("The research request has no question identity.");
         if (request.questionEn.empty()) return refuse("The research request has no English question.");
+        // The frozen question is a deliverable the CLIs will work from and the
+        // session will store, so it passes the same English-only gate as a
+        // finding's CLAIM and titles. No second word list is introduced.
+        {
+            std::string questionGateDiagnostic;
+            if (!EnglishGate(request.questionEn, questionGateDiagnostic))
+                return refuse(questionGateDiagnostic.empty()
+                                  ? "The research question is not English-only prose."
+                                  : questionGateDiagnostic);
+        }
         if (request.authorizedScopeDigest.empty())
             return refuse("The research request has no authorized scope digest.");
         if (!request.researchAuthorized)

@@ -675,10 +675,11 @@
                                                         Click="OnShowRecoveryInspector"
                                                         AutomationProperties.AutomationId="RecoveryInspectorMenuItem"
                                                         AutomationProperties.Name="Open recovery inspector"/>
-                                        <!-- Research viewer (UXE-08) opens a temporary read-only
+                                        <!-- Research viewer (UXE-08) opens a temporary
                                              sheet over Chat listing recorded research sessions,
                                              findings and attributed sources grouped by question.
-                                             It runs no research and opens no network path; it is
+                                             Its request entry asks the controller to conduct one
+                                             explicit run; UI code opens no network path. It is
                                              not a route, a page or a fourth screen. -->
                                         <MenuFlyoutItem Text="Research findings"
                                                         Click="OnShowResearchViewer"
@@ -1548,15 +1549,17 @@
                 </Grid>
             </Border>
 
-            <!-- Research viewer (UXE-08). A temporary dismissible read-only sheet over
-                 the conversation, reached from the Chat header's more-actions menu and
+            <!-- Research viewer (UXE-08). A temporary dismissible sheet over the
+                 conversation, reached from the Chat header's more-actions menu and
                  closed with Escape or its own Close button. It arranges recorded research
-                 sessions, findings and attributed sources for the bound project; it runs
-                 no research, opens no network or browsing path, and is not a page, a route
-                 or a fourth screen.
+                 sessions, findings and attributed sources for the bound project. Its
+                 request entry asks the controller to conduct one explicit research run;
+                 UI code opens no network or browsing path of its own. It is not a page,
+                 a route or a fourth screen.
                  The sheet's grid has exactly one star row: the question-group list. On a
-                 short window the header, status and summary keep their content height and
-                 the list shrinks and scrolls, so no control is pushed out of reach. -->
+                 short window the header, request entry, status and summary keep their
+                 content height and the list shrinks and scrolls, so no control is pushed
+                 out of reach. -->
             <Border x:Name="ResearchViewerPanel" Grid.Row="1"
                     VerticalAlignment="Stretch" HorizontalAlignment="Center"
                     MaxWidth="900" Margin="18,10,18,10"
@@ -1568,6 +1571,7 @@
                     AutomationProperties.Name="Research findings">
                 <Grid RowSpacing="10">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
@@ -1603,7 +1607,26 @@
                                Foreground="{ThemeResource MayasabaMutedBrush}"
                                AutomationProperties.AutomationId="ResearchViewerSummaryText"
                                AutomationProperties.Name="Research findings summary"/>
-                    <ScrollViewer x:Name="ResearchViewerScroller" Grid.Row="3"
+                    <!-- The request entry: one question and one explicit run. The
+                         handler refuses an empty question and reports why nothing
+                         ran; no CLI is launched from XAML or from UI code. -->
+                    <Grid Grid.Row="3" ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="ResearchQuestionBox" MaxLength="2000"
+                                 AcceptsReturn="False" VerticalAlignment="Center"
+                                 PlaceholderText="Ask a research question"
+                                 AutomationProperties.AutomationId="ResearchQuestionBox"
+                                 AutomationProperties.Name="Research question"/>
+                        <Button x:Name="RunResearchButton" Grid.Column="1" Content="Run research"
+                                Padding="12,6" VerticalAlignment="Stretch"
+                                CornerRadius="{StaticResource MayasabaRadiusControl}"
+                                AutomationProperties.AutomationId="RunResearchButton"
+                                AutomationProperties.Name="Run research on this question"/>
+                    </Grid>
+                    <ScrollViewer x:Name="ResearchViewerScroller" Grid.Row="4"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled"
                                   AutomationProperties.AutomationId="ResearchViewerScroller"

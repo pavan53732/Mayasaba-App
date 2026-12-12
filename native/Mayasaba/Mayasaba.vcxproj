@@ -148,6 +148,7 @@
     <ClInclude Include="PlanSyncService.h" />
     <ClInclude Include="RequirementDecisionService.h" />
     <ClInclude Include="ResearchEngine.h" />
+    <ClInclude Include="ResearchCliDispatcher.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
@@ -191,6 +192,7 @@
     <ClCompile Include="PlanSyncService.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="RequirementDecisionService.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="ResearchEngine.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="ResearchCliDispatcher.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

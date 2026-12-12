@@ -10,6 +10,7 @@
 // no fetch, so no citation is ever marked verified.
 
 #include "../Mayasaba/ResearchEngine.h"
+#include "../Mayasaba/ResearchCliDispatcher.h"
 #include "../Mayasaba/ResearchViewerProjection.h"
 #include "../Mayasaba/Storage.h"
 
@@ -397,6 +398,120 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // 4c. A non-English question is refused before anything is written.
+    //
+    // The dispatcher would answer with valid English blocks, so a run that was
+    // not refused would persist a session and three findings; the assertions
+    // that nothing is stored and no CLI was called discriminate the gate.
+    // ------------------------------------------------------------------
+    void NonEnglishQuestionRefused()
+    {
+        auto const folder = FreshFolder("research-engine-non-english-question");
+        std::string const nonEnglish = "La respuesta esta en el documento.";
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            FakeDispatcher fake;
+            for (char const* key : kResearchCliKeys)
+                fake.outputs[key] = Block("The answer is in the document.", {});
+
+            ResearchRequest request = Request("session-non-english-question");
+            request.questionEn = nonEnglish;
+            auto const outcome = ConductResearch(store, fake.Fn(), request);
+            Expect(!outcome.ok, "a non-English question does not report ok");
+            Expect(!outcome.errorEn.empty(), "the refusal states a reason");
+            Expect(outcome.state.empty(), "a refusal records no session state");
+            Expect(fake.calls.empty(), "no CLI is dispatched for a non-English question");
+            Expect(store.LoadResearchSessions(kProject).empty(),
+                   "no research session is recorded for a non-English question");
+            Expect(store.LoadResearchFindings(kProject).empty(),
+                   "no research finding is recorded for a non-English question");
+        }
+        // The question text must not appear anywhere in the durable store.
+        std::string const bytes = ReadAllBytes(folder / "research.db");
+        Expect(!bytes.empty(), "the store file was read");
+        Expect(bytes.find(nonEnglish) == std::string::npos,
+               "the non-English question never appears in the store");
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 4d. The production dispatcher with no detections: every canonical key is
+    // unavailable and an unknown key is refused. No CLI is launched.
+    // ------------------------------------------------------------------
+    void DispatcherUnavailableWithoutDetection()
+    {
+        ResearchCliTargets targets;
+        targets.projectRoot = L"C:/Projects/Research";
+        targets.executionDirectory = L"C:/Projects/Research";
+        targets.projectId = kProject;
+
+        auto const dispatch = MakeCliResearchDispatcher(targets);
+        for (char const* key : kResearchCliKeys)
+        {
+            auto const result = dispatch(key, "A test prompt.");
+            Expect(!result.ok, std::string(key) + ": no turn is reported without a detection");
+            Expect(result.unavailable, std::string(key) + ": a missing detection is unavailable");
+            Expect(!result.errorEn.empty(), std::string(key) + ": the unavailability states a reason");
+            Expect(result.output.empty(), std::string(key) + ": no output is fabricated");
+        }
+
+        auto const unknown = dispatch("not-a-cli", "A test prompt.");
+        Expect(!unknown.ok, "an unknown CLI key does not report ok");
+        Expect(!unknown.unavailable, "an unknown CLI key is a refusal, not an unavailable CLI");
+        Expect(!unknown.errorEn.empty(), "an unknown CLI key states a reason");
+        Expect(unknown.output.empty(), "an unknown CLI key fabricates no output");
+    }
+
+    // ------------------------------------------------------------------
+    // 4e. The production dispatcher's readiness projection: a non-READY or
+    // unpinned detection is unavailable and never launches. No CLI is launched.
+    // ------------------------------------------------------------------
+    void DispatcherReadinessProjection()
+    {
+        ResearchCliTargets targets;
+        targets.projectRoot = L"C:/Projects/Research";
+        targets.executionDirectory = L"C:/Projects/Research";
+        targets.projectId = kProject;
+
+        targets.detections[0] = mayasaba::gateway::Detection{};
+        targets.detections[0]->cli = mayasaba::gateway::Cli::Hermes;
+        targets.detections[0]->readiness = mayasaba::gateway::Readiness::Missing;
+        targets.detections[0]->reason = L"The hermes executable was not found on PATH.";
+
+        targets.detections[1] = mayasaba::gateway::Detection{};
+        targets.detections[1]->cli = mayasaba::gateway::Cli::KiloCode;
+        targets.detections[1]->readiness = mayasaba::gateway::Readiness::Ready;
+        // READY with no pinned identity: still unresolved, so still unavailable.
+
+        targets.detections[2] = mayasaba::gateway::Detection{};
+        targets.detections[2]->cli = mayasaba::gateway::Cli::ClaudeCode;
+        targets.detections[2]->readiness = mayasaba::gateway::Readiness::Checking;
+        // No reason supplied: the readiness text alone must still be reported.
+
+        auto const dispatch = MakeCliResearchDispatcher(targets);
+
+        auto const missing = dispatch("hermes", "A test prompt.");
+        Expect(!missing.ok && missing.unavailable, "a MISSING CLI is unavailable");
+        Expect(missing.errorEn.find("MISSING") != std::string::npos,
+               "the observed readiness is named");
+        Expect(missing.errorEn.find("not found on PATH") != std::string::npos,
+               "the detection's own reason is carried");
+        Expect(missing.output.empty(), "no output is fabricated for a MISSING CLI");
+
+        auto const unpinned = dispatch("kilo-code", "A test prompt.");
+        Expect(!unpinned.ok && unpinned.unavailable, "a READY CLI without a pinned identity is unavailable");
+        Expect(unpinned.errorEn.find("pinned") != std::string::npos, "the missing pin is named");
+
+        auto const checking = dispatch("claude-code", "A test prompt.");
+        Expect(!checking.ok && checking.unavailable, "a CHECKING CLI is unavailable");
+        Expect(checking.errorEn.find("CHECKING") != std::string::npos,
+               "an unset reason still reports the observed readiness");
+    }
+
+    // ------------------------------------------------------------------
     // 3a. Prompt isolation: each CLI gets the question and no peer output.
     // ------------------------------------------------------------------
     void PromptIsolation()
@@ -540,6 +655,9 @@ int main()
     Run("3 all unavailable", &AllUnavailable);
     Run("4 rejections", &Rejections);
     Run("4b non-English never stored", &NonEnglishNeverStored);
+    Run("4c non-English question refused", &NonEnglishQuestionRefused);
+    Run("4d dispatcher unavailable without detections", &DispatcherUnavailableWithoutDetection);
+    Run("4e dispatcher readiness projection", &DispatcherReadinessProjection);
     Run("3a prompt isolation", &PromptIsolation);
     Run("5 unauthorized refusal", &UnauthorizedRefused);
     Run("6 round-trip and projection", &RoundTripProjection);

@@ -176,10 +176,11 @@ namespace winrt::Mayasaba::implementation
         // there, and paints only on the UI thread. A generation counter discards a
         // superseded completion.
         winrt::fire_and_forget LoadRecoveryInspectorAsync(std::string projectId, uint64_t gen);
-        // Research viewer (UXE-08). A temporary read-only sheet over Chat reached
-        // from the header's more-actions menu. It arranges recorded research
-        // sessions, findings and attributed sources; it runs no research and
-        // opens no network path.
+        // Research viewer (UXE-08). A temporary sheet over Chat reached from the
+        // header's more-actions menu. It arranges recorded research sessions,
+        // findings and attributed sources, and its request entry asks the
+        // controller to conduct one explicit research run; UI code opens no
+        // network path of its own.
         void OnShowResearchViewer(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnCloseResearchViewer(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         // Shared close path for the Close button and Escape.

@@ -133,10 +133,13 @@ namespace mayasaba::research
     ResearchParseResult ParseResearchOutput(std::string_view cliKey, std::string const& output);
 
     // Conducts one assignment. Refuses before writing anything when a required
-    // request identity is empty, research is not authorized, or no dispatcher
-    // is available (ok=false, errorEn says which). Otherwise it saves the
-    // session as PLANNED then RUNNING, dispatches each CLI once with its own
-    // prompt, saves every parsed finding, and saves the final session state:
+    // request identity is empty, the question fails the product's English-only
+    // gate (mayasaba::validation::ValidationRepairEngine::CheckEnglishProseOnly,
+    // the same gate a finding's CLAIM and titles pass), research is not
+    // authorized, or no dispatcher is available (ok=false, errorEn says which).
+    // Otherwise it saves the session as PLANNED then RUNNING, dispatches each
+    // CLI once with its own prompt, saves every parsed finding, and saves the
+    // final session state:
     // COMPLETE (three findings), PARTIAL (at least one) or BLOCKED (none).
     // ok is true only for COMPLETE or PARTIAL; a BLOCKED run is still recorded
     // truthfully with its per-CLI reasons in failureReasonsEn. A silent or

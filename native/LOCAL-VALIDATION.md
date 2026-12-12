@@ -8030,3 +8030,31 @@ The eight groups cover: a complete run with per-CLI attribution, duplicate-sourc
 - No UI entry point and no `ResearchAssignment` owner record yet; the engine has no product caller.
 - No per-CLI native web-tool capability observation; the dispatcher is where that would be decided, and in tests it is a fake.
 - Live research remains blocked for the same measured reason as live CLI turns: no admitted web tools, and the installed CLIs cannot initialize under the required confinement. All findings in this slice come from a fake dispatcher, never from a CLI or the web.
+## 51. Research request entry and production CLI dispatcher (2026-12-12)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `52B7B0DB4CB9CDCCC67411A9F533A313625C35D154E0552F6F8AD79C55AD48EF`
+- `MainWindow.xbf` SHA-256 `C4F85672757D5CDCAF010EB6E722C98574B7EC3F1357F195C1253D7CCD72D390`
+
+### 51.1 Implemented
+
+- `ResearchCliDispatcher.h/.cpp` (`mayasaba::research`): the production dispatcher over the Chat header's gateway detections. An absent, unpinned or non-`READY` CLI is reported `unavailable` with the observed readiness and reason; a ready pinned CLI is invoked through `adapters::InvokeHeadlessTurn` with the pinned canonical path and SHA-256, `ChatReadOnly`, no workspace write, and the bounded per-invocation budget. It opens no network path itself: the CLI's own configured tools would run inside the CLI process.
+- `ResearchEngine`: `ConductResearch` now also refuses a question that fails the product's English-only gate, before any write.
+- Research request entry in the Research findings sheet (`ResearchQuestionBox`, `RunResearchButton`): an explicit user action that builds the request (scope digest = SHA-256 of the JCS form of project id, question and approved epoch), runs the engine on the **orchestrator lane** (not the serial store lane, so three bounded CLI invocations cannot block UI store queries), and applies the outcome only after proving the window, bound project and sheet generation are unchanged. The explicit button press is the run's authorization; the durable Work-request `ResearchAssignment` owner record is still an open item and is stated as such in the code.
+- The stale "runs no research" comments in `MainWindow.xaml` and `MainWindow.xaml.h` were corrected.
+
+### 51.2 Executed results
+
+| Suite | Result |
+|---|---|
+| `research_engine_tests.exe` | exit 0: `PASS: 11 groups executed, 156 checks, 0 failure(s)` (adds the non-English question refusal, the dispatcher's unavailable path and its readiness projection) |
+| `Mayasaba.vcxproj` Release x64 v145 | build exit 0 |
+| `test_accessibility_native.py` | exit 0: 18 PASS, 2 INCONCLUSIVE (`C6`/`C7` environment limits), 0 FAIL; `C13` additionally proves the question box and Run button are reachable, that an empty question yields the exact English refusal with no run started and the button re-enabled, and that Escape still closes the sheet |
+| `test_full_ui_acceptance.py` | exit 0: 20 PASS, 3 INCONCLUSIVE (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed), 0 FAIL, 0 NOT_RUN |
+
+### 51.3 Remaining limitations
+
+- No `ResearchAssignment` owner record: authorization is the explicit user action plus the recorded scope digest for this slice.
+- Capability observation is at dispatch (readiness and pin), not a probe of each CLI's native web-search/extract toolset.
+- Live research remains blocked: no admitted web tools, and the installed CLIs cannot initialize under the required confinement. No real CLI or web source produced any finding in these runs.

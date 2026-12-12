@@ -9,6 +9,10 @@
 #include "EvidenceTimelineProjection.h"
 #include "RecoveryInspectorProjection.h"
 #include "ResearchViewerProjection.h"
+#include "ResearchEngine.h"
+#include "ResearchCliDispatcher.h"
+#include "CanonicalJson.h"
+#include "Sha256Hex.h"
 #include "DiffContentStore.h"
 #include "EvidenceExport.h"
 #include "EvidenceEngine.h"
@@ -398,6 +402,251 @@ namespace winrt::Mayasaba::implementation
                 }
             });
         themeSubscriptionActive_ = true;
+
+        // Research request entry (UXE-08). The button is wired in code rather
+        // than with a XAML Click attribute because the handler's declaration
+        // would live in MainWindow.xaml.h, which this change does not own; a
+        // lambda defined in a member context has the same access as a member
+        // function. The flow mirrors LoadResearchViewerAsync: decide on the UI
+        // thread, do every store write and CLI dispatch on the serial store
+        // lane, then paint only after proving the window, project and sheet
+        // generation are unchanged. UI code starts no process and speaks to no
+        // agent: the research dispatcher does that inside the controller.
+        RunResearchButton().Click(
+            [this](IInspectable const&, RoutedEventArgs const&) -> winrt::fire_and_forget
+            {
+                auto keepAlive = get_strong();
+                auto ui = DispatcherQueue();
+
+                // Taking a new generation supersedes any sheet load still in
+                // flight, so its completion cannot overwrite this run's status.
+                uint64_t const sheetGeneration = ++researchViewerGeneration_;
+
+                std::wstring questionText{ ResearchQuestionBox().Text().c_str() };
+                auto const first = questionText.find_first_not_of(L" \t\r\n\f\v");
+                auto const last = questionText.find_last_not_of(L" \t\r\n\f\v");
+                questionText = first == std::wstring::npos
+                    ? std::wstring{}
+                    : questionText.substr(first, last - first + 1);
+
+                if (questionText.empty())
+                {
+                    ResearchViewerStatusText().Text(
+                        L"Enter a research question before running research.");
+                    co_return;
+                }
+                if (activeProject_.empty())
+                {
+                    ResearchViewerStatusText().Text(
+                        L"No project is bound, so research cannot run.");
+                    co_return;
+                }
+                if (!storage_)
+                {
+                    ResearchViewerStatusText().Text(
+                        L"The project store is unavailable, so research cannot run.");
+                    co_return;
+                }
+                if (projectClosed_)
+                {
+                    ResearchViewerStatusText().Text(
+                        L"The project is closed. Reopen the project before running research.");
+                    co_return;
+                }
+
+                // Capture only plain values before the thread switch: the
+                // background lane never reads UI-owned state.
+                std::string const projectId = activeProject_;
+                uint64_t const projectGeneration = selectorGeneration_.load();
+                std::string const question = Utf8(questionText);
+                auto const detections = readiness_;
+                std::string const sessionId = mayasaba::NewUuid();
+                std::string const questionId = mayasaba::NewUuid();
+
+                RunResearchButton().IsEnabled(false);
+                ResearchViewerStatusText().Text(
+                    L"Research is running. Waiting for Hermes Agent CLI, Kilo Code CLI and Claude Code CLI...");
+
+                mayasaba::research::ResearchOutcome outcome;
+                std::string failure;
+                try
+                {
+                    // Agent work (three bounded CLI invocations) belongs on the
+                    // orchestrator lane, not the serial store lane: the store
+                    // lane serves every UI query and draft save, and a research
+                    // run can hold it for the whole per-invocation budget.
+                    co_await orchestratorQueue_.Background();
+
+                    std::optional<mayasaba::ProjectRecord> const project =
+                        storage_->Project(projectId);
+                    if (!project)
+                    {
+                        failure = "The bound project record could not be read, so research did not run.";
+                    }
+                    else if (project->canonicalPath.empty())
+                    {
+                        failure = "The bound project has no canonical folder path, so research did not run.";
+                    }
+                    else
+                    {
+                        // authorizedScopeDigest is the lowercase SHA-256 hex of
+                        // the canonical JSON of exactly what this run is
+                        // authorized for. CanonicalJson is the one registered
+                        // JCS profile; the escaping below only builds its input
+                        // and is not a second JSON implementation.
+                        auto const jsonString = [](std::string const& value)
+                        {
+                            std::string out = "\"";
+                            for (unsigned char const c : value)
+                            {
+                                switch (c)
+                                {
+                                case '"': out += "\\\""; break;
+                                case '\\': out += "\\\\"; break;
+                                case '\b': out += "\\b"; break;
+                                case '\f': out += "\\f"; break;
+                                case '\n': out += "\\n"; break;
+                                case '\r': out += "\\r"; break;
+                                case '\t': out += "\\t"; break;
+                                default:
+                                    if (c < 0x20)
+                                    {
+                                        char escaped[8]{};
+                                        sprintf_s(escaped, "\\u%04x", static_cast<unsigned>(c));
+                                        out += escaped;
+                                    }
+                                    else
+                                    {
+                                        out += static_cast<char>(c);
+                                    }
+                                }
+                            }
+                            out += '"';
+                            return out;
+                        };
+
+                        std::string const scopeJson =
+                            "{\"project_id\":" + jsonString(projectId) +
+                            ",\"question\":" + jsonString(question) +
+                            ",\"approved_epoch\":" + std::to_string(project->approvedEpoch) + "}";
+                        auto const canonical = mayasaba::canonical::Canonicalize(scopeJson);
+                        std::optional<std::string> scopeDigest;
+                        if (canonical.ok()) scopeDigest = mayasaba::Sha256Hex(canonical.bytes);
+
+                        if (!canonical.ok())
+                        {
+                            failure = std::string{ "The authorized scope could not be canonicalized (" } +
+                                mayasaba::canonical::ErrorCodeText(canonical.error) +
+                                "), so research did not run.";
+                        }
+                        else if (!scopeDigest)
+                        {
+                            failure = "The authorized scope digest could not be computed, so research did not run.";
+                        }
+                        else
+                        {
+                            mayasaba::research::ResearchCliTargets targets;
+                            targets.detections = detections;
+                            targets.projectRoot = std::wstring{ Utf16(project->canonicalPath).c_str() };
+                            targets.executionDirectory = targets.projectRoot;
+                            targets.projectId = projectId;
+                            auto const dispatcher =
+                                mayasaba::research::MakeCliResearchDispatcher(targets);
+
+                            mayasaba::research::ResearchRequest request;
+                            request.sessionId = sessionId;
+                            request.projectId = projectId;
+                            request.questionId = questionId;
+                            request.questionEn = question;
+                            request.authorizedScopeDigest = *scopeDigest;
+                            // contextDigest stays empty: this slice has no
+                            // frozen context snapshot to cite and the engine
+                            // accepts an empty one.
+                            request.approvedEpoch = project->approvedEpoch;
+                            // The explicit button press is this run's user
+                            // authorization. The durable Work-request
+                            // ResearchAssignment owner record remains an open
+                            // item for a later slice.
+                            request.researchAuthorized = true;
+
+                            outcome = mayasaba::research::ConductResearch(
+                                *storage_, dispatcher, request);
+                        }
+                    }
+                }
+                catch (winrt::hresult_error const& e)
+                {
+                    failure = "Research could not run: " + winrt::to_string(e.message());
+                }
+                catch (std::exception const& e)
+                {
+                    failure = std::string{ "Research could not run: " } + e.what();
+                }
+
+                if (!co_await resume_foreground(ui)) co_return;
+                if (windowClosed_) co_return;
+
+                // Every path re-enables the button, including a discarded
+                // result: the sheet is reused, so it must never stay disabled.
+                RunResearchButton().IsEnabled(true);
+
+                // A closed/reopened sheet, a different project or a superseded
+                // project generation discards this result silently: the sheet
+                // never describes a run that belongs to another project.
+                if (!researchViewerOpen_ || activeProject_ != projectId ||
+                    selectorGeneration_.load() != projectGeneration ||
+                    researchViewerGeneration_ != sheetGeneration)
+                {
+                    co_return;
+                }
+
+                auto const ws = [](std::string const& value)
+                {
+                    return std::wstring{ Utf16(value).c_str() };
+                };
+                std::wstring status;
+                if (!failure.empty())
+                {
+                    status = ws(failure);
+                }
+                else if (outcome.state.empty())
+                {
+                    status = L"Research did not run: " + ws(outcome.errorEn.empty()
+                        ? "the research engine returned no outcome."
+                        : outcome.errorEn);
+                }
+                else
+                {
+                    status = L"Research " + ws(outcome.state) + L": " +
+                        std::to_wstring(outcome.findingsRecorded) +
+                        (outcome.findingsRecorded == 1 ? L" finding recorded." : L" findings recorded.");
+                    if (!outcome.unavailableClis.empty())
+                    {
+                        status += L" Unavailable CLIs:";
+                        for (auto const& key : outcome.unavailableClis) status += L" " + ws(key);
+                        status += L".";
+                    }
+                    if (!outcome.failedClis.empty())
+                    {
+                        status += L" Failed CLIs:";
+                        for (auto const& key : outcome.failedClis) status += L" " + ws(key);
+                        status += L".";
+                    }
+                    for (auto const& reason : outcome.failureReasonsEn)
+                        status += L" " + ws(reason);
+                }
+                ResearchViewerStatusText().Text(WideText(status));
+
+                // The question is cleared only after a run that reached the
+                // engine and recorded a session; a refusal keeps it so the user
+                // can correct it.
+                if (!outcome.state.empty())
+                {
+                    ResearchQuestionBox().Text(L"");
+                    LoadResearchViewerAsync(projectId, projectGeneration);
+                }
+                co_return;
+            });
 
         InitializeStoreAsync();
         InitPerfMeasurement();
@@ -9642,12 +9891,13 @@ namespace winrt::Mayasaba::implementation
     // ------------------------------------------------------------------
     // Research viewer (UXE-08)
     //
-    // A temporary read-only sheet over the conversation. It reads the recorded
-    // research sessions, findings and attributed sources the Storage layer
-    // already holds for the bound project, projects them through
-    // ResearchViewerProjection.h and lists them grouped by research question.
-    // It runs no research, opens no network or browsing path, and states only
-    // what the records contain.
+    // A temporary sheet over the conversation. It reads the recorded research
+    // sessions, findings and attributed sources the Storage layer already holds
+    // for the bound project, projects them through ResearchViewerProjection.h
+    // and lists them grouped by research question. Its request entry asks the
+    // controller to conduct one explicit run when the user presses Run research;
+    // no network or browsing path is opened from UI code, and the sheet states
+    // only what the records contain.
     // ------------------------------------------------------------------
 
     void MainWindow::OnShowResearchViewer(IInspectable const&, RoutedEventArgs const&)
@@ -9770,7 +10020,7 @@ namespace winrt::Mayasaba::implementation
         if (!projected.has_value())
         {
             ResearchViewerStatusText().Text(noFindings
-                ? L"No research findings are recorded for this project. Live research is not available in this build."
+                ? L"No research findings are recorded for this project. Enter a question above and choose Run research."
                 : L"No research view could be projected.");
             co_return;
         }
@@ -9778,7 +10028,7 @@ namespace winrt::Mayasaba::implementation
         // The exact empty-findings sentence is used whenever no finding is
         // recorded, even when sessions are: it never claims research ran.
         ResearchViewerStatusText().Text(noFindings
-            ? L"No research findings are recorded for this project. Live research is not available in this build."
+            ? L"No research findings are recorded for this project. Enter a question above and choose Run research."
             : (projected->complete
                 ? L"Every recorded research question group is complete. This states the records only; it does not certify the claims as correct."
                 : L"This research view is INCOMPLETE: a recorded group is missing a participant, has an unverified source, an unresolved contradiction or is not complete. Absence of a finding is not agreement."));

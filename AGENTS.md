@@ -679,4 +679,10 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **An engine that drives CLIs takes an injected dispatcher, and builds each prompt from the request alone.** That keeps it testable headlessly without launching a CLI, and makes it structurally impossible for one agent's output to reach another's prompt; a test asserts the isolation rather than trusting it.
 - **Reuse the single English-only gate** (`ValidationRepairEngine::CheckEnglishProseOnly`) instead of writing a second word list. A rejected non-English finding is not recorded, and the test proves the rejected text is absent from the store bytes rather than only absent from the returned value.
 
+### 17.24 Durable rules from the research request entry (2026-12-12)
+
+- **A research run is agent work and belongs on the orchestrator lane, never the serial store lane.** Three bounded CLI invocations can hold a lane for the whole per-invocation budget, and the store lane serves every UI query and draft save; putting research on it delays unrelated Chat work by minutes.
+- **A UI action that authorizes work must record what authority it actually used.** The research entry authorizes with the explicit button press and a scope digest; the code states that the durable owner record (`ResearchAssignment`) is still missing rather than presenting the press as the complete authority chain.
+- **A capability observation at dispatch is not a web-tool probe.** Readiness and pinning prove a CLI can be launched; they say nothing about whether its native search/extract tools are configured. Never upgrade a dispatch reason into a research-capability claim.
+
 

@@ -1955,7 +1955,78 @@ def check_diff_inspector(win, cid, reg):
 # ---------------------------------------------------------------------------
 # Menu-opened read-only sheets (C10 evidence timeline, C11 recovery inspector)
 # ---------------------------------------------------------------------------
-def check_menu_sheet(win, cid, reg, label, menu_item_aid, panel_aid, status_aid):
+def check_research_request_entry(win, observations):
+    """C13 extras: the research request entry is reachable and an empty
+    question is refused in English without starting a run.
+
+    The question is deliberately left empty: this suite never enters a real
+    question and never starts a coding CLI."""
+    problems = []
+    question = H.find_by_aid(win, "ResearchQuestionBox")
+    run = H.find_by_aid(win, "RunResearchButton")
+    observations["question_box_present"] = question is not None
+    observations["run_button_present"] = run is not None
+    if question is None or run is None:
+        problems.append("the research question box or the Run research button was not found")
+        return problems
+
+    observations["question_box_visible"] = safe_visible(question)
+    observations["run_button_visible"] = safe_visible(run)
+    observations["run_button_enabled"] = safe_enabled(run)
+    if not safe_visible(question) or not safe_visible(run):
+        problems.append("the research question box or the Run research button is not reachable")
+        return problems
+    if not safe_enabled(run):
+        problems.append("the Run research button is not enabled before a run")
+        return problems
+
+    # The status TextBlock carries an explicit accessible name, so its UIA Name
+    # is constant; read the actual text through TextPattern instead.
+    def status_text():
+        element = H.find_by_aid(win, "ResearchViewerStatusText")
+        if element is None:
+            return ""
+        return (text_pattern_text(element) or "").strip() or (element_name(element) or "")
+
+    # Never risk starting real research: confirm the box is empty before Run.
+    try:
+        if getattr(question, "iface_value", None) is not None:
+            question.iface_value.SetValue("")
+    except Exception as exc:  # noqa: BLE001
+        observations["question_clear_error"] = f"{type(exc).__name__}: {exc}"
+    if element_value(question):
+        problems.append("the research question box could not be confirmed empty; Run was not pressed")
+        return problems
+
+    status_before = status_text()
+    if not invoke_control(run):
+        problems.append("the Run research button could not be invoked")
+        return problems
+
+    # Poll the postcondition; never sample an asynchronous transition once.
+    deadline = time.time() + 4.0
+    status_after = status_before
+    while time.time() < deadline:
+        status_after = status_text()
+        if "Enter a research question" in status_after:
+            break
+        time.sleep(0.05)
+    observations["status_after_empty_run"] = status_after
+    observations["run_button_enabled_after"] = safe_enabled(run)
+    observations["question_value_after"] = element_value(question)
+
+    if "Enter a research question" not in status_after:
+        problems.append("an empty question did not produce the English refusal in the status text")
+    if "Research is running" in status_after:
+        problems.append("an empty question started a research run")
+    if not safe_enabled(run):
+        problems.append("the Run research button was left disabled after the refusal")
+    if element_value(question):
+        problems.append("the empty question box gained text")
+    return problems
+
+
+def check_menu_sheet(win, cid, reg, label, menu_item_aid, panel_aid, status_aid, while_open=None):
     foreground_ok, foreground_detail = establish_foreground(win)
     observations = {"foreground": foreground_detail, "label": label}
     if not foreground_ok:
@@ -2000,6 +2071,12 @@ def check_menu_sheet(win, cid, reg, label, menu_item_aid, panel_aid, status_aid)
     status = text_by_aid(win, status_aid) or ""
     observations["status_text"] = status
 
+    # A sheet-specific check runs while the sheet is still open, before Escape,
+    # and reports its own problems into the same verdict.
+    extra_problems = []
+    if while_open is not None:
+        extra_problems = list(while_open(win, observations) or [])
+
     H.send_key_to_window(win.handle, H.VK_ESCAPE)
     deadline = time.time() + 4.0
     closed = False
@@ -2010,7 +2087,7 @@ def check_menu_sheet(win, cid, reg, label, menu_item_aid, panel_aid, status_aid)
         time.sleep(0.05)
     observations["closed_by_escape"] = closed
 
-    problems = []
+    problems = list(extra_problems)
     if not status.strip():
         problems.append("the status line is empty")
     if not closed:
@@ -2280,7 +2357,8 @@ def run_selector_and_chat_phase(args, ctx, reg):
                     "RecoveryInspectorMenuItem", "RecoveryInspectorPanel", "RecoveryInspectorStatusText")
         run_guarded(reg, "C12", check_composer_keyboard_mode, win, "C12", reg)
         run_guarded(reg, "C13", check_menu_sheet, win, "C13", reg, "Research findings",
-                    "ResearchViewerMenuItem", "ResearchViewerPanel", "ResearchViewerStatusText")
+                    "ResearchViewerMenuItem", "ResearchViewerPanel", "ResearchViewerStatusText",
+                    while_open=check_research_request_entry)
         run_guarded(reg, "C14", check_menu_sheet, win, "C14", reg, "Council comparison",
                     "CouncilComparisonMenuItem", "CouncilComparisonPanel", "CouncilComparisonStatusText")
     finally:
