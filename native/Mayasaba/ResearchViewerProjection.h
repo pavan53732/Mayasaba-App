@@ -13,9 +13,10 @@
 // identity is weaker (origin plus path identity plus line range) and is
 // described as such rather than presented as content equality.
 //
-// The research engine does not exist yet. This projection makes no research
-// claim of its own; it only arranges recorded findings and states what the
-// records do and do not establish.
+// The research engine (ResearchEngine.h) produces these records through an
+// authorized ResearchAssignment. This projection makes no research claim of
+// its own; it only arranges recorded findings and states what the records do
+// and do not establish.
 
 #include "Storage.h"
 

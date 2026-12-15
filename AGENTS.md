@@ -692,4 +692,10 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **An owner record is written and authorized before the action it authorizes.** The research assignment is persisted through the Work-request authority before the engine runs, and the UI uses the assignment's identity and digest instead of recomputing authority itself.
 - **A user action's idempotency key is derived from its content, not a per-press nonce.** A retry of the same project and question then returns the same assignment rather than creating a second authority record.
 
+### 17.26 Durable rules from the final full-matrix pass (2026-12-16)
+
+- **A schema version lives in one constant, and tests compare against it.** After a bump, sweep test sources for the old literal: `mcf_tests` asserted `PRAGMA user_version == 7` and failed for a reason unrelated to MCF. Compare with `Storage::SchemaVersion()` so a deliberate bump cannot masquerade as a regression.
+- **A ranked gap list from an audit is evidence, not a decision.** Items classified as policy decisions (pre-upgrade backup restore, staging-grace anchor, what earns `VERIFIED`, automated vs explicit dead-letter replay, single-use research assignments) are the user's to choose; implement only the unambiguous ones and surface the rest with their trade-offs.
+- **A comment that describes the absence of a feature expires like any other absence claim.** When a timer, engine or owner is implemented, sweep comments and headers for "does not exist yet" or "no timer drives it" in the same pass as the code (the retention scheduler and research engine were both stale).
+
 

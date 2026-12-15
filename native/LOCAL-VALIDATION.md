@@ -8087,3 +8087,37 @@ Artifact identity:
 - **Backup coverage classes** need no change: `EVIDENCE` names workspace artifacts that are not Mayasaba-managed bytes, `STAGING` is reclaimable under the retention policy, and `MIGRATION_BACKUP` is retained separately. The manifest declares each exclusion with its reason, which is the honest state; copying them into project backups would preserve data the retention policy exists to reclaim.
 - **Open finding**: `VerifyAndRestoreBackup` requires the backup's schema version to equal the current one exactly, so a backup taken before the v8 upgrade is refused rather than restored and migrated. This is a restore-policy decision left unchanged.
 - Live research and live three-CLI turns remain blocked by the measured confinement incompatibility; no real CLI or web source produced any finding.
+## 53. Final full-matrix verification (2026-12-16)
+
+Artifact identity:
+
+- `Mayasaba.exe` SHA-256 `76AC81D72D3B40985816D30AC4B64CAA99BEAD93C04BB7A5CE093A81EEB7BCF2`
+- `MainWindow.xbf` SHA-256 `C4F85672757D5CDCAF010EB6E722C98574B7EC3F1357F195C1253D7CCD72D390`
+
+### 53.1 Executed results
+
+| Surface | Result |
+|---|---|
+| All 31 `.vcxproj` projects (the app + 30 test/tool projects) | build exit 0 for every project |
+| All 23 C++ suites in `native/tests/bin` | exit 0 for every suite |
+| `validate_contract_registry.py` / `test_harness_oracles.py` | 124 checks PASS / 0 failures |
+| `test_full_ui_acceptance.py` (fresh seeded store) | **21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN** (criteria 11/12 OLE drag-drop) |
+| `test_accessibility_native.py` | **18 PASS, 2 INCONCLUSIVE, 0 FAIL** (C6/C7 environment limits) |
+| `verify_phase23_native.py` | 11/11 PASS |
+| `verify_turn_native.py` | exit 0 |
+| `verify_e2e_workflow_native.py` | exit 0 (Test A and Test B) |
+| `walkthrough_run.py` | exit 0 |
+| MSI rebuilt from this payload, then `verify_msi.ps1` | build exit 0; verification exit 0, all non-destructive checks passed, 124 payload files, extracted executable hash equals the current build, standalone launch responding |
+
+### 53.2 Corrections made before this run
+
+- `mcf_tests.cpp` compared `PRAGMA user_version` with the literal 7, so the deliberate schema-v8 bump failed a test for a reason unrelated to MCF. It now compares with `Storage::SchemaVersion()` and passes 15/15.
+- Two stale comments were corrected: `Storage.h` said no timer drives scheduled maintenance (the application runs a periodic maintenance timer), and `ResearchViewerProjection.h` said the research engine did not exist.
+
+### 53.3 Remaining genuinely open items
+
+These are unchanged by a green matrix. The full audit is in AGENTS.md §17.26 and the decision list below.
+
+- Code: the R05 retention classes (30-day operational log/diagnostic window, 7-day unreferenced-blob grace after a durable scan, opt-in 365-day history expiry) are still declared gaps; context snapshot coverage is defaulted to `COMPLETE` rather than computed from a manifest; per-CLI web-tool capability is not observed; MCF dead-letter replay/expiry/supersede have Storage APIs and tests but no product driver.
+- Policy decisions for the user: restore-and-migrate for pre-v8 backups; the staging-grace anchor; what observation could earn `VERIFIED` for a research citation; automated versus explicit dead-letter replay; whether a research assignment is single-use.
+- Environment-gated: live three-CLI turns and live research (installed CLIs cannot initialize under the required confinement; no admitted web tools), OLE drag-drop criteria 11/12, real display scale, signed/live MSI lifecycle, I8 release matrix, C10 I3 per-profile containment certification.

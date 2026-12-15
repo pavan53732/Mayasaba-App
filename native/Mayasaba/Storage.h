@@ -2171,9 +2171,9 @@ namespace mayasaba
         std::uint64_t StorageCeilingGiB();
 
         // The scheduled cleanup entry point: runs the changed-day and 80%-capacity triggers,
-        // each of which is self-gating, then prunes the evaluation log. Called when a store
-        // is opened; no timer drives it yet, so an in-session threshold crossing is not
-        // noticed until the next open or an explicit call.
+        // each of which is self-gating, then prunes the evaluation log. It is called when a
+        // store is opened and by the application's periodic maintenance timer, so an
+        // in-session threshold crossing is noticed without waiting for the next open.
         // What one scheduled-maintenance pass did. The triggers are self-gating, so a
         // trigger that correctly declines is a successful invocation: "invoked" records that
         // the scheduler called it, "evaluated" records that the trigger's own rule let it run.

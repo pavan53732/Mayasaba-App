@@ -697,9 +697,11 @@ namespace
 
         EXPECT(RawScalar(path, "SELECT count(*) FROM mcf_ordering_sequences;") == 1);
         EXPECT(RawScalar(path, "SELECT count(*) FROM mcf_inbox_rejections;") == 1);
-        // The schema version is unchanged: these tables are additive and created
-        // by every open, so no migration step or version bump is introduced.
-        EXPECT(RawScalar(path, "PRAGMA user_version;") == 7);
+        // The schema version is unchanged by these additive tables: they are
+        // created by every open, so no migration step or version bump is
+        // introduced. Compare with the owner's constant, never a literal, so a
+        // deliberate schema bump does not fail this test for the wrong reason.
+        EXPECT(RawScalar(path, "PRAGMA user_version;") == Storage::SchemaVersion());
     }
 }
 
