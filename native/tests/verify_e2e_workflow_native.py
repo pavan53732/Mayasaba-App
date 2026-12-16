@@ -156,7 +156,7 @@ def run_e2e():
         P4A.invoke_control(H.observe_by_aid(win_a, "StartButton", retries=8).element)
         sat_started, st_texts, _ = H.wait_for_notice(
             win_a,
-            lambda t: any("started: all three project-scoped cli sessions" in s.lower() for s in t),
+            lambda t: any("start admitted: all three project-scoped cli sessions" in s.lower() for s in t),
             timeout=15.0,
         )
         assert sat_started, f"Expected Started notice, got {st_texts}"
@@ -230,7 +230,7 @@ def run_e2e():
         P4A.invoke_control(H.observe_by_aid(win_b1, "StartButton", retries=8).element)
         sat_b1, _, _ = H.wait_for_notice(
             win_b1,
-            lambda t: any("started: all three project-scoped cli sessions" in s.lower() for s in t),
+            lambda t: any("start admitted: all three project-scoped cli sessions" in s.lower() for s in t),
             timeout=15.0,
         )
         assert sat_b1, "Start failed in Test B"
@@ -292,7 +292,7 @@ def run_e2e():
         P4A.invoke_control(H.observe_by_aid(win_b2, "StartButton", retries=8).element)
         sat_b2, _, _ = H.wait_for_notice(
             win_b2,
-            lambda t: any("started: all three project-scoped cli sessions" in s.lower() for s in t),
+            lambda t: any("start admitted: all three project-scoped cli sessions" in s.lower() for s in t),
             timeout=15.0,
         )
         assert sat_b2, "Fresh Start after restart failed"

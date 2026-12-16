@@ -8,7 +8,7 @@ Covers:
    never fabricating responses or falling back to 1-2 agents).
 3. Controlled local CLI executable end-to-end flow via real `cli_pins` in isolated SQLite
    (without UI fixtures inside Mayasaba):
-   - Project binding -> explicit Start -> 3 IDLE project-scoped sessions
+   - Project binding -> explicit Start -> 3 project-scoped sessions (STARTING until a launch is observed)
    - Turn 0 -> Hermes rotating writer -> consolidated reply + expandable Show details
    - Turn 1 -> Kilo Code rotating writer -> consolidated reply
    - Turn 2 -> Explicit Stop cancelling an in-flight hung child tree (`TRIGGER_HANG`)
@@ -329,7 +329,7 @@ def run_suite(ctx):
         P4A.invoke_control(start_btn3)
         sat_started, st_texts, _ = H.wait_for_notice(
             win3,
-            lambda t: any("started: all three project-scoped cli sessions" in s.lower() for s in t),
+            lambda t: any("start admitted: all three project-scoped cli sessions" in s.lower() for s in t),
             timeout=15.0,
         )
         assert sat_started, f"Expected Started confirmation notice, got {st_texts}"
@@ -337,7 +337,8 @@ def run_suite(ctx):
         conn = sqlite3.connect(store3)
         idle_sess = conn.execute("SELECT cli_key, state FROM agent_sessions WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchall()
         conn.close()
-        assert len(idle_sess) == 3 and all(r[1] == "IDLE" for r in idle_sess), f"Expected 3 IDLE sessions, got {idle_sess}"
+        # Admission is not a launch: Start records STARTING until a turn observes the native handshake.
+        assert len(idle_sess) == 3 and all(r[1] == "STARTING" for r in idle_sess), f"Expected 3 STARTING sessions after Start, got {idle_sess}"
 
         # Turn 0 -> Hermes rotating writer
         msg_t0 = "Hello team, please review our project plan"
