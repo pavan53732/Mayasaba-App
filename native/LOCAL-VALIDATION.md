@@ -8299,3 +8299,14 @@ Same artifact as §58 and §60 (`ccd9773`; `Mayasaba.exe` `d0cd85d4...`, `MainWi
 `MAYASABA_EVIDENCE_DIR=<run> C:\Python314\python.exe native\tests\verify_phase23_native.py`
 
 Result: exit 0, **11/11 PASS**: first-run Welcome -> folder -> Escape to Welcome -> Skip journey with mandatory binding preserved; a subsequent launch starts on the folder screen; selector action styles and filter paging/clear; project binding into Chat; search overlay dismissal; File -> Switch Project -> Escape preserving the exact draft; closed project read-only with Reopen; and 520x640 / 640x480 layout reachability including the problem-card actions with usable bounds and keyboard focus.
+
+## 62. Phase 4A verification, and a harness poll correction (2026-12-17)
+
+Same artifact as §58-§61 (`ccd9773`), serialized.
+
+- First two runs: exit 1 at `verify_phase4a_native.py:765`, "Open project beta missing on Screen 2 restart". It reproduced deterministically.
+- Diagnosis: a standalone relaunch against the same store showed Screen 2 listing "3 projects recorded" and `Open project beta` (plus alpha and gamma). The product was correct; the harness sampled the recent-projects list with `retries=10` at `retry_delay=0.15` (about 1.5 s) immediately after the window appeared, while the list query completes later.
+- Correction: the post-restart observations now poll with a cold-start budget (`retries=120` for the recent list, `60` for the chat header, scroller, composer and restored message). No product code changed.
+- Third run: exit 0, **9/9 PASS**, including `restart_recovery_docked_chat` (restored draft, verified end-caret endpoints).
+
+This is harness evidence only. It also illustrates the AGENTS.md §13 rule: a UI postcondition must be polled, never sampled once.

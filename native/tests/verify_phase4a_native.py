@@ -760,24 +760,26 @@ def _run_phase4a_verification(ctx):
         assert win2 is not None, "MainWindow did not appear on restart within 25s"
         hwnd2 = win2.handle
 
-        # Open project beta from recents list
-        obs_beta2 = H.observe_by_name(win2, "Open project beta", retries=10)
+        # Open project beta from recents list. The window appears before the
+        # recent-projects query completes, so poll with a cold-start budget
+        # instead of sampling the list as soon as the window exists.
+        obs_beta2 = H.observe_by_name(win2, "Open project beta", retries=120)
         assert obs_beta2.is_found, "Open project beta missing on Screen 2 restart"
         invoke_control(obs_beta2.element)
         time.sleep(2.0)
 
         # Verify ChatScreen opened DIRECTLY DOCKED
-        obs_header2 = H.observe_by_name(win2, "beta", retries=5)
+        obs_header2 = H.observe_by_name(win2, "beta", retries=60)
         assert obs_header2.is_found, "beta ChatScreen did not open on restart"
 
         withdrawn_hero2, _ = H.assert_control_withdrawn(win2, aid="EmptyChatHero")
         assert withdrawn_hero2 is True, "EmptyChatHero must be collapsed on restored populated project"
 
-        obs_scroller2 = H.observe_by_aid(win2, "HistoryScroller", retries=5)
+        obs_scroller2 = H.observe_by_aid(win2, "HistoryScroller", retries=60)
         assert obs_scroller2.is_found and obs_scroller2.element.is_visible(), "HistoryScroller must be visible on restart"
 
         # Verify draft text restored in ComposerBox
-        obs_box2 = H.observe_by_aid(win2, "ComposerBox", retries=5)
+        obs_box2 = H.observe_by_aid(win2, "ComposerBox", retries=60)
         assert obs_box2.is_found, "ComposerBox missing on restart"
         restored_text = obs_box2.element.window_text()
         assert restored_text == second_draft, f"Restored draft mismatch on restart: expected '{second_draft}', got '{restored_text}'"
@@ -794,7 +796,7 @@ def _run_phase4a_verification(ctx):
         assert caret_info["sel_len"] == 0, f"Selection length on restart must be 0 (caret), got {caret_info['sel_len']}"
 
         # Realized message bounds in restored docked Chat (replacing scroller-top)
-        obs_msg_restored = H.observe_by_name(win2, first_message, retries=5)
+        obs_msg_restored = H.observe_by_name(win2, first_message, retries=60)
         assert obs_msg_restored.is_found, "Realized message not found in timeline on restart"
         m_rect = obs_msg_restored.element.rectangle()
         c_rect2 = obs_box2.element.rectangle()
