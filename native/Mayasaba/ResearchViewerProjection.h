@@ -90,6 +90,11 @@ namespace mayasaba::ui
         std::string rightFindingId;
         std::string leftClaimEn;
         std::string rightClaimEn;
+        // Producing CLI(s) of the finding each side names, sorted and distinct.
+        // Empty when that finding is absent from the project's records: the
+        // producer is never guessed from the other side.
+        std::vector<std::string> leftProducingClis;
+        std::vector<std::string> rightProducingClis;
         // False when the linked finding is absent: the pair is preserved as
         // unresolved rather than dropped or resolved from one side.
         bool resolved{ false };
@@ -118,10 +123,32 @@ namespace mayasaba::ui
         bool truncated{ false };
     };
 
+    // Structured counts for the research sheet, computed from the projected
+    // records so the UI never re-derives semantics from prose. Every field is
+    // a count over distinct identities where stated, never a sum of per-claim
+    // list sizes.
+    struct ResearchViewerTotals
+    {
+        // Distinct finding ids across all claims of all groups.
+        int findings{ 0 };
+        // Distinct source identities across all claims of all groups; a source
+        // cited by two claims counts once.
+        int sources{ 0 };
+        // Distinct source identities that more than one CLI cited.
+        int sharedSources{ 0 };
+        // Contradiction records across all groups, resolved or not.
+        int contradictions{ 0 };
+        // Silent-participant entries across all groups.
+        int silentClis{ 0 };
+        // Distinct source identities with at least one verified citation.
+        int verifiedSources{ 0 };
+    };
+
     struct ResearchViewerProjection
     {
         std::string projectId;
         std::vector<ResearchViewerQuestionGroup> groups;
+        ResearchViewerTotals totals;
         // Findings whose session is not present. They are listed, never
         // inferred into a question group.
         std::vector<std::string> orphanedFindingIds;
@@ -263,8 +290,24 @@ namespace mayasaba::ui
         // Project-wide claim text by finding identity, so a contradiction link
         // that crosses questions can still show both recorded sides.
         std::map<std::string, std::string> claimByFinding;
+        std::map<std::string, std::vector<std::string>> producersByFinding;
         for (auto const& finding : findings)
+        {
             claimByFinding.emplace(finding.findingId, finding.claimEn);
+            producersByFinding[finding.findingId].push_back(finding.producingCli);
+        }
+        for (auto& [findingId, producers] : producersByFinding)
+        {
+            (void)findingId;
+            SortUnique(producers);
+        }
+        auto producersOf = [&producersByFinding](std::string const& findingId)
+        {
+            std::vector<std::string> producers;
+            auto const it = producersByFinding.find(findingId);
+            if (it != producersByFinding.end()) producers = it->second;
+            return producers;
+        };
 
         std::set<std::pair<std::string, std::string>> seenContradictions;
         bool firstBlocker = true;
@@ -448,6 +491,8 @@ namespace mayasaba::ui
                 ResearchViewerContradiction contradiction;
                 contradiction.leftFindingId = left;
                 contradiction.rightFindingId = right;
+                contradiction.leftProducingClis = producersOf(left);
+                contradiction.rightProducingClis = producersOf(right);
                 auto const leftClaim = claimByFinding.find(left);
                 if (leftClaim != claimByFinding.end())
                     contradiction.leftClaimEn = BoundedResearchText(leftClaim->second);
@@ -580,6 +625,38 @@ namespace mayasaba::ui
                 if (!contradiction.resolved) allComplete = false;
         }
         result.complete = allComplete;
+
+        // Structured totals over the projected groups. Set-based, so an
+        // identity reached through several claims is counted once; the
+        // verified/shared sets take any occurrence of that property for the
+        // identity, matching the per-claim merge that ORs the same flags.
+        std::set<std::string> findingIds;
+        std::set<std::string> sourceIdentities;
+        std::set<std::string> sharedIdentities;
+        std::set<std::string> verifiedIdentities;
+        int contradictionTotal = 0;
+        int silentTotal = 0;
+        for (auto const& group : result.groups)
+        {
+            silentTotal += static_cast<int>(group.silentParticipants.size());
+            contradictionTotal += static_cast<int>(group.contradictions.size());
+            for (auto const& claim : group.claims)
+            {
+                findingIds.insert(claim.findingIds.begin(), claim.findingIds.end());
+                for (auto const& source : claim.sources)
+                {
+                    sourceIdentities.insert(source.identity);
+                    if (source.repeatedAcrossClis) sharedIdentities.insert(source.identity);
+                    if (source.verified) verifiedIdentities.insert(source.identity);
+                }
+            }
+        }
+        result.totals.findings = static_cast<int>(findingIds.size());
+        result.totals.sources = static_cast<int>(sourceIdentities.size());
+        result.totals.sharedSources = static_cast<int>(sharedIdentities.size());
+        result.totals.contradictions = contradictionTotal;
+        result.totals.silentClis = silentTotal;
+        result.totals.verifiedSources = static_cast<int>(verifiedIdentities.size());
 
         result.summaryEn =
             std::to_string(result.groups.size()) + " question group(s), " +

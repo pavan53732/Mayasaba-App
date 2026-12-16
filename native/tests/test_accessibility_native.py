@@ -1980,6 +1980,77 @@ def check_research_request_entry(win, observations):
         problems.append("the Run research button is not enabled before a run")
         return problems
 
+    # The summary strip: six cells, each with its own label, always reachable
+    # when the sheet is open. Values are set only from a projection, so they are
+    # polled to a settled non-empty reading rather than sampled once.
+    summary_cells = {
+        "ResearchSummaryFindingsValue": "Findings",
+        "ResearchSummarySourcesValue": "Sources",
+        "ResearchSummarySharedSourcesValue": "Shared sources",
+        "ResearchSummaryContradictionsValue": "Contradictions",
+        "ResearchSummarySilentClisValue": "Silent CLIs",
+        "ResearchSummaryVerifiedSourcesValue": "Verified sources",
+    }
+    strip = H.find_by_aid(win, "ResearchSummaryStrip")
+    observations["summary_strip_present"] = strip is not None
+    observations["summary_strip_visible"] = strip is not None and safe_visible(strip)
+    if strip is None or not safe_visible(strip):
+        problems.append("the research summary strip is missing or not reachable")
+
+    def summary_readings():
+        readings = {}
+        for aid in summary_cells:
+            element = H.find_by_aid(win, aid)
+            text = ""
+            if element is not None:
+                text = (text_pattern_text(element) or "").strip()
+            readings[aid] = (element, text)
+        return readings
+
+    deadline = time.time() + 15.0
+    readings = summary_readings()
+    while time.time() < deadline and any(
+            element is None or not text for element, text in readings.values()):
+        time.sleep(0.05)
+        readings = summary_readings()
+    for aid, label in summary_cells.items():
+        element, text = readings[aid]
+        observations[f"summary_{aid}"] = {
+            "present": element is not None,
+            "label": element_name(element) if element is not None else "",
+            "value": text,
+        }
+        if element is None or not safe_visible(element):
+            problems.append(f"the {label} summary cell is missing or not reachable")
+            continue
+        if element_name(element) != label:
+            problems.append(
+                f"the {label} summary cell is not labelled with its own name "
+                f"({element_name(element)!r})")
+        if not text:
+            problems.append(f"the {label} summary cell never showed a settled value")
+
+    # The empty state, for a project with no research records, states the exact
+    # no-findings sentence. This suite never seeds research rows.
+    exact_no_findings = "No research findings are recorded for this project."
+    deadline = time.time() + 15.0
+    empty_state = None
+    empty_text = ""
+    while time.time() < deadline:
+        empty_state = H.find_by_aid(win, "ResearchViewerEmptyState")
+        if empty_state is not None:
+            empty_text = ((text_pattern_text(empty_state) or "").strip()
+                          or (element_name(empty_state) or ""))
+            if empty_text:
+                break
+        time.sleep(0.05)
+    observations["empty_state_text"] = empty_text
+    if empty_state is None:
+        problems.append("the research empty state is not shown for a project with no research records")
+    elif exact_no_findings not in empty_text:
+        problems.append(
+            f"the research empty state does not state the exact no-findings sentence ({empty_text!r})")
+
     # The status TextBlock carries an explicit accessible name, so its UIA Name
     # is constant; read the actual text through TextPattern instead.
     def status_text():

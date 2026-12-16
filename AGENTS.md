@@ -698,6 +698,12 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A ranked gap list from an audit is evidence, not a decision.** Items classified as policy decisions (pre-upgrade backup restore, staging-grace anchor, what earns `VERIFIED`, automated vs explicit dead-letter replay, single-use research assignments) are the user's to choose; implement only the unambiguous ones and surface the rest with their trade-offs.
 - **A comment that describes the absence of a feature expires like any other absence claim.** When a timer, engine or owner is implemented, sweep comments and headers for "does not exist yet" or "no timer drives it" in the same pass as the code (the retention scheduler and research engine were both stale).
 
+### 17.27 Durable rules from the research sheet redesign (2026-12-16)
+
+- **A lambda inside a member function that calls member functions must capture `this` explicitly.** The sheet's summary lambda and its inner helper called `ResearchSummary…Value()` and `Token()` from a default-less capture and failed with C3493/C2352. An agent that is not allowed to build will produce this class of error; integration always compiles before trusting the change.
+- **A summary strip is driven by the owner projection's structured totals, never by prose re-parsed in the UI.** Findings, sources, shared sources, contradictions, silent CLIs and verified sources are computed once in `ResearchViewerProjection` (with tests) and only displayed by the window; recomputing their meaning in the UI would create a second source of truth.
+- **No observation is not zero.** A summary cell whose store read failed reads "unknown"; a fabricated 0 would assert that nothing was recorded, which was never observed.
+
 ### 17.27 Durable rules from the context-coverage derivation (2026-12-16)
 
 - **A persisted projection is not the owner record.** The SQLite context-snapshot row stores the digest payload, manifest, omitted-dependency record and label, but not the reference identities (`graph_digest`, requirement/decision/task-contract ids) that the manifest describes. A check that reloads the row can validate only what was persisted; derive coverage where the references exist (registration) and, at the gate, validate the persisted evidence while stating the limit. Do not silently treat "cannot compare" as "matches".

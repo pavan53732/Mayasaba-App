@@ -494,6 +494,145 @@ namespace
         }
         std::filesystem::remove_all(folder, ec);
     }
+
+    // ------------------------------------------------------------------
+    // 12. Totals count distinct identities, not list entries.
+    // ------------------------------------------------------------------
+    void TotalsCountDistinctIdentities()
+    {
+        // Two claims. The first is asserted by hermes and kilo-code from the
+        // SAME source identity; the second by claude-code from a different one.
+        // Inputs: 3 findings, 2 source identities (one cited twice), 2 distinct
+        // verifying citations, no contradiction, no silent participant.
+        std::vector<ResearchFindingStorageRecord> findings{
+            Finding("f-hermes", "hermes", "The shared claim.", { Source("repository", Sha('d'), "docs/policy.md") }),
+            Finding("f-kilo", "kilo-code", "The shared claim.", { Source("repository", Sha('d'), "docs/policy.md") }),
+            Finding("f-claude", "claude-code", "A separate claim.", { Source("web", Sha('e'), "https://example.test/x") }),
+        };
+        auto const projection = Project({ Session() }, findings);
+        Expect(projection.groups.size() == 1, "one question group is projected");
+        if (projection.groups.size() != 1) return;
+        Expect(projection.groups[0].claims.size() == 2, "two claims are projected");
+        Expect(projection.totals.findings == 3, "three distinct finding ids are counted");
+        Expect(projection.totals.sources == 2,
+               "a source identity cited by two claims counts once");
+        Expect(projection.totals.sharedSources == 1,
+               "the one identity cited by two CLIs is the only shared source");
+        Expect(projection.totals.verifiedSources == 2,
+               "each distinct verified identity is counted once");
+        Expect(projection.totals.contradictions == 0, "no contradiction was recorded");
+        Expect(projection.totals.silentClis == 0, "every participating CLI recorded a finding");
+    }
+
+    // ------------------------------------------------------------------
+    // 13. A verified citation increments verifiedSources once per identity.
+    // ------------------------------------------------------------------
+    void VerifiedSourceCountsOncePerIdentity()
+    {
+        // Two claims (different text, so they stay separate) cite the SAME
+        // identity, both verified. A third claim cites a different unverified
+        // identity. Expected verifiedSources is 1, not 2 or 3.
+        std::vector<ResearchFindingStorageRecord> findings{
+            Finding("f-one", "hermes", "Claim one.", { Source("repository", Sha('7'), "docs/a.md", true) }),
+            Finding("f-two", "kilo-code", "Claim two.", { Source("repository", Sha('7'), "docs/a.md", true) }),
+            Finding("f-three", "claude-code", "Claim three.",
+                    { Source("web", Sha('8'), "https://example.test/b", false) }),
+        };
+        auto const projection = Project({ Session() }, findings);
+        Expect(projection.totals.sources == 2, "two distinct source identities are recorded");
+        Expect(projection.totals.verifiedSources == 1,
+               "a verified identity cited by two claims counts as one verified source");
+        // repeatedAcrossClis is decided per claim: each claim here has one CLI
+        // citing the identity, so no source entry is marked repeated even
+        // though the identity recurs across claims.
+        Expect(projection.totals.sharedSources == 0,
+               "an identity cited by one CLI in each of two claims is not a shared source");
+        Expect(projection.totals.findings == 3, "three distinct finding ids are counted");
+    }
+
+    // ------------------------------------------------------------------
+    // 14. Every contradiction counts, resolved or not, with its producers.
+    // ------------------------------------------------------------------
+    void ContradictionTotalsAndProducers()
+    {
+        // f-a (hermes) links f-b (kilo-code); f-b links f-c, which is absent.
+        // Expected: 2 contradiction records, 1 resolved and 1 unresolved.
+        std::vector<ResearchFindingStorageRecord> findings{
+            Finding("f-a", "hermes", "Retention is 30 days.", {}, "VERIFIED", "f-b"),
+            Finding("f-b", "kilo-code", "Retention is 365 days.", {}, "CONTRADICTED", "f-c"),
+        };
+        auto const projection = Project({ Session() }, findings);
+        if (projection.groups.empty()) { Expect(false, "a question group is present"); return; }
+        auto const& group = projection.groups[0];
+        Expect(group.contradictions.size() == 2, "both contradiction records are preserved");
+        Expect(projection.totals.contradictions == 2,
+               "an unresolved contradiction still counts in the total");
+
+        int resolvedCount = 0;
+        for (auto const& contradiction : group.contradictions)
+        {
+            if (contradiction.resolved) ++resolvedCount;
+            if (contradiction.leftFindingId == "f-a" && contradiction.rightFindingId == "f-b")
+            {
+                Expect(contradiction.leftProducingClis == std::vector<std::string>{ "hermes" },
+                       "the left side names its producing CLI");
+                Expect(contradiction.rightProducingClis == std::vector<std::string>{ "kilo-code" },
+                       "the right side names its producing CLI");
+            }
+            else if (contradiction.leftFindingId == "f-b" && contradiction.rightFindingId == "f-c")
+            {
+                Expect(contradiction.leftProducingClis == std::vector<std::string>{ "kilo-code" },
+                       "a present side still names its producing CLI");
+                Expect(contradiction.rightProducingClis.empty(),
+                       "an absent linked finding has no guessed producer");
+            }
+            else
+            {
+                Expect(false, "an unexpected contradiction pair is recorded");
+            }
+        }
+        Expect(resolvedCount == 1, "exactly one pair is resolved");
+    }
+
+    // ------------------------------------------------------------------
+    // 15. Silent participants sum across question groups.
+    // ------------------------------------------------------------------
+    void SilentParticipantsSumAcrossGroups()
+    {
+        auto second = Session({ "hermes", "claude-code" });
+        second.sessionId = "session-2";
+        second.questionId = "question-2";
+
+        auto firstFinding = Finding("f-s1", "hermes", "First group claim.", {});
+        auto secondFinding = Finding("f-s2", "hermes", "Second group claim.", {});
+        secondFinding.sessionId = "session-2";
+
+        auto const projection = Project({ Session({ "hermes", "kilo-code" }), second },
+                                        { firstFinding, secondFinding });
+        Expect(projection.groups.size() == 2, "both question groups are projected");
+        Expect(projection.totals.silentClis == 2,
+               "one silent participant in each of two groups sums to two");
+        Expect(projection.totals.findings == 2, "two distinct finding ids are counted");
+    }
+
+    // ------------------------------------------------------------------
+    // 16. A finding id repeated across claims counts once.
+    // ------------------------------------------------------------------
+    void FindingIdRepeatedAcrossClaimsCountsOnce()
+    {
+        // The same finding identity appears with two different claim texts, so
+        // it lands in two claims; the total must still count it once.
+        std::vector<ResearchFindingStorageRecord> findings{
+            Finding("f-dup", "hermes", "One wording.", { Source("repository", Sha('1'), "docs/one.md") }),
+            Finding("f-dup", "hermes", "Another wording.", { Source("web", Sha('2'), "https://example.test/two") }),
+        };
+        auto const projection = Project({ Session({ "hermes" }) }, findings);
+        Expect(projection.groups.size() == 1, "one question group is projected");
+        if (projection.groups.empty()) return;
+        Expect(projection.groups[0].claims.size() == 2, "the two wordings are two claims");
+        Expect(projection.totals.findings == 1, "a finding id repeated across claims counts once");
+        Expect(projection.totals.sources == 2, "the two distinct sources are both counted");
+    }
 }
 
 int main()
@@ -509,6 +648,11 @@ int main()
     Run("9 determinism", &Determinism);
     Run("10 storage round-trip", &StorageRoundTrip);
     Run("11 storage isolation and conflicts", &StorageIsolationAndConflicts);
+    Run("12 totals count distinct identities", &TotalsCountDistinctIdentities);
+    Run("13 verified source counts once per identity", &VerifiedSourceCountsOncePerIdentity);
+    Run("14 contradiction totals and producers", &ContradictionTotalsAndProducers);
+    Run("15 silent participants sum across groups", &SilentParticipantsSumAcrossGroups);
+    Run("16 finding id repeated across claims counts once", &FindingIdRepeatedAcrossClaimsCountsOnce);
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_cases << " groups executed, "
               << g_checks << " checks, " << g_failures << " failure(s)\n";

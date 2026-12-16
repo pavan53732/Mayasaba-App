@@ -9866,7 +9866,25 @@ namespace winrt::Mayasaba::implementation
         researchViewerOpen_ = true;
         ResearchViewerList().Children().Clear();
         ResearchViewerStatusText().Text(L"");
-        ResearchViewerSummaryText().Text(L"");
+        // No count is known until a load states one. A stale value from a
+        // previous project would describe records this sheet no longer shows,
+        // so every cell is cleared to an explicit unknown first.
+        auto const clearSummary = [](TextBlock const& cell)
+        {
+            cell.Text(L"unknown");
+            cell.Foreground(Token(L"MayasabaInkBrush"));
+        };
+        clearSummary(ResearchSummaryFindingsValue());
+        clearSummary(ResearchSummarySourcesValue());
+        clearSummary(ResearchSummarySharedSourcesValue());
+        clearSummary(ResearchSummaryContradictionsValue());
+        clearSummary(ResearchSummarySilentClisValue());
+        clearSummary(ResearchSummaryVerifiedSourcesValue());
+        // The strip's accessible name carries the projection summary after a
+        // load; it returns to its plain name so a later empty sheet never
+        // announces the previous project's records.
+        Automation::AutomationProperties::SetName(ResearchSummaryStrip(),
+            L"Research findings summary");
         ResearchViewerPanel().Visibility(Visibility::Visible);
 
         auto focusSheet = [weakThis = get_weak(), queue = DispatcherQueue()]()
@@ -9924,7 +9942,6 @@ namespace winrt::Mayasaba::implementation
         ResearchViewerPanel().Visibility(Visibility::Collapsed);
         ResearchViewerList().Children().Clear();
         ResearchViewerStatusText().Text(L"");
-        ResearchViewerSummaryText().Text(L"");
     }
 
     winrt::fire_and_forget MainWindow::LoadResearchViewerAsync(std::string projectId, uint64_t gen)
@@ -9972,28 +9989,29 @@ namespace winrt::Mayasaba::implementation
         }
 
         ResearchViewerList().Children().Clear();
-        ResearchViewerSummaryText().Text(L"");
-        if (!statusMessage.empty())
-        {
-            ResearchViewerStatusText().Text(Utf16(statusMessage));
-            co_return;
-        }
-        if (!projected.has_value())
-        {
-            ResearchViewerStatusText().Text(noFindings
-                ? L"No research findings are recorded for this project. Enter a question above and choose Run research."
-                : L"No research view could be projected.");
-            co_return;
-        }
 
-        // The exact empty-findings sentence is used whenever no finding is
-        // recorded, even when sessions are: it never claims research ran.
-        ResearchViewerStatusText().Text(noFindings
-            ? L"No research findings are recorded for this project. Enter a question above and choose Run research."
-            : (projected->complete
-                ? L"Every recorded research question group is complete. This states the records only; it does not certify the claims as correct."
-                : L"This research view is INCOMPLETE: a recorded group is missing a participant, has an unverified source, an unresolved contradiction or is not complete. Absence of a finding is not agreement."));
-        ResearchViewerSummaryText().Text(Utf16(projected->summaryEn));
+        // The six summary cells are set only from an observation. An unreadable
+        // store leaves them "unknown"; it never shows a fabricated zero. The two
+        // cells that call for judgment take the attention colour only when
+        // their value is non-zero.
+        auto const setSummary = [this](bool known, int findings, int sources, int sharedSources,
+                                   int contradictions, int silentClis, int verifiedSources)
+        {
+            auto const apply = [this, known](TextBlock const& cell, int value, bool attention)
+            {
+                if (known) cell.Text(WideText(std::to_wstring(value)));
+                else cell.Text(L"unknown");
+                cell.Foreground(known && attention && value > 0
+                    ? Token(L"MayasabaAmberBrush")
+                    : Token(L"MayasabaInkBrush"));
+            };
+            apply(ResearchSummaryFindingsValue(), findings, false);
+            apply(ResearchSummarySourcesValue(), sources, false);
+            apply(ResearchSummarySharedSourcesValue(), sharedSources, false);
+            apply(ResearchSummaryContradictionsValue(), contradictions, true);
+            apply(ResearchSummarySilentClisValue(), silentClis, true);
+            apply(ResearchSummaryVerifiedSourcesValue(), verifiedSources, false);
+        };
 
         auto const style = [](wchar_t const* key)
         {
@@ -10031,6 +10049,375 @@ namespace winrt::Mayasaba::implementation
             body.Children().Append(line);
         };
 
+        // ---- Research sheet rendering helpers -------------------------------
+        // Every row below is a projection of one recorded field. Nothing is
+        // inferred from a missing record beyond an explicit "(not recorded)"
+        // label, and a CLI that recorded nothing is shown as silent rather than
+        // filled in.
+        auto const mono = [&style](std::wstring const& text,
+                                   Microsoft::UI::Xaml::Media::Brush const& brush)
+        {
+            auto block = TextBlock();
+            block.Style(style(L"MayasabaTechnicalText"));
+            // Consolas is present on every supported Windows install; the
+            // style's first choice is kept only as a preference elsewhere.
+            block.FontFamily(Media::FontFamily{ L"Consolas" });
+            block.TextWrapping(TextWrapping::Wrap);
+            block.IsTextSelectionEnabled(true);
+            block.Text(WideText(text));
+            if (brush) block.Foreground(brush);
+            return block;
+        };
+        auto const plain = [&style](std::wstring const& text, wchar_t const* key,
+                                    Microsoft::UI::Xaml::Media::Brush const& brush)
+        {
+            auto block = TextBlock();
+            block.Style(style(key));
+            block.TextWrapping(TextWrapping::Wrap);
+            block.IsTextSelectionEnabled(true);
+            block.Text(WideText(text));
+            if (brush) block.Foreground(brush);
+            return block;
+        };
+        auto const cliName = [](std::string const& cli)
+        {
+            if (cli == "hermes") return std::wstring{ L"Hermes Agent CLI" };
+            if (cli == "kilo-code") return std::wstring{ L"Kilo Code CLI" };
+            if (cli == "claude-code") return std::wstring{ L"Claude Code CLI" };
+            return cli.empty() ? std::wstring{ L"(CLI not recorded)" }
+                               : std::wstring{ Utf16(cli).c_str() };
+        };
+        auto const cliLetter = [](std::string const& cli)
+        {
+            if (cli == "hermes") return std::wstring{ L"H" };
+            if (cli == "kilo-code") return std::wstring{ L"K" };
+            if (cli == "claude-code") return std::wstring{ L"C" };
+            for (char c : cli)
+            {
+                if (c >= 'a' && c <= 'z') return std::wstring(1, static_cast<wchar_t>(c - 'a' + 'A'));
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                    return std::wstring(1, static_cast<wchar_t>(c));
+            }
+            return std::wstring{ L"?" };
+        };
+        auto const joinCliNames = [&cliName](std::vector<std::string> const& clis)
+        {
+            std::wstring out;
+            for (std::size_t i = 0; i < clis.size(); ++i)
+            {
+                if (i) out += L", ";
+                out += cliName(clis[i]);
+            }
+            return out;
+        };
+        // A participation notch: the CLI's letter on the brand plate when it
+        // contributed, a dashed amber outline when it was admitted but silent
+        // or did not participate.
+        auto const makeNotch = [](std::wstring const& letter, bool silent)
+        {
+            auto host = Grid();
+            host.Width(26);
+            host.Height(26);
+            host.VerticalAlignment(VerticalAlignment::Top);
+            if (silent)
+            {
+                auto outline = Microsoft::UI::Xaml::Shapes::Rectangle();
+                outline.Width(26);
+                outline.Height(26);
+                outline.RadiusX(7);
+                outline.RadiusY(7);
+                outline.Stroke(Token(L"MayasabaAmberBrush"));
+                outline.StrokeThickness(1);
+                auto dashes = DoubleCollection();
+                dashes.Append(4.0);
+                dashes.Append(2.0);
+                outline.StrokeDashArray(dashes);
+                host.Children().Append(outline);
+            }
+            else
+            {
+                auto plate = Border();
+                plate.Width(26);
+                plate.Height(26);
+                CornerRadius radius{};
+                radius.TopLeft = 7;
+                radius.TopRight = 7;
+                radius.BottomLeft = 7;
+                radius.BottomRight = 7;
+                plate.CornerRadius(radius);
+                plate.Background(Token(L"MayasabaBrandQuietBrush"));
+                plate.BorderBrush(Token(L"MayasabaBrandBrush"));
+                plate.BorderThickness(Thickness{ 1, 1, 1, 1 });
+                host.Children().Append(plate);
+            }
+            auto mark = TextBlock();
+            mark.Text(WideText(letter));
+            mark.FontFamily(Media::FontFamily{ L"Consolas" });
+            mark.FontSize(12);
+            mark.FontWeight(Windows::UI::Text::FontWeights::Bold());
+            mark.Foreground(silent ? Token(L"MayasabaAmberBrush") : Token(L"MayasabaBrandBrush"));
+            mark.HorizontalAlignment(HorizontalAlignment::Center);
+            mark.VerticalAlignment(VerticalAlignment::Center);
+            host.Children().Append(mark);
+            return host;
+        };
+        auto const makeStamp = [](std::wstring const& text, bool amber, bool brand)
+        {
+            auto chip = Border();
+            chip.Padding(Thickness{ 6, 1, 6, 1 });
+            CornerRadius radius{};
+            radius.TopLeft = 4;
+            radius.TopRight = 4;
+            radius.BottomLeft = 4;
+            radius.BottomRight = 4;
+            chip.CornerRadius(radius);
+            chip.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            chip.VerticalAlignment(VerticalAlignment::Center);
+            chip.BorderBrush(amber ? Token(L"MayasabaAmberBrush")
+                : brand ? Token(L"MayasabaBrandBrush") : Token(L"MayasabaLineBrush"));
+            auto label = TextBlock();
+            label.Text(WideText(text));
+            label.FontFamily(Media::FontFamily{ L"Consolas" });
+            label.FontSize(10.5);
+            label.CharacterSpacing(20);
+            label.Foreground(amber ? Token(L"MayasabaAmberBrush")
+                : brand ? Token(L"MayasabaBrandBrush") : Token(L"MayasabaMutedBrush"));
+            chip.Child(label);
+            return chip;
+        };
+        auto const makeLaneHead = [&style](std::wstring const& namesText,
+                                          std::vector<Border> const& stamps)
+        {
+            auto head = Grid();
+            head.ColumnSpacing(8);
+            auto nameColumn = ColumnDefinition();
+            nameColumn.Width(StarLength());
+            auto stampColumn = ColumnDefinition();
+            stampColumn.Width(AutoLength());
+            head.ColumnDefinitions().Append(nameColumn);
+            head.ColumnDefinitions().Append(stampColumn);
+
+            auto names = TextBlock();
+            names.Style(style(L"MayasabaBodyText"));
+            names.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            names.Text(WideText(namesText));
+            head.Children().Append(names);
+
+            auto stampRow = StackPanel();
+            stampRow.Orientation(Orientation::Horizontal);
+            stampRow.Spacing(6);
+            stampRow.VerticalAlignment(VerticalAlignment::Center);
+            for (auto const& stamp : stamps) stampRow.Children().Append(stamp);
+            Grid::SetColumn(stampRow, 1);
+            head.Children().Append(stampRow);
+            return head;
+        };
+        auto const wrapLane = [&makeNotch](std::vector<std::wstring> const& letters, bool silent,
+                                           StackPanel const& content)
+        {
+            auto lane = Grid();
+            lane.ColumnSpacing(10);
+            auto notchColumn = ColumnDefinition();
+            notchColumn.Width(AutoLength());
+            auto contentColumn = ColumnDefinition();
+            contentColumn.Width(StarLength());
+            lane.ColumnDefinitions().Append(notchColumn);
+            lane.ColumnDefinitions().Append(contentColumn);
+
+            auto marks = StackPanel();
+            marks.Orientation(Orientation::Horizontal);
+            marks.Spacing(4);
+            marks.VerticalAlignment(VerticalAlignment::Top);
+            if (letters.empty()) marks.Children().Append(makeNotch(L"?", silent));
+            for (auto const& letter : letters) marks.Children().Append(makeNotch(letter, silent));
+            lane.Children().Append(marks);
+
+            Grid::SetColumn(content, 1);
+            lane.Children().Append(content);
+            return lane;
+        };
+        // One source record as a small mono table: origin, title, reference,
+        // digest and access time each in their own place, never one sentence.
+        auto const makeSourceRow = [&](mayasaba::ui::ResearchViewerSource const& source)
+        {
+            auto box = Border();
+            box.Background(Token(L"MayasabaSecondaryBrush"));
+            box.BorderBrush(Token(L"MayasabaLineBrush"));
+            box.BorderThickness(Thickness{ 2, 0, 0, 0 });
+            CornerRadius boxRadius{};
+            boxRadius.TopRight = 6;
+            boxRadius.BottomRight = 6;
+            box.CornerRadius(boxRadius);
+            box.Padding(Thickness{ 10, 6, 10, 6 });
+
+            auto grid = Grid();
+            grid.ColumnSpacing(10);
+            grid.RowSpacing(1);
+            auto originColumn = ColumnDefinition();
+            originColumn.Width(GridLengthHelper::FromPixels(64));
+            auto mainColumn = ColumnDefinition();
+            mainColumn.Width(StarLength());
+            auto trailingColumn = ColumnDefinition();
+            trailingColumn.Width(AutoLength());
+            grid.ColumnDefinitions().Append(originColumn);
+            grid.ColumnDefinitions().Append(mainColumn);
+            grid.ColumnDefinitions().Append(trailingColumn);
+            for (int i = 0; i < 3; ++i)
+            {
+                auto row = RowDefinition();
+                row.Height(AutoLength());
+                grid.RowDefinitions().Append(row);
+            }
+
+            grid.Children().Append(mono(orNotRecorded(source.origin), Token(L"MayasabaBrandBrush")));
+
+            auto title = mono(source.title.empty() ? std::wstring{ L"(untitled source)" } : ws(source.title),
+                              Token(L"MayasabaInkBrush"));
+            title.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            title.TextWrapping(TextWrapping::NoWrap);
+            title.TextTrimming(TextTrimming::CharacterEllipsis);
+            Grid::SetColumn(title, 1);
+            grid.Children().Append(title);
+
+            auto accessed = mono(source.accessedAtUtc.empty()
+                    ? std::wstring{ L"accessed (not recorded)" }
+                    : std::wstring{ L"accessed " } + ws(LocalStamp(source.accessedAtUtc)),
+                nullptr);
+            accessed.TextWrapping(TextWrapping::NoWrap);
+            Grid::SetColumn(accessed, 2);
+            grid.Children().Append(accessed);
+
+            std::wstring reference = source.pathOrUrl.empty()
+                ? std::wstring{ L"(no path or URL recorded)" } : ws(source.pathOrUrl);
+            if (source.startLine != 0 || source.endLine != 0)
+            {
+                reference += L" · lines ";
+                reference += std::to_wstring(source.startLine);
+                reference += L"-";
+                reference += std::to_wstring(source.endLine);
+            }
+            auto referenceBlock = mono(reference, nullptr);
+            referenceBlock.TextWrapping(TextWrapping::NoWrap);
+            referenceBlock.TextTrimming(TextTrimming::CharacterEllipsis);
+            Grid::SetRow(referenceBlock, 1);
+            Grid::SetColumn(referenceBlock, 1);
+            Grid::SetColumnSpan(referenceBlock, 2);
+            grid.Children().Append(referenceBlock);
+
+            std::wstring digest = L"sha256 ";
+            digest += source.sha256.empty() ? std::wstring{ L"(none recorded)" } : ws(source.sha256);
+            digest += source.verified ? L" · verified" : L" · unverified";
+            if (source.stale) digest += L" · stale or no recorded access time";
+            auto digestBlock = mono(digest, nullptr);
+            Grid::SetRow(digestBlock, 2);
+            Grid::SetColumn(digestBlock, 1);
+            grid.Children().Append(digestBlock);
+
+            if (source.repeatedAcrossClis)
+            {
+                auto tag = makeStamp(L"also cited by " + joinCliNames(source.attributedClis), false, true);
+                tag.HorizontalAlignment(HorizontalAlignment::Right);
+                Grid::SetRow(tag, 2);
+                Grid::SetColumn(tag, 2);
+                grid.Children().Append(tag);
+            }
+
+            box.Child(grid);
+            return box;
+        };
+
+        if (!statusMessage.empty())
+        {
+            setSummary(false, 0, 0, 0, 0, 0, 0);
+            ResearchViewerStatusText().Text(Utf16(statusMessage));
+            co_return;
+        }
+        if (!projected.has_value())
+        {
+            setSummary(true, 0, 0, 0, 0, 0, 0);
+            ResearchViewerStatusText().Text(noFindings
+                ? L"No research findings are recorded for this project. Enter a question above and choose Run research."
+                : L"No research view could be projected.");
+            if (noFindings)
+            {
+                // The empty state states the same exact sentence as the status
+                // line and explains what asking does. It starts nothing.
+                auto empty = StackPanel();
+                empty.Spacing(8);
+                empty.MaxWidth(620);
+                empty.Margin(Thickness{ 2, 6, 2, 6 });
+
+                auto heading = TextBlock();
+                heading.Style(style(L"MayasabaBodyText"));
+                heading.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                heading.FontSize(16);
+                heading.Text(L"No research findings are recorded for this project.");
+                Automation::AutomationProperties::SetAutomationId(heading, L"ResearchViewerEmptyState");
+                Automation::AutomationProperties::SetName(heading,
+                    L"No research findings are recorded for this project.");
+                empty.Children().Append(heading);
+
+                empty.Children().Append(plain(
+                    L"Ask a question above and choose Run research to run one assignment. The same "
+                    L"frozen question goes separately to each agent, and every source is listed with "
+                    L"the CLI that cited it. A CLI that records no finding is shown as silent; nothing "
+                    L"is filled in on its behalf.",
+                    L"MayasabaMetaText", nullptr));
+
+                auto agents = StackPanel();
+                agents.Orientation(Orientation::Horizontal);
+                agents.Spacing(8);
+                auto const agentChip = [&style](std::wstring const& letter, std::wstring const& name)
+                {
+                    auto chip = Border();
+                    chip.Style(style(L"MayasabaSecondarySurface"));
+                    chip.Padding(Thickness{ 8, 4, 8, 4 });
+                    auto row = StackPanel();
+                    row.Orientation(Orientation::Horizontal);
+                    row.Spacing(6);
+                    auto mark = TextBlock();
+                    mark.FontFamily(Media::FontFamily{ L"Consolas" });
+                    mark.FontSize(11);
+                    mark.FontWeight(Windows::UI::Text::FontWeights::Bold());
+                    mark.Foreground(Token(L"MayasabaBrandBrush"));
+                    mark.Text(WideText(letter));
+                    row.Children().Append(mark);
+                    auto label = TextBlock();
+                    label.Style(style(L"MayasabaMicroText"));
+                    label.Text(WideText(name));
+                    row.Children().Append(label);
+                    chip.Child(row);
+                    return chip;
+                };
+                for (auto const& cli : std::vector<std::string>{ "hermes", "kilo-code", "claude-code" })
+                    agents.Children().Append(agentChip(cliLetter(cli), cliName(cli)));
+                empty.Children().Append(agents);
+
+                ResearchViewerList().Children().Append(empty);
+            }
+            co_return;
+        }
+
+        setSummary(true, projected->totals.findings, projected->totals.sources,
+                   projected->totals.sharedSources, projected->totals.contradictions,
+                   projected->totals.silentClis, projected->totals.verifiedSources);
+        // The projection's own records summary stays available to UIA on the
+        // strip instead of competing with the six cells as a second visible
+        // summary.
+        Automation::AutomationProperties::SetName(ResearchSummaryStrip(), WideText(
+            L"Research findings summary. " + ws(projected->summaryEn) +
+            (projected->blockedReasonEn.empty()
+                ? std::wstring{}
+                : L" " + ws(projected->blockedReasonEn))));
+
+        // The exact empty-findings sentence is used whenever no finding is
+        // recorded, even when sessions are: it never claims research ran.
+        ResearchViewerStatusText().Text(noFindings
+            ? L"No research findings are recorded for this project. Enter a question above and choose Run research."
+            : (projected->complete
+                ? L"Every recorded research question group is complete. This states the records only; it does not certify the claims as correct."
+                : L"This research view is INCOMPLETE: a recorded group is missing a participant, has an unverified source, an unresolved contradiction or is not complete. Absence of a finding is not agreement."));
+
         for (auto const& group : projected->groups)
         {
             bool const hasProblem = !group.missingParticipants.empty() ||
@@ -10043,175 +10430,190 @@ namespace winrt::Mayasaba::implementation
 
             auto card = Border();
             card.Style(style(L"MayasabaCardSurface"));
-            card.Padding(Thickness{ 12, 10, 12, 10 });
-            card.Margin(Thickness{ 0, 0, 0, 6 });
+            card.Padding(Thickness{ 14, 12, 14, 12 });
+            card.Margin(Thickness{ 0, 0, 0, 8 });
             card.BorderThickness(Thickness{ 1, 1, 1, 1 });
-            card.BorderBrush(brushFor(hasProblem, L"MayasabaAmberBrush"));
+            card.BorderBrush(hasProblem ? Token(L"MayasabaAmberBrush") : Token(L"MayasabaBorderBrush"));
 
             auto body = StackPanel();
-            body.Spacing(2);
+            body.Spacing(10);
 
             std::wstring const question = group.questionEn.empty()
                 ? std::wstring{ L"(no question text recorded)" }
                 : ws(group.questionEn);
 
-            auto title = TextBlock();
-            title.Style(style(L"MayasabaSectionText"));
-            title.TextWrapping(TextWrapping::Wrap);
-            title.Text(WideText(L"Research question: " + question));
-            body.Children().Append(title);
+            // The question is the most prominent line of the group.
+            auto questionBlock = TextBlock();
+            questionBlock.FontFamily(Media::FontFamily{ L"Cambria" });
+            questionBlock.FontSize(17);
+            questionBlock.TextWrapping(TextWrapping::Wrap);
+            questionBlock.IsTextSelectionEnabled(true);
+            questionBlock.Foreground(Token(L"MayasabaInkBrush"));
+            questionBlock.Text(WideText(question));
+            body.Children().Append(questionBlock);
 
-            std::wstring identity = L"Session: ";
-            identity += orNotRecorded(group.sessionId);
-            identity += L" · Question identity: ";
-            identity += orNotRecorded(group.questionId);
-            identity += L" · State: ";
-            identity += orNotRecorded(group.sessionState);
-            identity += L" · Approved epoch: ";
-            identity += std::to_wstring(group.approvedEpoch);
-            addLine(body, identity, nullptr);
-            addLine(body, L"Authorized scope digest: " + orNotRecorded(group.authorizedScopeDigest) +
-                L" · Context digest: " + orNotRecorded(group.contextDigest), nullptr);
+            // One compact meta line: session identity, state, epoch and scope
+            // digest, plus the context digest so no recorded identity is lost.
+            body.Children().Append(mono(
+                L"Session " + orNotRecorded(group.sessionId) +
+                L" · State " + orNotRecorded(group.sessionState) +
+                L" · Epoch " + std::to_wstring(group.approvedEpoch) +
+                L" · Scope " + orNotRecorded(group.authorizedScopeDigest) +
+                L" · Context " + orNotRecorded(group.contextDigest),
+                Token(L"MayasabaMutedBrush")));
 
-            std::wstring participants = L"Participating CLIs: ";
-            participants += group.participatingClis.empty()
-                ? std::wstring{ L"(none recorded)" }
-                : join(group.participatingClis);
-            addLine(body, participants, nullptr);
-            if (!group.missingParticipants.empty())
-                addLine(body, L"Required participants missing: " + join(group.missingParticipants) +
-                    L". A missing participant is never filled in by assuming agreement.",
-                    brushFor(true, L"MayasabaAmberBrush"));
-            if (!group.silentParticipants.empty())
-                addLine(body, L"Participating CLIs that recorded no finding: " +
-                    join(group.silentParticipants) + L".", brushFor(true, L"MayasabaAmberBrush"));
-
-            addLine(body, std::to_wstring(group.claims.size()) +
-                L" claim group(s) from the recorded findings.", nullptr);
+            auto lanes = StackPanel();
+            lanes.Spacing(14);
             for (auto const& claim : group.claims)
             {
-                auto claimTitle = TextBlock();
-                claimTitle.Style(style(L"MayasabaMicroText"));
-                claimTitle.TextWrapping(TextWrapping::Wrap);
-                claimTitle.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
-                claimTitle.Text(WideText(L"Claim: " +
-                    (claim.claimEn.empty() ? std::wstring{ L"(empty claim)" } : ws(claim.claimEn))));
-                body.Children().Append(claimTitle);
+                std::vector<Border> stamps;
+                stamps.push_back(makeStamp(claim.anyVerifiedSource ? L"VERIFIED" : L"UNVERIFIED",
+                    false, claim.anyVerifiedSource));
+                if (claim.contradicted)
+                    stamps.push_back(makeStamp(L"CONTRADICTED", true, false));
 
-                std::wstring producer = L"Produced by: ";
-                producer += claim.producingClis.empty()
-                    ? std::wstring{ L"(not recorded)" }
-                    : join(claim.producingClis);
-                producer += L" · Recorded finding(s): ";
-                producer += std::to_wstring(claim.findingIds.size());
-                producer += L" · Independent sources: ";
-                producer += std::to_wstring(claim.independentSourceCount);
-                producer += claim.anyVerifiedSource ? L" (at least one verified)" : L" (none verified)";
-                addLine(body, producer, nullptr);
+                auto content = StackPanel();
+                content.Spacing(5);
+                content.Children().Append(makeLaneHead(
+                    claim.producingClis.empty()
+                        ? std::wstring{ L"(CLI not recorded)" }
+                        : joinCliNames(claim.producingClis),
+                    stamps));
+
+                content.Children().Append(plain(
+                    claim.claimEn.empty() ? std::wstring{ L"(empty claim)" } : ws(claim.claimEn),
+                    L"MayasabaConversationText", nullptr));
 
                 bool const agreementOnly =
                     claim.producingClis.size() > 1 && claim.independentSourceCount <= 1;
-                addLine(body, L"Independence: " + ws(claim.independenceNoteEn),
-                    brushFor(agreementOnly, L"MayasabaAmberBrush"));
-                if (claim.contradicted)
-                    addLine(body, L"This claim is recorded as CONTRADICTED.",
-                        brushFor(true, L"MayasabaAmberBrush"));
+                content.Children().Append(plain(
+                    L"Independence: " + ws(claim.independenceNoteEn),
+                    L"MayasabaMicroText",
+                    agreementOnly ? Token(L"MayasabaAmberBrush") : nullptr));
 
                 if (claim.sources.empty())
-                    addLine(body, L"  No source is attributed to this claim.",
-                        brushFor(true, L"MayasabaAmberBrush"));
+                    content.Children().Append(plain(L"No source is attributed to this claim.",
+                        L"MayasabaMicroText", Token(L"MayasabaAmberBrush")));
                 for (auto const& source : claim.sources)
-                {
-                    std::wstring sourceLine = L"  Source: ";
-                    sourceLine += source.title.empty() ? ws(source.identity) : ws(source.title);
-                    sourceLine += L" · Origin: ";
-                    sourceLine += orNotRecorded(source.origin);
-                    sourceLine += L" · Verification: ";
-                    sourceLine += source.verified ? L"verified" : L"not verified";
-                    sourceLine += L" · Freshness: ";
-                    sourceLine += source.stale
-                        ? std::wstring{ L"stale or no recorded access time" }
-                        : (source.accessedAtUtc.empty()
-                            ? std::wstring{ L"no recorded access time" }
-                            : std::wstring{ L"accessed " } + ws(source.accessedAtUtc));
-                    sourceLine += L" · Cited ";
-                    sourceLine += std::to_wstring(source.citationCount);
-                    sourceLine += L" time(s) by ";
-                    sourceLine += source.attributedClis.empty()
-                        ? std::wstring{ L"(not recorded)" }
-                        : join(source.attributedClis);
-                    addLine(body, sourceLine,
-                        brushFor(!source.verified || source.stale, L"MayasabaAmberBrush"));
+                    content.Children().Append(makeSourceRow(source));
 
-                    std::wstring location = L"    ";
-                    location += orNotRecorded(source.pathOrUrl);
-                    if (source.startLine != 0 || source.endLine != 0)
-                    {
-                        location += L" · Lines ";
-                        location += std::to_wstring(source.startLine);
-                        location += L"-";
-                        location += std::to_wstring(source.endLine);
-                    }
-                    location += L" · Content hash: ";
-                    location += source.sha256.empty()
-                        ? std::wstring{ L"(none recorded; identity is origin plus path plus line range, which is weaker than content equality)" }
-                        : ws(source.sha256);
-                    addLine(body, location, nullptr);
-
-                    if (source.repeatedAcrossClis)
-                        addLine(body, L"    This one source is repeated by more than one CLI; repetition is not independent evidence.",
-                            brushFor(true, L"MayasabaAmberBrush"));
-                }
+                std::vector<std::wstring> letters;
+                for (auto const& cli : claim.producingClis) letters.push_back(cliLetter(cli));
+                lanes.Children().Append(wrapLane(letters, false, content));
             }
 
-            if (!group.contradictions.empty())
+            // A participating CLI with no finding, and a required CLI that did
+            // not participate, each get their own explicit lane. Neither is
+            // filled in by assuming agreement.
+            for (auto const& cli : group.silentParticipants)
             {
-                addLine(body, L"Recorded contradictions, both sides preserved:",
-                    brushFor(true, L"MayasabaAmberBrush"));
-                for (auto const& contradiction : group.contradictions)
-                {
-                    auto pair = Grid();
-                    pair.ColumnSpacing(8);
-                    auto leftColumn = ColumnDefinition();
-                    leftColumn.Width(StarLength());
-                    auto rightColumn = ColumnDefinition();
-                    rightColumn.Width(StarLength());
-                    pair.ColumnDefinitions().Append(leftColumn);
-                    pair.ColumnDefinitions().Append(rightColumn);
-
-                    auto left = TextBlock();
-                    left.Style(style(L"MayasabaMicroText"));
-                    left.TextWrapping(TextWrapping::Wrap);
-                    left.IsTextSelectionEnabled(true);
-                    left.Text(WideText(L"Finding " + ws(contradiction.leftFindingId) + L": " +
-                        (contradiction.leftClaimEn.empty()
-                            ? std::wstring{ L"(claim not recorded)" }
-                            : ws(contradiction.leftClaimEn))));
-                    Grid::SetColumn(left, 0);
-
-                    auto right = TextBlock();
-                    right.Style(style(L"MayasabaMicroText"));
-                    right.TextWrapping(TextWrapping::Wrap);
-                    right.IsTextSelectionEnabled(true);
-                    right.Text(WideText(L"Finding " + ws(contradiction.rightFindingId) + L": " +
-                        (contradiction.rightClaimEn.empty()
-                            ? std::wstring{ L"(linked finding is not recorded)" }
-                            : ws(contradiction.rightClaimEn))));
-                    Grid::SetColumn(right, 1);
-
-                    pair.Children().Append(left);
-                    pair.Children().Append(right);
-                    body.Children().Append(pair);
-                    addLine(body, ws(contradiction.noteEn),
-                        brushFor(!contradiction.resolved, L"MayasabaAmberBrush"));
-                }
+                auto content = StackPanel();
+                content.Spacing(4);
+                content.Children().Append(makeLaneHead(cliName(cli),
+                    { makeStamp(L"NO FINDING RECORDED", true, false) }));
+                content.Children().Append(plain(
+                    L"Session state: " + orNotRecorded(group.sessionState) +
+                    L". The CLI was admitted but recorded no finding; nothing is filled in on its behalf.",
+                    L"MayasabaMicroText", nullptr));
+                lanes.Children().Append(wrapLane({ cliLetter(cli) }, true, content));
+            }
+            for (auto const& cli : group.missingParticipants)
+            {
+                auto content = StackPanel();
+                content.Spacing(4);
+                content.Children().Append(makeLaneHead(cliName(cli),
+                    { makeStamp(L"REQUIRED PARTICIPANT MISSING", true, false) }));
+                content.Children().Append(plain(
+                    L"This CLI is required for three-agent research and did not participate in this question. Absence is not agreement.",
+                    L"MayasabaMicroText", nullptr));
+                lanes.Children().Append(wrapLane({ cliLetter(cli) }, true, content));
             }
 
-            addLine(body, L"Uncertainty: " + ws(group.uncertaintyEn),
-                brushFor(true, L"MayasabaAmberBrush"));
+            body.Children().Append(lanes);
+
+            // A contradiction keeps both sides facing each other under an
+            // amber rule. Neither side is dropped or resolved from one alone.
+            for (auto const& contradiction : group.contradictions)
+            {
+                auto block = Border();
+                block.BorderBrush(Token(L"MayasabaAmberBrush"));
+                block.BorderThickness(Thickness{ 3, 0, 0, 0 });
+                block.Padding(Thickness{ 12, 2, 0, 2 });
+                auto inner = StackPanel();
+                inner.Spacing(6);
+
+                auto label = TextBlock();
+                label.Style(style(L"MayasabaBodyText"));
+                label.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                label.Foreground(Token(L"MayasabaAmberBrush"));
+                label.Text(L"Contradiction");
+                inner.Children().Append(label);
+
+                auto facing = Grid();
+                facing.ColumnSpacing(14);
+                auto leftColumn = ColumnDefinition();
+                leftColumn.Width(StarLength());
+                auto ruleColumn = ColumnDefinition();
+                ruleColumn.Width(GridLengthHelper::FromPixels(1));
+                auto rightColumn = ColumnDefinition();
+                rightColumn.Width(StarLength());
+                facing.ColumnDefinitions().Append(leftColumn);
+                facing.ColumnDefinitions().Append(ruleColumn);
+                facing.ColumnDefinitions().Append(rightColumn);
+
+                auto const side = [&](int column, std::vector<std::string> const& clis,
+                                      std::string const& claimText, std::wstring const& missingText)
+                {
+                    auto stack = StackPanel();
+                    stack.Spacing(3);
+                    stack.Children().Append(mono(
+                        clis.empty() ? std::wstring{ L"CLI not recorded" } : joinCliNames(clis),
+                        nullptr));
+                    stack.Children().Append(plain(
+                        claimText.empty() ? missingText : ws(claimText),
+                        L"MayasabaBodyText", nullptr));
+                    Grid::SetColumn(stack, column);
+                    return stack;
+                };
+                facing.Children().Append(side(0, contradiction.leftProducingClis,
+                    contradiction.leftClaimEn, L"(claim not recorded)"));
+
+                auto rule = Border();
+                rule.Background(Token(L"MayasabaLineBrush"));
+                Grid::SetColumn(rule, 1);
+                facing.Children().Append(rule);
+
+                facing.Children().Append(side(2, contradiction.rightProducingClis,
+                    contradiction.rightClaimEn, L"(linked finding is not recorded)"));
+
+                inner.Children().Append(facing);
+                inner.Children().Append(plain(ws(contradiction.noteEn), L"MayasabaMicroText",
+                    contradiction.resolved ? nullptr : Token(L"MayasabaAmberBrush")));
+                block.Child(inner);
+                body.Children().Append(block);
+            }
+
+            // The closing ledger: what the records leave unknown, stated
+            // rather than implied.
+            auto unknownBlock = Border();
+            unknownBlock.BorderBrush(Token(L"MayasabaLineBrush"));
+            unknownBlock.BorderThickness(Thickness{ 0, 1, 0, 0 });
+            unknownBlock.Padding(Thickness{ 0, 10, 0, 0 });
+            auto unknownBody = StackPanel();
+            unknownBody.Spacing(4);
+            auto unknownTitle = TextBlock();
+            unknownTitle.Style(style(L"MayasabaBodyText"));
+            unknownTitle.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            unknownTitle.Text(L"What remains unknown");
+            unknownBody.Children().Append(unknownTitle);
+            unknownBody.Children().Append(plain(ws(group.uncertaintyEn), L"MayasabaBodyText", nullptr));
+            unknownBlock.Child(unknownBody);
+            body.Children().Append(unknownBlock);
+
             if (group.truncated)
-                addLine(body, L"This question group is truncated at the bounded maximum, so it is incomplete.",
-                    brushFor(true, L"MayasabaAmberBrush"));
+                body.Children().Append(plain(
+                    L"This question group is truncated at the bounded maximum, so it is incomplete.",
+                    L"MayasabaMicroText", Token(L"MayasabaAmberBrush")));
 
             Automation::AutomationProperties::SetName(card, WideText(
                 L"Research question group. " + question + L". " +

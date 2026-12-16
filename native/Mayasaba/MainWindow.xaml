@@ -1596,17 +1596,104 @@
                             <FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons" FontSize="12"/>
                         </Button>
                     </Grid>
-                    <TextBlock x:Name="ResearchViewerStatusText" Grid.Row="1" TextWrapping="Wrap"
+                    <!-- Summary strip: six labelled cells, one per projected
+                         total (ResearchViewerProjection::totals). Every value
+                         carries its own label and is set in code; there is no
+                         middle-dot meta string. Contradictions and silent CLIs
+                         are the two cells that call for judgment and take the
+                         attention colour only when their value is non-zero.
+                         Values are set only by a load: they read "unknown"
+                         until one states them, so a failed read never shows a
+                         fabricated zero. -->
+                    <Grid x:Name="ResearchSummaryStrip" Grid.Row="1" ColumnSpacing="14"
+                          AutomationProperties.AutomationId="ResearchSummaryStrip"
+                          AutomationProperties.Name="Research findings summary">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" BorderBrush="{ThemeResource MayasabaLineBrush}"
+                                BorderThickness="0,0,1,0" Padding="0,0,10,0">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Findings" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                <TextBlock x:Name="ResearchSummaryFindingsValue" Text=""
+                                           FontFamily="Consolas" FontSize="15" FontWeight="SemiBold"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource MayasabaInkBrush}"
+                                           AutomationProperties.AutomationId="ResearchSummaryFindingsValue"
+                                           AutomationProperties.Name="Findings"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="1" BorderBrush="{ThemeResource MayasabaLineBrush}"
+                                BorderThickness="0,0,1,0" Padding="0,0,10,0">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Sources" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                <TextBlock x:Name="ResearchSummarySourcesValue" Text=""
+                                           FontFamily="Consolas" FontSize="15" FontWeight="SemiBold"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource MayasabaInkBrush}"
+                                           AutomationProperties.AutomationId="ResearchSummarySourcesValue"
+                                           AutomationProperties.Name="Sources"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="2" BorderBrush="{ThemeResource MayasabaLineBrush}"
+                                BorderThickness="0,0,1,0" Padding="0,0,10,0">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Shared sources" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                <TextBlock x:Name="ResearchSummarySharedSourcesValue" Text=""
+                                           FontFamily="Consolas" FontSize="15" FontWeight="SemiBold"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource MayasabaInkBrush}"
+                                           AutomationProperties.AutomationId="ResearchSummarySharedSourcesValue"
+                                           AutomationProperties.Name="Shared sources"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="3" BorderBrush="{ThemeResource MayasabaLineBrush}"
+                                BorderThickness="0,0,1,0" Padding="0,0,10,0">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Contradictions" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                <TextBlock x:Name="ResearchSummaryContradictionsValue" Text=""
+                                           FontFamily="Consolas" FontSize="15" FontWeight="SemiBold"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource MayasabaInkBrush}"
+                                           AutomationProperties.AutomationId="ResearchSummaryContradictionsValue"
+                                           AutomationProperties.Name="Contradictions"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="4" BorderBrush="{ThemeResource MayasabaLineBrush}"
+                                BorderThickness="0,0,1,0" Padding="0,0,10,0">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Silent CLIs" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                <TextBlock x:Name="ResearchSummarySilentClisValue" Text=""
+                                           FontFamily="Consolas" FontSize="15" FontWeight="SemiBold"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource MayasabaInkBrush}"
+                                           AutomationProperties.AutomationId="ResearchSummarySilentClisValue"
+                                           AutomationProperties.Name="Silent CLIs"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Column="5">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Verified sources" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource MayasabaMutedBrush}"/>
+                                <TextBlock x:Name="ResearchSummaryVerifiedSourcesValue" Text=""
+                                           FontFamily="Consolas" FontSize="15" FontWeight="SemiBold"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource MayasabaInkBrush}"
+                                           AutomationProperties.AutomationId="ResearchSummaryVerifiedSourcesValue"
+                                           AutomationProperties.Name="Verified sources"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                    <TextBlock x:Name="ResearchViewerStatusText" Grid.Row="2" TextWrapping="Wrap"
                                Style="{StaticResource MayasabaMicroText}"
                                Foreground="{ThemeResource MayasabaMutedBrush}"
                                AutomationProperties.LiveSetting="Polite"
                                AutomationProperties.AutomationId="ResearchViewerStatusText"
                                AutomationProperties.Name="Research findings status"/>
-                    <TextBlock x:Name="ResearchViewerSummaryText" Grid.Row="2" TextWrapping="Wrap"
-                               Style="{StaticResource MayasabaMicroText}"
-                               Foreground="{ThemeResource MayasabaMutedBrush}"
-                               AutomationProperties.AutomationId="ResearchViewerSummaryText"
-                               AutomationProperties.Name="Research findings summary"/>
                     <!-- The request entry: one question and one explicit run. The
                          handler refuses an empty question and reports why nothing
                          ran; no CLI is launched from XAML or from UI code. -->
