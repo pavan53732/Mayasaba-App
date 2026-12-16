@@ -1202,6 +1202,141 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // Test 5c: context coverage is derived from manifest evidence, never assumed
+    // ------------------------------------------------------------------
+    void TestContextCoverageIsDerived()
+    {
+        InMemoryPlanSyncRepository repo;
+        ContextSynchronizer context(repo);
+
+        auto baseSnapshot = [](std::string project, std::string id) {
+            PlanContextSnapshot s;
+            s.projectId = std::move(project);
+            s.snapshotId = std::move(id);
+            s.requestId = "req-" + s.snapshotId;
+            s.approvedEpoch = 1;
+            s.graphRevision = 1;
+            s.graphDigest = "graph-cov";
+            s.requirementIds = { "REQ-COV" };
+            s.decisionIds = { "DEC-COV" };
+            s.taskContractDigests = { "tc-COV" };
+            return s;
+        };
+
+        // An unobserved source set is UNKNOWN, not COMPLETE.
+        {
+            PlanContextSnapshot empty;
+            empty.projectId = "proj-cov-empty";
+            empty.requestId = "req-empty";
+            empty.approvedEpoch = 1;
+            empty.graphRevision = 1;
+            auto const reg = context.RegisterSnapshot(empty);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "UNKNOWN");
+        }
+
+        // A well-formed manifest matching the referenced sources is COMPLETE.
+        {
+            auto const reg = context.RegisterSnapshot(baseSnapshot("proj-cov-a", "snap-cov-a"));
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "COMPLETE");
+        }
+
+        // A caller's malformed manifest is replaced by the controller-derived one;
+        // a malformed stored manifest is covered by the barrier case below.
+        {
+            auto s = baseSnapshot("proj-cov-b", "snap-cov-b");
+            s.sourceManifestJson = "{not json";
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "COMPLETE");
+            EXPECT(reg.value->sourceManifestJson.find("graph-cov") != std::string::npos);
+        }
+
+        // A caller-supplied manifest is not trusted: the controller derives and
+        // stores the manifest from the snapshot's own references.
+        {
+            auto s = baseSnapshot("proj-cov-c", "snap-cov-c");
+            s.sourceManifestJson = "[{\"id\":\"other\",\"kind\":\"graph\"}]";
+            s.coverageResult = "COMPLETE";
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "COMPLETE");
+            EXPECT(reg.value->sourceManifestJson.find("graph-cov") != std::string::npos);
+        }
+
+        // Omitted dependencies degrade a matching manifest to PARTIAL.
+        {
+            auto s = baseSnapshot("proj-cov-d", "snap-cov-d");
+            s.omittedDependenciesJson = "[\"dep-omitted\"]";
+            s.coverageResult = "COMPLETE";
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "PARTIAL");
+        }
+
+        // A more conservative caller label is preserved.
+        {
+            auto s = baseSnapshot("proj-cov-e", "snap-cov-e");
+            s.coverageResult = "PARTIAL";
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "PARTIAL");
+        }
+
+        // An unregistered label is not a coverage claim; it reads as UNKNOWN.
+        {
+            auto s = baseSnapshot("proj-cov-f", "snap-cov-f");
+            s.coverageResult = "TOTALLY_FINE";
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "UNKNOWN");
+        }
+
+        // The barrier re-derives coverage: a stored COMPLETE label cannot satisfy
+        // the gate when the stored manifest does not prove it, even with all three
+        // APPLIED receipts.
+        auto seedBarrier = [&](std::string const& proj, std::uint64_t epoch,
+                               std::string manifest) {
+            PlanContextSnapshot seeded = baseSnapshot(proj, "snap-" + proj);
+            seeded.approvedEpoch = epoch;
+            seeded.contextVersion = 1;
+            seeded.state = "FROZEN";
+            seeded.coverageResult = "COMPLETE";
+            seeded.sourceManifestJson = std::move(manifest);
+            auto const digest = ContextSynchronizer::ComputeSnapshotDigest(seeded);
+            EXPECT(digest.has_value());
+            seeded.contextDigest = *digest;
+            std::string err;
+            EXPECT(repo.CreateContextSnapshot(seeded, err));
+            for (char const* cli : { "hermes", "kilo-code", "claude-code" })
+            {
+                ContextApplicationRequest req;
+                req.barrierId = "barrier-" + proj;
+                req.snapshotId = seeded.snapshotId;
+                req.projectId = proj;
+                req.approvedEpoch = epoch;
+                req.contextDigest = seeded.contextDigest;
+                req.cliKey = cli;
+                req.sessionId = std::string("sess-") + cli;
+                req.envelopeId = std::string("rcpt-") + cli;
+                req.observationMethod = "controller-verified test receipt";
+                req.appliedAtUtc = "2026-12-16T00:00:00.000Z";
+                EXPECT(context.RecordApplication(req).ok);
+            }
+            auto const barrier = context.EvaluateBarrier(proj, epoch, seeded.contextDigest);
+            EXPECT(barrier.snapshotFound);
+            EXPECT(barrier.snapshotValid);
+            EXPECT(!barrier.completeCoverage);
+            EXPECT(!barrier.allApplied);
+            EXPECT(!context.AllThreeApplied(proj, epoch, seeded.contextDigest));
+        };
+        seedBarrier("proj-cov-seeded", 3, "not json");
+        // Well-formed, but it lists only the graph: coverage is PARTIAL, not COMPLETE.
+        seedBarrier("proj-cov-seeded-2", 4, "[{\"id\":\"graph-cov\",\"kind\":\"graph\"}]");
+    }
+
+    // ------------------------------------------------------------------
     // Test 6: Storage reopen persistence & quarantine admission enforcement
     // ------------------------------------------------------------------
     void TestUnifiedStorageReopenAndQuarantine()
@@ -1353,6 +1488,7 @@ int main()
     Run("M3-6", "Unified Storage reopen persistence & quarantine admission refusal", TestUnifiedStorageReopenAndQuarantine);
     Run("M3-7", "Context Synchronizer ownership, idempotency and all-three barrier", TestContextSynchronizerOwnershipAndBarrier);
     Run("M3-8", "Research assignment authority record persistence, idempotency & guards", TestResearchAssignmentAuthority);
+    Run("M3-9", "Context coverage is derived from validated manifest evidence", TestContextCoverageIsDerived);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

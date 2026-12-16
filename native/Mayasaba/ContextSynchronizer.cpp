@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <ctime>
 #include <exception>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <utility>
@@ -224,6 +225,122 @@ namespace mayasaba::plansync
     {
     }
 
+    namespace
+    {
+        // UNKNOWN < PARTIAL < COMPLETE. An unregistered label ranks as UNKNOWN, so a
+        // caller can never widen coverage by supplying a string the policy does not
+        // know.
+        int CoverageRank(std::string const& label)
+        {
+            if (label == "COMPLETE") return 2;
+            if (label == "PARTIAL") return 1;
+            return 0;
+        }
+
+        std::string NormalizeCoverageLabel(std::string const& label)
+        {
+            return CoverageRank(label) > 0 ? label : std::string("UNKNOWN");
+        }
+
+        bool CanonicalJsonOrFalse(std::string const& raw, std::string& out)
+        {
+            auto const result = mayasaba::canonical::Canonicalize(raw);
+            if (!result.ok()) return false;
+            out = result.bytes;
+            return true;
+        }
+
+        bool HasEmptyOrDuplicateIdentity(std::vector<std::string> const& ids)
+        {
+            std::set<std::string> seen;
+            for (auto const& id : ids)
+            {
+                if (id.empty() || !seen.insert(id).second) return true;
+            }
+            return false;
+        }
+    }
+
+    SnapshotCoverage EvaluateSnapshotCoverage(PlanContextSnapshot const& snapshot)
+    {
+        SnapshotCoverage out;
+
+        std::string manifest;
+        if (!CanonicalJsonOrFalse(snapshot.sourceManifestJson, manifest))
+        {
+            out.reasonEn = "The source manifest is missing or not valid JSON; coverage is unknown.";
+            return out;
+        }
+        std::string omitted;
+        if (!CanonicalJsonOrFalse(snapshot.omittedDependenciesJson, omitted))
+        {
+            out.reasonEn = "The omitted-dependency record is not valid JSON; coverage is unknown.";
+            return out;
+        }
+        if (omitted != "[]")
+        {
+            out.label = "PARTIAL";
+            out.reasonEn = "Dependencies were omitted from this context.";
+            return out;
+        }
+        if (manifest == "[]")
+        {
+            out.reasonEn = "The source manifest records no sources; absence is not complete coverage.";
+            return out;
+        }
+
+        // The reference identities are carried only while the record is fresh: the
+        // SQLite projection stores the digest payload, the manifest and the label,
+        // but not the individual reference fields. When they are present, compare
+        // the manifest against them exactly - a manifest that lists fewer or
+        // different sources than the snapshot uses is not complete coverage,
+        // however well-formed it is. When they are absent, only the evidence that
+        // was persisted can be validated, and that limit is stated rather than
+        // papered over.
+        bool const carriesReferences = !snapshot.graphDigest.empty() ||
+            !snapshot.requirementIds.empty() || !snapshot.decisionIds.empty() ||
+            !snapshot.taskContractDigests.empty();
+        if (carriesReferences)
+        {
+            std::string expected;
+            if (!CanonicalJsonOrFalse(SerializePlanSourceManifest(snapshot), expected))
+            {
+                out.reasonEn = "The expected source manifest could not be derived; coverage is unknown.";
+                return out;
+            }
+            if (manifest != expected)
+            {
+                out.label = "PARTIAL";
+                out.reasonEn = "The source manifest does not match the sources this snapshot references.";
+                return out;
+            }
+            if (HasEmptyOrDuplicateIdentity(snapshot.requirementIds) ||
+                HasEmptyOrDuplicateIdentity(snapshot.decisionIds) ||
+                HasEmptyOrDuplicateIdentity(snapshot.taskContractDigests))
+            {
+                out.label = "PARTIAL";
+                out.reasonEn = "The snapshot carries an empty or duplicate source identity.";
+                return out;
+            }
+            if (snapshot.graphDigest.empty())
+            {
+                out.label = "PARTIAL";
+                out.reasonEn = "The snapshot names no graph digest.";
+                return out;
+            }
+            if (snapshot.taskContractDigests.empty())
+            {
+                out.label = "PARTIAL";
+                out.reasonEn = "The snapshot references no task contracts.";
+                return out;
+            }
+        }
+
+        out.label = "COMPLETE";
+        out.reasonEn = "The source manifest is well-formed and non-empty with no omitted dependency.";
+        return out;
+    }
+
     std::optional<std::string> ContextSynchronizer::ComputeSnapshotDigest(
         PlanContextSnapshot const& snapshot)
     {
@@ -245,7 +362,6 @@ namespace mayasaba::plansync
         if (snapshot.createdAtUtc.empty()) snapshot.createdAtUtc = UtcTimestampNow();
         if (snapshot.updatedAtUtc.empty()) snapshot.updatedAtUtc = snapshot.createdAtUtc;
         if (snapshot.state.empty()) snapshot.state = "FROZEN";
-        if (snapshot.coverageResult.empty()) snapshot.coverageResult = "COMPLETE";
         if (snapshot.purpose.empty()) snapshot.purpose = "TURN";
 
         auto const digest = ComputeSnapshotDigest(snapshot);
@@ -258,6 +374,18 @@ namespace mayasaba::plansync
         snapshot.contextDigest = *digest;
         snapshot.canonicalPayload = SerializePlanSnapshotForDigest(snapshot);
         snapshot.sourceManifestJson = SerializePlanSourceManifest(snapshot);
+
+        // Coverage is derived, never assumed, and it is derived from the manifest
+        // that will actually be stored. A caller may be more conservative than the
+        // manifest proves (a source it knows is unobserved), but it can never widen
+        // coverage past what the validated manifest supports.
+        auto const derivedCoverage = EvaluateSnapshotCoverage(snapshot);
+        std::string const requestedCoverage = NormalizeCoverageLabel(snapshot.coverageResult);
+        snapshot.coverageResult =
+            !snapshot.coverageResult.empty() &&
+                    CoverageRank(requestedCoverage) < CoverageRank(derivedCoverage.label)
+                ? requestedCoverage
+                : derivedCoverage.label;
 
         try
         {
@@ -433,6 +561,40 @@ namespace mayasaba::plansync
             if (query.reasonEn.empty())
                 query.reasonEn = "The owning context barrier could not be evaluated.";
             return query;
+        }
+
+        // A stored COMPLETE label is not proof: re-derive coverage from the stored
+        // manifest so a malformed, missing or mismatched manifest blocks the gate
+        // even when the label says COMPLETE.
+        if (query.snapshotFound && query.completeCoverage)
+        {
+            try
+            {
+                auto const snapshot = store_.LoadContextSnapshotByDigest(
+                    projectId, approvedEpoch, contextDigest);
+                if (!snapshot.has_value())
+                {
+                    query.completeCoverage = false;
+                    query.reasonEn =
+                        "The context snapshot could not be reloaded to validate its coverage.";
+                }
+                else
+                {
+                    auto const derived = EvaluateSnapshotCoverage(*snapshot);
+                    if (derived.label != "COMPLETE")
+                    {
+                        query.completeCoverage = false;
+                        query.reasonEn =
+                            "Stored coverage is COMPLETE but the source manifest does not prove it: " +
+                            derived.reasonEn;
+                    }
+                }
+            }
+            catch (std::exception const& ex)
+            {
+                query.completeCoverage = false;
+                query.reasonEn = std::string("Coverage could not be validated: ") + ex.what();
+            }
         }
 
         bool const verifiablyReady =

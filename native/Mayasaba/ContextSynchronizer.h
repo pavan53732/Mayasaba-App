@@ -36,7 +36,12 @@ namespace mayasaba::plansync
         std::uint64_t graphRevision{ 0 };
         std::uint64_t contextVersion{ 0 };
         std::string purpose{ "TURN" };
-        std::string coverageResult{ "COMPLETE" }; // COMPLETE | PARTIAL | UNKNOWN
+        // COMPLETE | PARTIAL | UNKNOWN; empty means the caller makes no claim.
+        // There is deliberately no COMPLETE default: coverage is derived from
+        // validated manifest evidence at registration, and an unobserved source
+        // set is never assumed complete. A non-empty claim can only narrow the
+        // derived result, never widen it.
+        std::string coverageResult;
         std::string state{ "FROZEN" };            // FROZEN | DELIVERED | APPLIED | STALE | ...
         std::string graphDigest;
         std::vector<std::string> requirementIds;
@@ -91,6 +96,21 @@ namespace mayasaba::plansync
         std::size_t snapshotsInvalidated{ 0 };
         std::string errorEn;
     };
+
+    // Derived coverage of one snapshot's source manifest. COMPLETE is returned
+    // only when the manifest is well-formed JSON, non-empty, matches exactly the
+    // sources the snapshot references, carries no empty or duplicate identity,
+    // names a graph and at least one task contract, and records no omitted
+    // dependency. A stored coverage label is never proof on its own.
+    struct SnapshotCoverage
+    {
+        std::string label{ "UNKNOWN" }; // COMPLETE | PARTIAL | UNKNOWN
+        std::string reasonEn;
+    };
+
+    // Pure: no IO, no store access. Validates sourceManifestJson and
+    // omittedDependenciesJson against the references the snapshot itself carries.
+    SnapshotCoverage EvaluateSnapshotCoverage(PlanContextSnapshot const& snapshot);
 
     // Verified inputs for one CLI application. The synchronizer constructs the
     // owning record; callers do not supply an authority-bearing state.

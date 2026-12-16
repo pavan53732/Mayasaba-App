@@ -8121,3 +8121,32 @@ These are unchanged by a green matrix. The full audit is in AGENTS.md §17.26 an
 - Code: the R05 retention classes (30-day operational log/diagnostic window, 7-day unreferenced-blob grace after a durable scan, opt-in 365-day history expiry) are still declared gaps; context snapshot coverage is defaulted to `COMPLETE` rather than computed from a manifest; per-CLI web-tool capability is not observed; MCF dead-letter replay/expiry/supersede have Storage APIs and tests but no product driver.
 - Policy decisions for the user: restore-and-migrate for pre-v8 backups; the staging-grace anchor; what observation could earn `VERIFIED` for a research citation; automated versus explicit dead-letter replay; whether a research assignment is single-use.
 - Environment-gated: live three-CLI turns and live research (installed CLIs cannot initialize under the required confinement; no admitted web tools), OLE drag-drop criteria 11/12, real display scale, signed/live MSI lifecycle, I8 release matrix, C10 I3 per-profile containment certification.
+
+## 54. Context Synchronizer coverage derived from manifest evidence (2026-12-16)
+
+Base revision `cb4d98d`. This closes one source-level gap named in §53.3. It is not a full-matrix run and it makes no native UI claim.
+
+### 54.1 What changed
+
+- `ContextSynchronizer.h`: `PlanContextSnapshot::coverageResult` no longer defaults to `COMPLETE`. The default is empty, meaning "the caller makes no claim"; the documented values are `COMPLETE | PARTIAL | UNKNOWN`.
+- `ContextSynchronizer.h/.cpp`: new pure `EvaluateSnapshotCoverage(snapshot)`. It canonicalizes `sourceManifestJson` and `omittedDependenciesJson` with `mayasaba-jcs-1` and returns `COMPLETE` only when the manifest is valid JSON, non-empty, matches exactly the sources the snapshot references, carries no empty or duplicate identity, names a graph and at least one task contract, and records no omitted dependency. Invalid or missing JSON is `UNKNOWN`; a mismatch, an omitted dependency, an empty/duplicate identity, or missing graph/task-contract references is `PARTIAL`.
+- `RegisterSnapshot` derives coverage from the manifest it actually stores (the controller-derived one, never the caller's string). A caller label can only narrow the result (`UNKNOWN < PARTIAL < COMPLETE`); an unregistered label ranks as `UNKNOWN`.
+- `EvaluateBarrier` re-derives coverage from the stored record before the all-three gate. A stored `COMPLETE` label over a malformed, empty or mismatched manifest can no longer satisfy the barrier even with three `APPLIED` receipts.
+
+### 54.2 Limit, stated rather than papered over
+
+The SQLite context-snapshot projection stores the digest payload, manifest, omitted-dependency record and label, but not `graph_digest`, `requirement_ids`, `decision_ids` or `task_contract_digests` (`Storage.cpp:14189-14208`). A reloaded row therefore cannot be compared against its references; the barrier validates what was persisted and compares references only when the record carries them (the in-memory store, and fresh registrations). No second JSON parser was added to mine the canonical payload. Real reference coverage also needs `RepositoryManifest`, which does not exist.
+
+### 54.3 Executed checks
+
+- `council_tests.vcxproj` Release x64: build exit 0. `council_tests.exe`: 9 passed, 0 failed (M3-9 is the new coverage group).
+- `evidence_grammar_tests.vcxproj`: build exit 0; 7 passed, 0 failed of 7.
+- `workflow_integration_tests.vcxproj`: build exit 0; W-1 and W-2 PASSED.
+- `council_comparison_tests.vcxproj`: build exit 0; 83 checks executed, 0 failed.
+- Controlling mutation 1 (restore `snapshot.coverageResult = "COMPLETE";` in `RegisterSnapshot`), rebuilt with `/t:Rebuild`: M3-9 FAILs at the empty-source assertion (`coverageResult == "UNKNOWN"`). Restored source verified byte-identical by SHA-256 `26691553af9cba546f2cd426dab12d8e5b31310ebc67a5b568e6d5f1d76c12ed`.
+- Controlling mutation 2 (disable the barrier re-derivation), rebuilt with `/t:Rebuild`: M3-9 FAILs at `!barrier.completeCoverage` for the seeded malformed-manifest case. Restored and re-run: 9 passed, 0 failed.
+
+### 54.4 Not verified
+
+- The app project did not build for this change: uncommitted concurrent edits by another agent in this checkout (`MainWindow.xaml.cpp:10008-10013`, lambda capture `C3493`) break it independently of this work. Per AGENTS.md §12 those files were left untouched.
+- No native GUI run, no live CLI run, no MSI check. The executable/XBF identity of §53 does not describe any binary of this change.
