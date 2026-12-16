@@ -8335,3 +8335,13 @@ Result (second run): exit 0, **ALL E2E WINUI WORKFLOW TESTS PASSED**.
 - Test B, mid-work interruption: interrupted while a task was `RUNNING`, relaunched, reconciled, resumed and delivered.
 
 Run mode: controlled mock CLIs (`mock_cli.exe`), not live agents. Screenshots are retained in the run directory.
+
+## 65. Interaction walkthrough (2026-12-17)
+
+Same artifact as §58-§64 (`ccd9773`), serialized, against the interaction-walkthrough store.
+
+`C:\Python314\python.exe native\tests\walkthrough_run.py`
+
+Result: exit 0, **ALL NATIVE UI INTERACTION WALKTHROUGH CHECKS PASSED**: search closed and reopened with pagination reset to page 0, a changed query cleared stale items and rendered fresh filtered results, and an older-message navigation from an exact search result closed search and scrolled the message into view. The process was terminated and cleaned up.
+
+With §58-§65 the GUI matrix recorded for this artifact is: full UI acceptance, accessibility, Phase 2/3, Phase 4A, turn verification, end-to-end workflow and the walkthrough. Criteria 11/12 (OLE drag-drop), C6/C7 accessibility checks and the live three-CLI journey remain the only environment-limited items.
