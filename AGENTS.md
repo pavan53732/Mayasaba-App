@@ -704,7 +704,7 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A summary strip is driven by the owner projection's structured totals, never by prose re-parsed in the UI.** Findings, sources, shared sources, contradictions, silent CLIs and verified sources are computed once in `ResearchViewerProjection` (with tests) and only displayed by the window; recomputing their meaning in the UI would create a second source of truth.
 - **No observation is not zero.** A summary cell whose store read failed reads "unknown"; a fabricated 0 would assert that nothing was recorded, which was never observed.
 
-### 17.27 Durable rules from the context-coverage derivation (2026-12-16)
+### 17.28 Durable rules from the context-coverage derivation (2026-12-16)
 
 - **A persisted projection is not the owner record.** The SQLite context-snapshot row stores the digest payload, manifest, omitted-dependency record and label, but not the reference identities (`graph_digest`, requirement/decision/task-contract ids) that the manifest describes. A check that reloads the row can validate only what was persisted; derive coverage where the references exist (registration) and, at the gate, validate the persisted evidence while stating the limit. Do not silently treat "cannot compare" as "matches".
 - **A default value is a claim, and a conservative default can suppress the derivation it is meant to protect.** `coverageResult` defaulted to `COMPLETE` (an assumption); defaulting it to `UNKNOWN` instead made every caller who sets nothing stay `UNKNOWN` even when the manifest proved completeness. The correct default is empty ("no caller claim"), so the derived value governs unless the caller explicitly narrows it.

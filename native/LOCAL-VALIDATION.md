@@ -8150,20 +8150,20 @@ The SQLite context-snapshot projection stores the digest payload, manifest, omit
 
 - The app project did not build for this change: uncommitted concurrent edits by another agent in this checkout (`MainWindow.xaml.cpp:10008-10013`, lambda capture `C3493`) break it independently of this work. Per AGENTS.md §12 those files were left untouched.
 - No native GUI run, no live CLI run, no MSI check. The executable/XBF identity of §53 does not describe any binary of this change.
-## 54. Redesigned research findings sheet (2026-12-16)
+## 55. Redesigned research findings sheet (2026-12-16)
 
 Artifact identity:
 
 - `Mayasaba.exe` SHA-256 `A7B0A0C33754B833D1C2CA2A3B374898E135277C360805DB5DE56468FFDF9F99`
 - `MainWindow.xbf` SHA-256 `4FD24B99AAE5A7CB1B2EE3C62AF4715E0B6AA17EABBDC2826D4CFD6F7F1A295A`
 
-### 54.1 Implemented
+### 55.1 Implemented
 
 - **Projection**: `ResearchViewerTotals` (findings, sources, sharedSources, contradictions, silentClis, verifiedSources) on `ResearchViewerProjection`, and producing-CLI lists on each contradiction. Identities are counted once across claims; a missing linked finding yields an empty producer list, never a guess.
 - **Sheet rendering** (`MainWindow.xaml.cpp`): a six-cell summary strip reading the projection totals (Contradictions and Silent CLIs take the attention colour only when non-zero; an unreadable store leaves every cell "unknown", never a fabricated zero); per question group a prominent question, one metadata line, claim lanes with a participation notch per producing CLI, VERIFIED/UNVERIFIED/CONTRADICTED stamps, the independence note (amber when agreement rests on one source), and monospace source rows showing origin, title, path/URL, digest, access time and an "also cited by" tag for a source repeated across CLIs; explicit lanes for silent and missing participants; contradiction blocks with facing columns and their producers; a closing "What remains unknown" block; and an empty state that states the exact no-findings sentence. The bounded question list remains the only star row, and the request entry, Escape close and focus restore are unchanged.
 - Integration fixed a compile error the UI agent could not see: the summary lambda and its inner helper called member functions without capturing `this` (C3493/C2352).
 
-### 54.2 Executed results
+### 55.2 Executed results
 
 | Suite | Result |
 |---|---|
@@ -8173,7 +8173,7 @@ Artifact identity:
 | `test_accessibility_native.py` | exit 0: 18 PASS, 2 INCONCLUSIVE (C6/C7 environment limits), 0 FAIL; C13 passes with the summary-strip and empty-state assertions |
 | `test_full_ui_acceptance.py` | exit 0: 20 PASS, 3 INCONCLUSIVE (criteria 11/12 OLE drag-drop; criterion 20 reduced-motion setting not observed), 0 FAIL, 0 NOT_RUN |
 
-### 54.3 Remaining limitations
+### 55.3 Remaining limitations
 
 - No live research data exists in this environment, so the group rendering is exercised by projection fixtures and the empty state, not by a real three-CLI research run; C6/C7 and criteria 11/12/20 remain environment-limited.
 - The WinUI implementation follows the HTML concept in `scratch/research-sheet-concept.html` but was not compared pixel by pixel.
