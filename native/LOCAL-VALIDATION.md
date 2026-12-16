@@ -8310,3 +8310,16 @@ Same artifact as §58-§61 (`ccd9773`), serialized.
 - Third run: exit 0, **9/9 PASS**, including `restart_recovery_docked_chat` (restored draft, verified end-caret endpoints).
 
 This is harness evidence only. It also illustrates the AGENTS.md §13 rule: a UI postcondition must be polled, never sampled once.
+
+## 63. Turn verification (2026-12-17)
+
+Same artifact as §58-§62 (`ccd9773`), isolated copy of the seeded store, serialized.
+
+`MAYASABA_EVIDENCE_DIR=<run> C:\Python314\python.exe native\tests\verify_turn_native.py`
+
+Result: exit 0, three groups PASS:
+- `live_post_commit_receipt_loss_reconciliation`: a committed submission whose receipt was withheld in the UI was reconciled through Reconcile Send to exactly one DB row and one docked message.
+- `live_machine_cli_start_refusal`: Start refused cleanly on this machine's CLI tie/missing pin (Hermes and Claude require explicit executable selection); no reply was produced.
+- `controlled_cli_e2e_conversation_stop_restart`: Start, two turns with the expected writer rotation and Show details, a Stop that cancelled in 0.20 s, and restart reconciliation.
+
+The CLI runs here are the controlled mock CLI, not live agents.
