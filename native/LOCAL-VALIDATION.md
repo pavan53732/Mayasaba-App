@@ -8345,3 +8345,17 @@ Same artifact as §58-§64 (`ccd9773`), serialized, against the interaction-walk
 Result: exit 0, **ALL NATIVE UI INTERACTION WALKTHROUGH CHECKS PASSED**: search closed and reopened with pagination reset to page 0, a changed query cleared stale items and rendered fresh filtered results, and an older-message navigation from an exact search result closed search and scrolled the message into view. The process was terminated and cleaned up.
 
 With §58-§65 the GUI matrix recorded for this artifact is: full UI acceptance, accessibility, Phase 2/3, Phase 4A, turn verification, end-to-end workflow and the walkthrough. Criteria 11/12 (OLE drag-drop), C6/C7 accessibility checks and the live three-CLI journey remain the only environment-limited items.
+
+## 66. Full matrix re-verification against 45cb2f2 (2026-12-17)
+
+Source: clean tree at `45cb2f2`. Artifact: `Mayasaba.exe` SHA-256 `0014C445C7ABAF4B57B010DABB24E891D1F49D525397E164645B46E6B3E9D982`, `MainWindow.xbf` SHA-256 `4FD24B99AAE5A7CB1B2EE3C62AF4715E0B6AA17EABBDC2826D4CFD6F7F1A295A`.
+
+- Native suites: every test project under `native/tests` (the real ones, not the mutation copies) was built from source into a clean isolated output tree, and every suite ran to completion with a clean summary and empty stderr: storage (every case passed, last "A repeated completion does not restart the retention clock"), MCF 23/23, execution 17 kernel criteria held, research engine 23 groups / 294 checks, research viewer 16 groups / 89 checks, root isolation 25 checks, task dependency 13, task workspace 6, turn orchestration, workflow integration, council 10, council comparison 83 checks, diff content 13, evidence export / grammar / timeline, gateway, layout budget 9, native diff projection 24, command palette 108, canonical vectors, perf benchmarks, recovery inspector 12, validation publication 6.
+- UI harnesses (each with a private evidence directory): acceptance 20 PASS / 3 INCONCLUSIVE / 0 FAIL of 23; accessibility 18 PASS / 2 INCONCLUSIVE / 0 FAIL of 20; Phase 2/3 11/11; Phase 4A 9/9; turn verification PASS (Stop cancel 0.10 s, restart reconciliation); end-to-end workflow PASS (delivery, mid-work interruption, resume after restart).
+- MSI: rebuilt from the current payload (`Mayasaba-x64.msi`, SHA-256 `48C60715759B313F761FD71374EECC133B828CF8F38695F46DF517497BBD496E`, 47,144,960 bytes) and `verify_msi.ps1` passed every check - ICE rules, the negative `msiexec /i` refusal matrix, `msiexec /a` extraction of all 124 files with the packaged `Mayasaba.exe` hash equal to the built one, a standalone responsive launch, and an unchanged production database.
+
+Inconclusive items and their measured reasons:
+
+- Criteria 11/12 (OLE drag-drop): the synthetic-input helper fails identically against a known-good control target (established earlier, §24.4).
+- Criterion 20 / accessibility C6 (reduced motion): after `SPI_SETCLIENTAREAANIMATION(FALSE)` and a `VisualEffects` broadcast, the window still reported `animations=on`. A direct probe of `Windows.UI.ViewManagement.UISettings` read `AnimationsEnabled=False` before the toggle and `True` after disabling it, so the observation is inconsistent in both directions and cannot attribute the result to the product. Reproduced across two acceptance runs.
+- Accessibility C7 (DPI): the display is 120 DPI, so layout reachability at 100 % is not measurable without changing the display scale.
