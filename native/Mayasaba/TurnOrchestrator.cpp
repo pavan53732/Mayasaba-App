@@ -356,7 +356,7 @@ namespace mayasaba::orchestrator
         Contribution const& contribution)
     {
         std::ostringstream raw;
-        raw << "{\"approved_epoch\":\"" << project.version << "\""
+        raw << "{\"approved_epoch\":\"" << project.approvedEpoch << "\""
             << ",\"context_version\":\"1\""
             << ",\"project_id\":" << JsonEscape(project.id)
             << ",\"project_root\":" << JsonEscape(project.canonicalPath)
@@ -454,7 +454,7 @@ namespace mayasaba::orchestrator
             sess.sessionId = NewUuid();
             sess.projectId = projectId;
             sess.cliKey = cliKey;
-            sess.approvedEpoch = static_cast<std::uint64_t>(project->version);
+            sess.approvedEpoch = project->approvedEpoch;
             sess.workspaceRoot = project->canonicalPath;
             sess.stopHold = false;
 
@@ -801,7 +801,7 @@ namespace mayasaba::orchestrator
                 RevokeProjectPermission(projectId, out.reasonEn);
                 return out;
             }
-            if (sess->approvedEpoch != static_cast<std::uint64_t>(project->version))
+            if (sess->approvedEpoch != project->approvedEpoch)
             {
                 out.reasonEn = "Project epoch changed since session Start; Start permission revoked.";
                 RevokeProjectPermission(projectId, out.reasonEn);
@@ -954,7 +954,7 @@ namespace mayasaba::orchestrator
         }
 
         std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
-        auto const currentEpoch = static_cast<std::uint64_t>(project->version);
+        auto const currentEpoch = project->approvedEpoch;
         for (auto const& s : sessions)
         {
             if ((s.state != "IDLE" && s.state != "PAUSED") || s.stopHold)
@@ -1041,7 +1041,7 @@ namespace mayasaba::orchestrator
         std::string const contribId = contribution.submissionId;
         return storage_.AllocateChatTurn(
             projectId, contribId, contribution.submissionId,
-            static_cast<std::uint64_t>(project->version), digest);
+            project->approvedEpoch, digest);
     }
 
     TurnOutcome TurnOrchestrator::ExecuteTurn(
@@ -1201,7 +1201,7 @@ namespace mayasaba::orchestrator
             // it is returned. The adapter remains the transport.
             mcf::DispatchRequest dispatch;
             dispatch.projectId = project->domainId;
-            dispatch.approvedEpoch = std::to_string(project->version);
+            dispatch.approvedEpoch = std::to_string(project->approvedEpoch);
             dispatch.sessionId = sess.sessionId;
             dispatch.contributionId = contribution.submissionId;
             dispatch.contextDigest = turn.contextDigest;

@@ -146,7 +146,7 @@ namespace
         Require(project.has_value(), "A dispatch request requires an existing project");
         mcf::DispatchRequest request;
         request.projectId = projectId;
-        request.approvedEpoch = std::to_string(project->version);
+        request.approvedEpoch = std::to_string(project->approvedEpoch);
         request.sessionId = "dispatch-session";
         request.contributionId = "dispatch-contribution";
         request.contextDigest = "dispatch-context";
@@ -1124,6 +1124,119 @@ try
         restarted.ExplicitStop(unknownProj);
     }
     std::cout << "  T-10 UNKNOWN session outcome is preserved and never re-admitted ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-11: CB-06 epoch/version conflation. ProjectRecord.version is the
+    // selector / optimistic-concurrency guard; it advances on every save
+    // (draft, close, rebind). Only approvedEpoch is the authoritative project
+    // epoch. Every epoch-bearing turn record must bind to approvedEpoch.
+    // ------------------------------------------------------------------
+    {
+        // (a) The context digest carries a literal "approved_epoch" key. A
+        // version-only bump must not change it; a real epoch advance must.
+        ProjectRecord p;
+        p.id = "digest-epoch-project";
+        p.displayName = "digest epoch probe";
+        p.canonicalPath = Utf8(projDir.wstring());
+        p.version = 1;
+        p.approvedEpoch = 7;
+        Contribution c;
+        c.submissionId = "digest-epoch-sub";
+        c.body = "An ordinary English contribution for the digest probe.";
+        auto const d1 = orchestrator::TurnOrchestrator::ComputeTurnContextDigest(p, c);
+
+        ProjectRecord versionBumped = p;
+        versionBumped.version = 41; // same epoch, many unrelated saves in between
+        auto const d2 = orchestrator::TurnOrchestrator::ComputeTurnContextDigest(versionBumped, c);
+        Require(d1 == d2,
+            "A version/selector guard bump alone must not change the approved-epoch context digest");
+
+        ProjectRecord epochAdvanced = p;
+        epochAdvanced.approvedEpoch = 8; // same version, real epoch advance
+        auto const d3 = orchestrator::TurnOrchestrator::ComputeTurnContextDigest(epochAdvanced, c);
+        Require(d1 != d3,
+            "An authoritative approved-epoch advance must change the context digest");
+        std::cout << "  T-11a Context digest binds approvedEpoch, not version ... PASS\n";
+    }
+
+    {
+        fs::path const epochDir = root / L"epoch_probe";
+        fs::create_directories(epochDir);
+        Storage epochStore(root / L"store_epoch.db");
+        std::string const epochProj = epochStore.BindProject(
+            "00000000-0000-4000-8000-000000000401", "epoch_probe", Utf8(epochDir.wstring()));
+        Require(!epochProj.empty(), "epoch probe project must bind");
+        orchestrator::TurnOrchestrator epochOrch(epochStore);
+
+        // Authoritative epoch 5, selector/version guard 1: deliberately distinct
+        // so a conflation cannot pass by coincidence.
+        epochStore.SetProjectApprovedEpoch(epochProj, 5);
+        auto const p0 = epochStore.Project(epochProj);
+        Require(p0.has_value(), "epoch probe project must be readable");
+        Require(p0->approvedEpoch == 5 && p0->version == 1,
+            "the probe must separate the authoritative epoch from the version guard");
+
+        auto const epStart = epochOrch.ExplicitStart(epochProj, detections);
+        Require(epStart.ok, "epoch probe Start must be admitted");
+        for (auto const& s : epochStore.LoadAgentSessions(epochProj))
+        {
+            Require(s.approvedEpoch == p0->approvedEpoch,
+                "A session must inherit the authoritative approved epoch, not the selector version");
+        }
+
+        // Re-asserting the same epoch advances only the version guard (every
+        // project save does this) while the authoritative epoch stays put.
+        epochStore.SetProjectApprovedEpoch(epochProj, 5);
+        auto const p1 = epochStore.Project(epochProj);
+        Require(p1.has_value() && p1->version > p0->version,
+            "a project save must advance the version guard");
+        Require(p1->approvedEpoch == p0->approvedEpoch,
+            "a version-only bump must leave the authoritative epoch unchanged");
+
+        // A version-only bump is not an epoch change: revalidation keys on the
+        // authoritative epoch and must keep the already-admitted sessions.
+        auto const epReval = epochOrch.RevalidateProjectSessions(epochProj, detections);
+        Require(epReval.valid,
+            "A version-only bump must not revoke session permission: it is not an epoch change");
+        Require(epochOrch.IsProjectStarted(epochProj),
+            "A version-only bump must leave the project started");
+
+        // A real epoch advance still invalidates sessions admitted under the
+        // old epoch, so the epoch guard is preserved rather than removed.
+        epochStore.SetProjectApprovedEpoch(epochProj, 6);
+        auto const epStale = epochOrch.RevalidateProjectSessions(epochProj, detections);
+        Require(!epStale.valid,
+            "An authoritative epoch advance must invalidate sessions admitted at the old epoch");
+        std::cout << "  T-11b Session revalidation keys on approvedEpoch, not version ... PASS\n";
+    }
+
+    {
+        fs::path const turnEpochDir = root / L"turn_epoch_probe";
+        fs::create_directories(turnEpochDir);
+        Storage turnEpochStore(root / L"store_turn_epoch.db");
+        std::string const teProj = turnEpochStore.BindProject(
+            "00000000-0000-4000-8000-000000000402", "turn_epoch_probe", Utf8(turnEpochDir.wstring()));
+        Require(!teProj.empty(), "turn epoch probe project must bind");
+        // Epoch 9, version 1: the two values are deliberately distinct so a
+        // conflation cannot pass by coincidence.
+        turnEpochStore.SetProjectApprovedEpoch(teProj, 9);
+        auto const teProject = turnEpochStore.Project(teProj);
+        Require(teProject.has_value(), "turn epoch probe project must be readable");
+        Require(teProject->version != static_cast<int>(teProject->approvedEpoch),
+            "the probe must separate the version guard from the authoritative epoch");
+
+        Contribution teContribution = PersistUserMessage(turnEpochStore, teProj,
+            "00000000-0000-4000-8000-000000000412", "A contribution for the turn epoch probe.");
+        orchestrator::TurnOrchestrator teOrch(turnEpochStore);
+        auto const turn = teOrch.TryAllocateTurnForContribution(teProj, teContribution);
+        Require(turn.has_value(), "a reply-eligible contribution must allocate a turn");
+        Require(turn->approvedEpoch == teProject->approvedEpoch,
+            "A chat turn must record the authoritative approved epoch, not the selector version");
+        Require(turn->contextDigest ==
+                    orchestrator::TurnOrchestrator::ComputeTurnContextDigest(*teProject, teContribution),
+            "A chat turn's context digest must bind to the authoritative approved epoch");
+        std::cout << "  T-11c Chat turn binds approvedEpoch, not version ... PASS\n";
+    }
 
     std::cout << "\nALL TURN ORCHESTRATION CHECKS PASSED.\n";
     return 0;

@@ -10,9 +10,9 @@
 :root{
   font-family:"Segoe UI Variable","Segoe UI",Inter,Arial,sans-serif;
   color-scheme:light;
-  --page:#f3f4f8;--window:#fafbfe;--surface:#fff;--surface-soft:#f5f6fb;--surface-alt:#f9f9fd;
-  --ink:#1d2440;--muted:#64708c;--soft:#8993aa;--border:#e3e6ef;--line:#eceef4;
-  --brand:#5957c7;--brand-strong:#4542b4;--brand-quiet:#eeeefe;--brand-ring:rgba(89,87,199,.17);
+  --page:#F3F4F8;--window:#fafbfe;--surface:#FFFFFF;--surface-soft:#f5f6fb;--surface-alt:#f9f9fd;
+  --ink:#1D2440;--muted:#64708c;--soft:#8993aa;--border:#e3e6ef;--line:#eceef4;
+  --brand:#5957C7;--brand-strong:#4542b4;--brand-quiet:#eeeefe;--brand-ring:rgba(89,87,199,.17);
   --violet:#9273ee;--mint:#2ea891;--mint-quiet:#e7f7f3;--amber:#bb751e;--amber-quiet:#fff5e4;
   --danger:#c75568;--danger-quiet:#fff0f2;--blue:#3970b3;--blue-quiet:#ebf3ff;
   --shadow:0 28px 100px rgba(32,39,83,.13),0 8px 24px rgba(32,39,83,.055);
@@ -21,9 +21,9 @@
 }
 [data-theme="dark"]{
   color-scheme:dark;
-  --page:#111318;--window:#161922;--surface:#1e2230;--surface-soft:#252a3a;--surface-alt:#1b1e2b;
-  --ink:#f0f2ff;--muted:#a5adc6;--soft:#7f8aa5;--border:#363c52;--line:#30364a;
-  --brand:#a5a1ff;--brand-strong:#c4c0ff;--brand-quiet:#343454;--brand-ring:rgba(158,152,255,.22);
+  --page:#111318;--window:#161922;--surface:#1E2230;--surface-soft:#252a3a;--surface-alt:#1b1e2b;
+  --ink:#F0F2FF;--muted:#a5adc6;--soft:#7f8aa5;--border:#363c52;--line:#30364a;
+  --brand:#A5A1FF;--brand-strong:#c4c0ff;--brand-quiet:#343454;--brand-ring:rgba(158,152,255,.22);
   --violet:#bba0ff;--mint:#69dbc3;--mint-quiet:#183c38;--amber:#f0b565;--amber-quiet:#463522;
   --danger:#fa94a1;--danger-quiet:#472a35;--blue:#90bcf9;--blue-quiet:#223e61;
   --shadow:0 34px 80px rgba(0,0,0,.42);--card-shadow:0 14px 35px rgba(0,0,0,.13);
@@ -84,7 +84,6 @@ button,.chip,.panel,.tile,.agent-dot,.logo-mark,.message,.composer,.overlay-pane
 .eyebrow{display:inline-flex;align-items:center;gap:9px;text-transform:uppercase;letter-spacing:.16em;font-size:10px;font-weight:800;color:var(--brand)}
 .eyebrow::before{content:"";height:7px;width:7px;border-radius:50%;background:var(--mint);box-shadow:0 0 0 5px rgba(55,168,146,.1)}
 .welcome-layout h1,.folder-layout h1{font-size:clamp(39px,4.8vw,65px);line-height:1.055;letter-spacing:-.055em;font-weight:720;margin:20px 0 18px}
-h1 .gradient{background:linear-gradient(110deg,var(--brand),var(--violet));color:transparent;background-clip:text;-webkit-background-clip:text}
 .lead{font-size:15px;line-height:1.75;color:var(--muted);max-width:510px;margin:0}
 .action-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:27px}
 .btn{border:1px solid var(--border);background:var(--surface);color:var(--ink);border-radius:11px;padding:11px 16px;min-height:40px;display:inline-flex;align-items:center;justify-content:center;gap:9px;font-size:12px;font-weight:680;box-shadow:0 3px 10px rgba(35,38,80,.025)}
@@ -342,10 +341,10 @@ h1 .gradient{background:linear-gradient(110deg,var(--brand),var(--violet));color
  <main class="app" id="app" aria-label="Mayasaba application experience demonstration">
   <section class="onboarding" id="welcomeScreen" aria-labelledby="welcomeTitle">
    <div class="welcome-layout">
-    <div><div class="eyebrow">Three perspectives. One clear direction.</div><h1 id="welcomeTitle" tabindex="-1">A calmer way to <span class="gradient">build anything.</span></h1><p class="lead">Meet your engineering control room. Mayasaba brings Hermes Agent, Kilo Code, and Claude Code into one thoughtful conversation—designed for decisions you can trust, work you can inspect, and results you can verify.</p>
+    <div><div class="eyebrow">Three perspectives. One clear direction.</div><h1 id="welcomeTitle" tabindex="-1">A calmer way to build anything.</h1><p class="lead">Mayasaba coordinates the coding CLIs already on your PC and checks their work before calling it done. Open a project folder to begin.</p>
     <div class="action-row"><button class="btn btn-primary" id="nextWelcome">Let's begin <svg class="icon s"><use href="#i-arrow"/></svg></button><button class="btn btn-plain" id="skipWelcome">Skip introduction</button></div>
-    <p class="cap welcome-fine">You're in control. The three CLIs are installed, authenticated, and updated by you. Mayasaba does not install them, select their models, or collect provider credentials.</p></div>
-    <div class="orbit-art" aria-label="Mayasaba coordinating Hermes Agent, Kilo Code, and Claude Code">
+    <p class="cap welcome-fine">You install and sign in to Hermes Agent CLI, Kilo Code CLI, and Claude Code CLI yourself. Mayasaba does not install them, select their models, or collect provider credentials.</p></div>
+    <div class="orbit-art" aria-label="Mayasaba coordinating Hermes Agent CLI, Kilo Code CLI, and Claude Code CLI">
      <div class="orbit one"></div><div class="orbit two"></div><div class="core-logo"><svg><use href="#logo"/></svg></div>
      <div class="orb-agent hermes"><span class="agent-monogram h">H</span><div><strong>Hermes Agent</strong><small>Independent perspective</small></div></div>
      <div class="orb-agent kilo"><span class="agent-monogram k">K</span><div><strong>Kilo Code</strong><small>Independent perspective</small></div></div>
@@ -356,7 +355,7 @@ h1 .gradient{background:linear-gradient(110deg,var(--brand),var(--violet));color
   <section class="onboarding" id="folderScreen" aria-labelledby="folderTitle" hidden>
    <div style="width:100%;max-width:1020px">
     <div class="folder-layout">
-     <div><div class="eyebrow">One secure workspace</div><h1 id="folderTitle" tabindex="-1">Let's open your <span class="gradient">project.</span></h1><p class="lead">Select a recent project, open an existing folder, or explicitly create a new empty folder. Mayasaba keeps conversations and evidence tied to that root—without changing your installed CLIs or installing anything inside it.</p>
+     <div><div class="eyebrow">One secure workspace</div><h1 id="folderTitle" tabindex="-1">Let's open your project.</h1><p class="lead">Select a recent project, open an existing folder, or explicitly create a new empty folder. Mayasaba keeps conversations and evidence tied to that root—without changing your installed CLIs or installing anything inside it.</p>
       <div class="action-row"><button class="btn btn-primary" id="folderButton"><svg class="icon s"><use href="#i-folder"/></svg> Open existing folder <svg class="icon s"><use href="#i-arrow"/></svg></button><button class="btn" id="newProjectFolder">Create new project folder</button><button class="btn btn-plain" id="backWelcome">Back</button><button class="btn btn-plain" id="cancelSelection" hidden>Cancel</button><button class="btn btn-plain" id="exitSelection" hidden>Exit</button></div><p class="cap">In the native Windows app, this opens the system folder picker. Here you'll choose between two illustration-only projects.</p>
       <div class="chip-row"><span class="soft-chip"><svg class="icon s"><use href="#i-lock"/></svg> Project-isolated history</span><span class="soft-chip"><svg class="icon s"><use href="#i-shield"/></svg> No automatic CLI work</span></div>
      </div>
@@ -384,7 +383,7 @@ h1 .gradient{background:linear-gradient(110deg,var(--brand),var(--violet));color
   </div>
   <div class="chat-body" id="chatBody" hidden>
    <div class="empty-state" id="emptyState">
-    <div class="empty-symbol"><svg><use href="#logo"/></svg></div><div class="eyebrow" style="margin-bottom:13px">Your next idea starts here</div><h1>What shall we <span class="gradient">make together?</span></h1><p>Share an idea, ask a question, or begin an engineering request. Your three agents are ready to offer independent perspectives when you start their sessions.</p>
+    <div class="empty-symbol"><svg><use href="#logo"/></svg></div><div class="eyebrow" style="margin-bottom:13px">Your next idea starts here</div><h1>What would you like to work on?</h1><p>Share an idea, ask a question, or begin an engineering request. Start the three CLI sessions explicitly before agents can work; saved messages wait for Start.</p>
     <div id="centerComposerHost" style="width:min(660px,100%)"></div>
     <div class="prompt-suggestions"><button data-prompt="Help me plan a feature with clear acceptance criteria">Plan a feature</button><button data-prompt="Explain the current architecture">Understand the project</button><button data-prompt="Review a change before implementation">Review a change</button></div>
    </div>
@@ -449,11 +448,11 @@ function logoToken(){return '<div class="avatar">'+L()+'</div>';}
 function panel(kind,icon,title,subtitle,status,body,actions){return '<article class="panel '+kind+'"><div class="panel-heading"><div class="panel-main"><div class="panel-icon">'+I(icon)+'</div><div><div class="panel-eyebrow">MAYASABA · CONTROLLER UPDATE</div><h3 class="panel-title">'+title+'</h3><p class="panel-subtitle">'+subtitle+'</p></div></div><span class="pill '+(kind==='success'?'ok':kind==='warning'?'warn':kind==='danger'?'block':'info')+'">'+status+'</span></div>'+(body||'')+'<div class="panel-actions">'+(actions||'<button class="btn btn-xs" data-detail="tasks">Show details '+I('arrow','s')+'</button>')+'</div></article>';}
 function btnDetail(topic){return '<button class="btn btn-xs" data-detail="'+topic+'">Show details '+I('arrow','s')+'</button>';}
 function agentTokens(){return '<div class="three-agents"><span class="agent-token"><span class="agent-tiny h">H</span> Hermes Agent <small>Current</small></span><span class="agent-token"><span class="agent-tiny k">K</span> Kilo Code <small>Current</small></span><span class="agent-token"><span class="agent-tiny c">C</span> Claude Code <small>Current</small></span></div>';}
-function demoReply(){return '<article class="message msg-agent"><div class="assistant-head">'+logoToken()+'<span>Mayasaba</span><span class="pill ok">3 perspectives reviewed</span></div><div class="answer"><p>We can shape this into a focused, verifiable plan. I would begin by agreeing on the user-visible outcome, then isolate the implementation steps and the evidence each step must produce.</p><ul><li><strong>Start with the experience:</strong> define what success should look and feel like.</li><li><strong>Protect the boundaries:</strong> only authorized work reaches your project.</li><li><strong>Verify before delivery:</strong> complete the relevant tests and evidence checks.</li></ul><p>Would you like to review the proposed acceptance criteria?</p></div><div class="trace">'+I('trace','s')+' Writer: Hermes · Both peers reviewed final draft · Demonstration only <button class="standout-link" data-detail="reply">Show details</button></div></article>';}
+function demoReply(){return '<article class="message msg-agent"><div class="assistant-head">'+logoToken()+'<span>Mayasaba</span><span class="pill neutral">Waiting for Start</span></div><div class="answer"><p>No agent reply is shown here. Start the three CLI sessions explicitly before agent work can begin, and this browser-only preview does not invoke any CLI.</p></div><div class="trace">'+I('trace','s')+' Three perspectives · Hermes Agent CLI, Kilo Code CLI, Claude Code CLI · Start required · Illustrative fixture only <button class="standout-link" data-detail="reply">Show details</button></div></article>';}
 function userBubble(txt){return '<article class="message msg-user"><div class="bubble">'+escapeHtml(txt)+'</div><span class="meta">You · Saved (sample)</span></article>';}
 function buildScenario(scene){
  var lead=userBubble('Let’s build a thoughtful project experience, with clear steps and reliable verification.');
- if(scene==='conversation')return lead+demoReply()+panel('success','check','Conversation preserved','One source-linked consolidated answer appears only after all three contributions and both peer reviews.','REVIEWED',agentTokens(),btnDetail('reply'));
+ if(scene==='conversation')return lead+demoReply()+panel('neutral','info','Conversation waiting','A single consolidated answer appears only after all three contributions and both peer reviews. Start the CLI sessions explicitly; this preview shows no generated reply.','WAITING',agentTokens(),btnDetail('reply'));
  if(scene==='cli')return panel('warning','alert','Kilo Code needs attention','The executable was not found in this illustration. Chat and Send remain available; affected CLI work cannot proceed.','MISSING',agentTokens(),'<button class="btn btn-xs" data-action="locate">Locate executable</button><button class="btn btn-xs" data-action="recheck">Recheck</button>'+btnDetail('cli'))+panel('neutral','info','Three-session startup','Start requires explicit user action. Readiness detection is not an active session.','NOT STARTED','',btnDetail('cli'));
  if(scene==='attachments')return lead+panel('warning','paperclip','Attachment preparation','A selected file changed during preparation. The complete submission stays in the draft; no incomplete message is saved.','ACTION NEEDED','<div class="file-row">'+I('file','s')+' <code>design-system.pdf · 4.8 MiB</code> <span class="pill warn">RESELECT</span></div>',btnDetail('evidence')+'<button class="btn btn-xs" data-action="reselect">Reselect</button>');
  if(scene==='questions')return panel('neutral','info','A little more clarity','Three independent interpretations found a factual dependency. We need your answer before the affected task can be authorized.','QUESTION','<div class="mini-grid"><div class="mini-stat"><strong>01</strong><small>Open source question</small></div><div class="mini-stat"><strong>03</strong><small>Linked interpretations</small></div><div class="mini-stat"><strong>0</strong><small>Actions authorized</small></div></div>','<button class="btn btn-xs" data-action="answer">Answer question</button>'+btnDetail('approval'))+panel('neutral','trace','Choice remains yours','If the decision is a preference rather than a missing fact, a distinct choice packet is shown.','NOT APPROVED','',btnDetail('approval'));
