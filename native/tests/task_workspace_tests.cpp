@@ -169,6 +169,23 @@ namespace
         return profile;
     }
 
+    // The Task/DAG lease gate consumes a pre-launch PERMIT, not proof that a
+    // confinement mode was applied (no process exists at lease time). Derive it
+    // from the owning policy engine so no fixture asserts the bool by hand: a
+    // fixture writing `= true` proves only that a value was copied.
+    bool LeaseConfinementPermit()
+    {
+        policy::OperationProfile profile;
+        profile.profileId = "fixture-task-execution";
+        profile.confinementMode = policy::ConfinementMode::RestrictedLowIntegrity;
+        profile.networkPolicy = policy::NetworkPolicy::ApprovedWebToolsOnly;
+        profile.allowedActions = {
+            policy::MaterialAction::ReadWorkspace,
+            policy::MaterialAction::ExecuteCommand };
+        return policy::PolicyEngine::ValidateConfinementRequest(
+            profile, policy::ActorKind::Agent, policy::MaterialAction::ExecuteCommand).allowed;
+    }
+
     // -------------------------------------------------------------------------
     // (a) Real ExecutionKernel::Launch inside isolated staging + B6 publication
     // -------------------------------------------------------------------------
@@ -209,7 +226,7 @@ namespace
         adm.startPermissionActive = true;
         adm.contextApplied = true;
         adm.barrierSatisfied = true;
-        adm.confinementProven = true;
+        adm.confinementProven = LeaseConfinementPermit();
         adm.nowActiveMs = 1000;
         adm.leaseDurationMs = 60000;
 
@@ -547,7 +564,7 @@ namespace
         ctx.startPermissionActive = true;
         ctx.contextApplied = true;
         ctx.barrierSatisfied = true;
-        ctx.confinementProven = true;
+        ctx.confinementProven = LeaseConfinementPermit();
         ctx.nowActiveMs = 100;
         ctx.leaseDurationMs = 5000;
 
@@ -726,7 +743,7 @@ namespace
         ctx.startPermissionActive = true;
         ctx.contextApplied = true;
         ctx.barrierSatisfied = true;
-        ctx.confinementProven = true;
+        ctx.confinementProven = LeaseConfinementPermit();
         ctx.nowActiveMs = 100;
 
         // Grant t1 -> RUNNING.
@@ -785,7 +802,7 @@ namespace
         adm.startPermissionActive = true;
         adm.contextApplied = true;
         adm.barrierSatisfied = true;
-        adm.confinementProven = true;
+        adm.confinementProven = LeaseConfinementPermit();
         adm.nowActiveMs = 1000;
 
         auto oldLeaseRes = dag.RequestAndGrantLease("t-handoff", adm);
@@ -1004,22 +1021,38 @@ namespace
     // -------------------------------------------------------------------------
     void TestLeaseAdmissionRefusesUnprovenInputs()
     {
-        policy::PolicyDecision confinementAllowed;
-        confinementAllowed.allowed = true;
-        confinementAllowed.errorCode = policy::ErrorCode::None;
-        confinementAllowed.reasonCode = "AUTHORIZED";
-        confinementAllowed.messageEn = "Action authorized under current policy, epoch, lease fence, and profile.";
+        // Decisions come from the owning engine over a registered profile, not
+        // from a hand-written `allowed = true` that only proves a bool is copied.
+        policy::OperationProfile requestProfile;
+        requestProfile.profileId = "fixture-task-execution";
+        requestProfile.confinementMode = policy::ConfinementMode::RestrictedLowIntegrity;
+        requestProfile.networkPolicy = policy::NetworkPolicy::ApprovedWebToolsOnly;
+        requestProfile.allowedActions = {
+            policy::MaterialAction::ReadWorkspace,
+            policy::MaterialAction::ExecuteCommand };
+        auto const confinementAllowed = policy::PolicyEngine::ValidateConfinementRequest(
+            requestProfile, policy::ActorKind::Agent, policy::MaterialAction::ExecuteCommand);
+        EXPECT(confinementAllowed.allowed);
 
-        policy::PolicyDecision confinementDenied;
-        confinementDenied.allowed = false;
-        confinementDenied.errorCode = policy::ErrorCode::ConfinementUnproven;
-        confinementDenied.reasonCode = "CONFINEMENT_UNPROVEN";
-        confinementDenied.messageEn =
-            "No recorded confinement proof is attached to the OperationProfile; failing closed.";
+        // Same profile with an unregistered mode: the engine denies, and the
+        // derivation must preserve that refusal rather than assume a default.
+        policy::OperationProfile unprovenProfile = requestProfile;
+        unprovenProfile.confinementMode = policy::ConfinementMode::Unproven;
+        auto const confinementDenied = policy::PolicyEngine::ValidateConfinementRequest(
+            unprovenProfile, policy::ActorKind::Agent, policy::MaterialAction::ExecuteCommand);
+        EXPECT(!confinementDenied.allowed);
+
+        // A request decision is a permit, never proof: without a recorded
+        // observation the proof-requiring validation refuses even the
+        // registered profile. This is the property the lease path relies on.
+        auto const noRecordedProof = policy::PolicyEngine::ValidateConfinementPolicy(
+            requestProfile, policy::ActorKind::Agent, policy::MaterialAction::ExecuteCommand, "proj-1");
+        EXPECT(!noRecordedProof.allowed &&
+            noRecordedProof.errorCode == policy::ErrorCode::ConfinementUnproven);
 
         // Every fact established by an owning record -> admissible.
         auto const ok = orchestrator::DeriveTaskLeaseAdmission(true, true, "", confinementAllowed);
-        EXPECT(ok.admissible && ok.contextApplied && ok.barrierSatisfied && ok.confinementProven);
+        EXPECT(ok.admissible && ok.contextApplied && ok.barrierSatisfied && ok.confinementRequestPermitted);
 
         // A PARTIAL or malformed context snapshot: the owning service does not
         // report readiness, so nothing is assumed and its reason is preserved.
@@ -1028,7 +1061,7 @@ namespace
         EXPECT(!partial.admissible);
         EXPECT(!partial.contextApplied);
         EXPECT(!partial.barrierSatisfied);
-        EXPECT(!partial.confinementProven);
+        EXPECT(!partial.confinementRequestPermitted);
         EXPECT(partial.refusalEn.find("PARTIAL") != std::string::npos);
 
         // Readiness reported, but the barrier projection is not satisfied.
@@ -1037,15 +1070,16 @@ namespace
         EXPECT(!barrierNotSatisfied.admissible);
         EXPECT(!barrierNotSatisfied.barrierSatisfied);
 
-        // Barrier satisfied but no confinement observation -> refuse, naming it.
+        // Barrier satisfied but the requested confinement is refused -> refuse, naming it.
         auto const noConfinement = orchestrator::DeriveTaskLeaseAdmission(true, true, "", confinementDenied);
         EXPECT(!noConfinement.admissible);
-        EXPECT(!noConfinement.confinementProven);
-        EXPECT(noConfinement.refusalEn.find("Confinement") != std::string::npos);
+        EXPECT(!noConfinement.confinementRequestPermitted);
+        EXPECT(noConfinement.refusalEn.find("confinement") != std::string::npos);
 
         // A default-constructed fact set establishes nothing.
         orchestrator::TaskLeaseAdmissionFacts const empty{};
-        EXPECT(!empty.admissible && !empty.contextApplied && !empty.barrierSatisfied && !empty.confinementProven);
+        EXPECT(!empty.admissible && !empty.contextApplied && !empty.barrierSatisfied &&
+            !empty.confinementRequestPermitted);
     }
 }
 

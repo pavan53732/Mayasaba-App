@@ -87,11 +87,18 @@ def mutations(original):
         refusal_anchor + normalize_eol(original[cpp], b"\n            ShowChat();"),
     )
 
-    unique_anchor = b"submission_id TEXT NOT NULL UNIQUE,"
+    # `submission_id` is declared UNIQUE in both the contributions DDL and the
+    # chat_turns DDL (chat_turns gained its own column in the integrated schema).
+    # The oracle this mutation targets reads the contributions DDL only
+    # (`test_harness_oracles.test_ux10_ux29_lost_receipt_idempotent_reconciliation`
+    # parses from "CREATE TABLE IF NOT EXISTS contributions(" to the next `");`),
+    # so the anchor carries the following column to name that constraint exactly
+    # rather than whichever UNIQUE declaration happens to come first.
+    unique_anchor = b"submission_id TEXT NOT NULL UNIQUE, body TEXT NOT NULL,"
     schema_non_unique = replace_once(
         original[storage],
         unique_anchor,
-        b"submission_id TEXT NOT NULL,",
+        b"submission_id TEXT NOT NULL, body TEXT NOT NULL,",
     )
 
     ready_anchor = normalize_eol(

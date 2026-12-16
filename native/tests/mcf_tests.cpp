@@ -474,15 +474,18 @@ namespace
 
         auto const heartbeat = MakeEnvelope("expire.heartbeat", 1, project, scope, "HEARTBEAT_DISPOSABLE");
         Enqueue(store, heartbeat, "expire.op1");
-        EXPECT(store.ExpireDisposableMcfEnvelope(heartbeat.envelopeId, "2026-12-09T09:00:00.000Z"));
+        EXPECT(store.ExpireDisposableMcfEnvelope(heartbeat.envelopeId, "2026-12-09T09:05:00.000Z",
+                                                "2026-12-09T09:00:00.000Z"));
         EXPECT(store.LoadMcfOutboxEnvelope(heartbeat.envelopeId)->ackState == "EXPIRED_DISPOSABLE");
         // Terminal: a second expiry changes nothing.
-        EXPECT(!store.ExpireDisposableMcfEnvelope(heartbeat.envelopeId, "2026-12-09T09:00:01.000Z"));
+        EXPECT(!store.ExpireDisposableMcfEnvelope(heartbeat.envelopeId, "2026-12-09T09:05:01.000Z",
+                                                  "2026-12-09T09:00:01.000Z"));
 
         // A control message is never expired by this call.
         auto const control = MakeEnvelope("expire.control", 2, project, scope);
         Enqueue(store, control, "expire.op2");
-        EXPECT(!store.ExpireDisposableMcfEnvelope(control.envelopeId, "2026-12-09T09:00:00.000Z"));
+        EXPECT(!store.ExpireDisposableMcfEnvelope(control.envelopeId, "2026-12-09T09:05:00.000Z",
+                                                  "2026-12-09T09:00:00.000Z"));
         EXPECT(store.LoadMcfOutboxEnvelope(control.envelopeId)->ackState == "QUEUED");
         EXPECT(store.LoadDueMcfOutbox(project, "2026-12-09T09:00:00.000Z").size() == 1);
     }
@@ -504,17 +507,24 @@ namespace
 
         // The epoch must match the dead letter's, and the new identity must be a UUID.
         EXPECT(!store.ReplayDeadLetterMcfEnvelope(envelope.envelopeId, Uuid("replay.new1"), "4",
+                                                  "test-authorization",
                                                   "2026-12-09T09:10:00.000Z").has_value());
         EXPECT(!store.ReplayDeadLetterMcfEnvelope(envelope.envelopeId, "not-a-uuid", "3",
+                                                  "test-authorization",
+                                                  "2026-12-09T09:10:00.000Z").has_value());
+        // An anonymous replay is refused: nothing would be auditable afterwards.
+        EXPECT(!store.ReplayDeadLetterMcfEnvelope(envelope.envelopeId, Uuid("replay.new1"), "3", "",
                                                   "2026-12-09T09:10:00.000Z").has_value());
 
         // When the project record exists, the supplied epoch is checked against it.
         store.BindProject(project, "Replay", "C:/Replay");
         EXPECT(!store.ReplayDeadLetterMcfEnvelope(envelope.envelopeId, Uuid("replay.new1"), "3",
+                                                  "test-authorization",
                                                   "2026-12-09T09:10:00.000Z").has_value());
         store.SetProjectApprovedEpoch(project, 3);
 
         auto const replay = store.ReplayDeadLetterMcfEnvelope(envelope.envelopeId, Uuid("replay.new1"), "3",
+                                                              "test-authorization",
                                                               "2026-12-09T09:10:00.000Z");
         EXPECT(replay.has_value());
         EXPECT(replay->envelope.envelopeId == Uuid("replay.new1"));
@@ -529,7 +539,9 @@ namespace
         auto dead = store.LoadMcfDeadLetters(project);
         EXPECT(dead.size() == 1);
         EXPECT(dead[0].replayedEnvelopeId == Uuid("replay.new1"));
+        EXPECT(dead[0].replayAuthorizationRef == "test-authorization");
         EXPECT(!store.ReplayDeadLetterMcfEnvelope(envelope.envelopeId, Uuid("replay.new2"), "3",
+                                                  "test-authorization",
                                                   "2026-12-09T09:11:00.000Z").has_value());
 
         // The replayed envelope is a real queued row.
@@ -801,12 +813,14 @@ namespace
             EXPECT(!forked.replayed);
         }
         {
-            // Restart recovery: both the dead letter's successor link and the
-            // queued successor are durable.
+            // Restart recovery: the dead letter's successor link, the
+            // authorization that produced it and the queued successor are all
+            // durable.
             Storage reopened(path);
             auto const dead = reopened.LoadMcfDeadLetters(project);
             EXPECT(dead.size() == 1);
             EXPECT(dead[0].replayedEnvelopeId == newId);
+            EXPECT(dead[0].replayAuthorizationRef == "recovery-action-1");
             auto const successor = reopened.LoadMcfOutboxEnvelope(newId);
             EXPECT(successor.has_value());
             EXPECT(successor->ackState == "QUEUED");
@@ -1006,6 +1020,183 @@ namespace
             EXPECT(row->superseded);
         }
     }
+
+    // ------------------------------------------------------------------
+    // Bounded reconciliation of a row left SENDING by an interruption
+    // ------------------------------------------------------------------
+
+    void TestReconcileSendingAfterInterruption(fs::path const& root)
+    {
+        fs::path const path = root / "reconcile.db";
+        std::string const project = Uuid("reconcile.project");
+        std::string const scope = "project:" + project;
+        std::string const unresolvedId = Uuid("reconcile.unresolved");
+        std::string const resolvedId = Uuid("reconcile.resolved");
+        std::string const t0 = "2026-12-09T09:00:00.000Z";
+        {
+            Storage store(path);
+            mcf::McfDispatcher dispatcher(store);
+
+            auto const first = MakeEnvelope("reconcile.env1", 1, project, scope);
+            auto const second = MakeEnvelope("reconcile.env2", 2, project, scope);
+            Enqueue(store, first, "reconcile.op1");
+            Enqueue(store, second, "reconcile.op2");
+            DeadLetter(store, first.envelopeId, t0);
+            DeadLetter(store, second.envelopeId, t0);
+
+            mcf::ReplayRequest request;
+            request.projectId = project;
+            request.currentApprovedEpoch = "1";
+            request.authorizationRef = "recovery-action-3";
+            request.deadLetterEnvelopeId = first.envelopeId;
+            request.newEnvelopeId = unresolvedId;
+            EXPECT(dispatcher.Replay(request).replayed);
+            request.deadLetterEnvelopeId = second.envelopeId;
+            request.newEnvelopeId = resolvedId;
+            EXPECT(dispatcher.Replay(request).replayed);
+
+            // Simulate the crash: the durable attempt began and nothing followed.
+            EXPECT(store.BeginMcfOutboxAttempt(unresolvedId, t0));
+            EXPECT(store.BeginMcfOutboxAttempt(resolvedId, t0));
+            EXPECT(store.LoadMcfOutboxEnvelope(unresolvedId)->ackState == "SENDING");
+            EXPECT(store.LoadMcfOutboxEnvelope(resolvedId)->ackState == "SENDING");
+
+            // The second attempt's reply had already been durably admitted
+            // before the interruption. Its ordering scope is the one
+            // CompleteDelivery derives for a replay successor.
+            auto const reply = Incoming(MakeEnvelope("reconcile.reply", 1, project, "replay-reply:" + resolvedId));
+            EXPECT(store.AdmitMcfInboxEnvelope(reply, Expectation(project), t0).admitted);
+
+            // DeliverReplay never guesses while the row is SENDING.
+            auto const refused = dispatcher.DeliverReplay(resolvedId, [](McfOutboxRecord const&)
+            {
+                mcf::DeliveryAttempt attempt;
+                attempt.ok = true;
+                return attempt;
+            });
+            EXPECT(!refused.delivered);
+            EXPECT(refused.errorEn.find("not in a deliverable state") != std::string::npos);
+
+            // Bounded reconciliation: durable reply evidence completes the row.
+            auto const completed = dispatcher.ReconcileSendingDelivery(resolvedId);
+            EXPECT(completed.dispositionRecorded);
+            EXPECT(completed.replyAdmitted);
+            EXPECT(!completed.unresolved);
+            EXPECT(completed.ackState == "ACKNOWLEDGED");
+            EXPECT(store.LoadMcfOutboxEnvelope(resolvedId)->ackState == "ACKNOWLEDGED");
+
+            // Without evidence the outcome stays unknown, as a BLOCKED
+            // disposition that is not retried automatically.
+            auto const unknown = dispatcher.ReconcileSendingDelivery(unresolvedId);
+            EXPECT(unknown.dispositionRecorded);
+            EXPECT(!unknown.replyAdmitted);
+            EXPECT(unknown.unresolved);
+            EXPECT(unknown.ackState == "BLOCKED");
+            auto const blocked = store.LoadMcfOutboxEnvelope(unresolvedId);
+            EXPECT(blocked->ackState == "BLOCKED");
+            EXPECT(blocked->lastError.find("unknown") != std::string::npos);
+            EXPECT(store.LoadDueMcfOutbox(project, "2026-12-09T23:59:59.000Z").empty());
+
+            // A second reconciliation changes nothing: the row is no longer SENDING.
+            auto const again = dispatcher.ReconcileSendingDelivery(unresolvedId);
+            EXPECT(!again.dispositionRecorded);
+            EXPECT(!again.replyAdmitted && !again.unresolved);
+            EXPECT(again.ackState == "BLOCKED");
+
+            auto const missing = dispatcher.ReconcileSendingDelivery(Uuid("reconcile.missing"));
+            EXPECT(!missing.dispositionRecorded);
+            EXPECT(missing.errorEn.find("No outbound envelope") != std::string::npos);
+        }
+        {
+            // Restart: both dispositions are durable, and the unresolved attempt
+            // is recorded as UNKNOWN rather than as a measured failure.
+            Storage reopened(path);
+            EXPECT(reopened.LoadMcfOutboxEnvelope(resolvedId)->ackState == "ACKNOWLEDGED");
+            EXPECT(reopened.LoadMcfOutboxEnvelope(unresolvedId)->ackState == "BLOCKED");
+            auto const attempts = reopened.LoadMcfOutboxAttempts(unresolvedId);
+            EXPECT(!attempts.empty());
+            EXPECT(attempts.back().outcome == "UNKNOWN");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Expiry versus an in-flight acknowledgement: exactly one disposition
+    // ------------------------------------------------------------------
+
+    void TestExpiryIsSerializedAgainstAcknowledgement(fs::path const& root)
+    {
+        Storage store(root / "expire-race.db");
+        std::string const project = Uuid("expire.race.project");
+        std::string const scope = "project:" + project;
+        mcf::McfDispatcher dispatcher(store);
+
+        auto const acknowledgedFirst = MakeEnvelope("expire.race.ack", 1, project, scope, "HEARTBEAT_DISPOSABLE");
+        auto const expiredFirst = MakeEnvelope("expire.race.exp", 2, project, scope, "HEARTBEAT_DISPOSABLE");
+        Enqueue(store, acknowledgedFirst, "expire.race.op1");
+        Enqueue(store, expiredFirst, "expire.race.op2");
+
+        std::string const t0 = "2026-12-09T09:00:00.000Z";
+        std::string const later = "2026-12-09T09:10:00.000Z";
+
+        // Ordering A: the in-flight acknowledgement commits first, so expiry
+        // observes the terminal state and changes nothing.
+        EXPECT(store.BeginMcfOutboxAttempt(acknowledgedFirst.envelopeId, t0));
+        EXPECT(store.AcknowledgeMcfOutboxEnvelope(acknowledgedFirst.envelopeId, t0));
+        auto const late = dispatcher.ExpireDisposable(acknowledgedFirst.envelopeId, later);
+        EXPECT(!late.expired);
+        EXPECT(store.LoadMcfOutboxEnvelope(acknowledgedFirst.envelopeId)->ackState == "ACKNOWLEDGED");
+
+        // Ordering B: expiry commits first, and the late acknowledgement is
+        // refused. Exactly one terminal disposition is ever recorded.
+        EXPECT(store.BeginMcfOutboxAttempt(expiredFirst.envelopeId, t0));
+        auto const won = dispatcher.ExpireDisposable(expiredFirst.envelopeId, later);
+        EXPECT(won.expired);
+        EXPECT(!store.AcknowledgeMcfOutboxEnvelope(expiredFirst.envelopeId, later));
+        EXPECT(store.LoadMcfOutboxEnvelope(expiredFirst.envelopeId)->ackState == "EXPIRED_DISPOSABLE");
+        auto const attempts = store.LoadMcfOutboxAttempts(expiredFirst.envelopeId);
+        EXPECT(attempts.size() == 1); // the SENDING attempt was closed, not appended to
+        EXPECT(attempts[0].outcome == "EXPIRED_DISPOSABLE");
+
+        // The age bound is part of the serialized decision: a direct caller
+        // cannot expire a row younger than the threshold, and an unprovable
+        // threshold fails closed.
+        auto const young = MakeEnvelope("expire.race.young", 3, project, scope, "HEARTBEAT_DISPOSABLE");
+        Enqueue(store, young, "expire.race.op3");
+        EXPECT(!store.ExpireDisposableMcfEnvelope(young.envelopeId, "2026-12-09T09:00:00.001Z",
+                                                  "2026-12-09T08:55:00.001Z"));
+        EXPECT(store.LoadMcfOutboxEnvelope(young.envelopeId)->ackState == "QUEUED");
+        EXPECT(!store.ExpireDisposableMcfEnvelope(young.envelopeId, later, ""));
+        EXPECT(store.LoadMcfOutboxEnvelope(young.envelopeId)->ackState == "QUEUED");
+        EXPECT(store.ExpireDisposableMcfEnvelope(young.envelopeId, later, "2026-12-09T09:00:00.000Z"));
+        EXPECT(store.LoadMcfOutboxEnvelope(young.envelopeId)->ackState == "EXPIRED_DISPOSABLE");
+    }
+
+    // ------------------------------------------------------------------
+    // C09 B5 queue fairness: priority lanes are served first
+    // ------------------------------------------------------------------
+
+    void TestDueQueueServesPriorityClassesFirst(fs::path const& root)
+    {
+        Storage store(root / "priority.db");
+        std::string const project = Uuid("priority.project");
+        std::string const bulkScope = "project:" + project + ":bulk";
+        std::string const controlScope = "project:" + project + ":control";
+        Enqueue(store, MakeEnvelope("priority.bulk", 1, project, bulkScope, "BULK"), "priority.op1");
+        Enqueue(store, MakeEnvelope("priority.control", 1, project, controlScope, "EMERGENCY_CONTROL"),
+                "priority.op2");
+
+        std::string const t = "2026-12-09T09:00:00.000Z";
+        // The bulk row sorts first by scope alone; the lane order must win so a
+        // bulk backlog cannot consume the whole limit and starve control.
+        auto const bounded = store.LoadDueMcfOutbox(project, t, 1);
+        EXPECT(bounded.size() == 1);
+        EXPECT(bounded[0].envelope.messageClass == "EMERGENCY_CONTROL");
+
+        auto const all = store.LoadDueMcfOutbox(project, t);
+        EXPECT(all.size() == 2);
+        EXPECT(all[0].envelope.messageClass == "EMERGENCY_CONTROL");
+        EXPECT(all[1].envelope.messageClass == "BULK");
+    }
 }
 
 int main()
@@ -1035,6 +1226,9 @@ int main()
         { "dispatcher delivers a replay successor", TestDispatcherDeliversReplaySuccessor },
         { "dispatcher expiry: disposable only, five-minute bound", TestDispatcherExpiryOnlyDisposableAfterFiveMinutes },
         { "dispatcher supersede marks and scopes", TestDispatcherSupersedeMarksAndScopes },
+        { "reconcile a row left SENDING by an interruption", TestReconcileSendingAfterInterruption },
+        { "expiry is serialized against acknowledgement", TestExpiryIsSerializedAgainstAcknowledgement },
+        { "due queue serves priority classes first", TestDueQueueServesPriorityClassesFirst },
     };
 
     int failures = 0;

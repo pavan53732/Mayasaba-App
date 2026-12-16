@@ -6,14 +6,19 @@
 // here was produced by a live agent. The dispatcher is where a CLI's own native
 // web tools would run; in this test it returns fixed strings.
 //
-// Everything recorded here is UNVERIFIED by construction: the engine observed
-// no fetch, so no citation is ever marked verified.
+// Native web-tool events are exercised from RECORDED PROTOCOL FIXTURES: JSON
+// records shaped exactly as the installed Hermes stream-json emitter writes
+// them (hermes_cli/stream_json.py), fed to the adapter's pure parser. No CLI was
+// launched and no network request was made, so a fixture proves what the parser
+// does with that record, never that a live agent produced one.
 
 #include "../Mayasaba/CanonicalJson.h"
+#include "../Mayasaba/CliAdapters.h"
 #include "../Mayasaba/McfDispatcher.h"
 #include "../Mayasaba/ResearchEngine.h"
 #include "../Mayasaba/ResearchCliDispatcher.h"
 #include "../Mayasaba/ResearchViewerProjection.h"
+#include "../Mayasaba/Sha256Hex.h"
 #include "../Mayasaba/Storage.h"
 
 #include <algorithm>
@@ -114,9 +119,33 @@ namespace
         return "MAYASABA_RESEARCH_UNAVAILABLE: " + reason + "\n";
     }
 
+    // A JSON string literal, for embedding one JSON document inside another
+    // record's string field exactly as a CLI emits a tool result.
+    std::string JsonString(std::string const& value)
+    {
+        std::string out = "\"";
+        for (char const c : value)
+        {
+            switch (c)
+            {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(c); break;
+            }
+        }
+        out += "\"";
+        return out;
+    }
+
     struct FakeDispatcher
     {
         std::map<std::string, std::string> outputs;
+        // Native web-tool events this fake reports for a CLI, standing in for
+        // what the adapter observed in that CLI's own output.
+        std::map<std::string, std::vector<ResearchToolEvent>> toolEvents;
         std::vector<std::pair<std::string, std::string>> calls; // (cliKey, prompt)
 
         // Optional durability probe. When requireDurableReceipt is set, each
@@ -157,6 +186,12 @@ namespace
                 }
                 dispatch.ok = true;
                 dispatch.output = it->second;
+                auto const events = toolEvents.find(cliKey);
+                if (events != toolEvents.end())
+                {
+                    dispatch.observedToolEvents = events->second;
+                    dispatch.nativeWebToolReasonEn = "fixture: the fake reports recorded events.";
+                }
                 return dispatch;
             };
         }
@@ -1115,14 +1150,27 @@ namespace
     void CapabilityObservationAndOriginClassification()
     {
         auto const observation = ObserveNativeWebToolProtocol();
-        Expect(!observation.searchEventsExposed,
-               "no native search events are exposed by the adapter protocol today");
-        Expect(!observation.fetchEventsExposed,
-               "no native fetch events are exposed by the adapter protocol today");
-        Expect(observation.reasonEn.find("no native web-search or web-fetch event") !=
+        Expect(observation.clis.size() == 3, "all three CLIs have a protocol observation");
+        Expect(observation.clis[0].cliKey == "hermes" && observation.clis[0].searchEventsExposed &&
+                   observation.clis[0].fetchEventsExposed,
+               "Hermes stream-json exposes search and fetch events");
+        Expect(!observation.clis[1].searchEventsExposed && !observation.clis[1].fetchEventsExposed,
+               "Kilo Code exposes no web-tool event in the invoked format");
+        Expect(!observation.clis[2].searchEventsExposed && !observation.clis[2].fetchEventsExposed,
+               "Claude Code exposes no web-tool event in the invoked format");
+        Expect(!observation.searchEventsExposed && !observation.fetchEventsExposed,
+               "a partial exposure is not rounded up to an all-three capability");
+        Expect(observation.clis[1].reasonEn.find("no native tool-result event shape") !=
                    std::string::npos,
-               "the missing observation is named precisely");
-        Expect(observation.reasonEn.find("VERIFIED") != std::string::npos,
+               "Kilo Code's unestablished event shape is named precisely");
+        Expect(observation.clis[2].reasonEn.find("--output-format json") != std::string::npos,
+               "Claude Code's invoked format is named as the reason");
+        Expect(observation.reasonEn.find("hermes") != std::string::npos &&
+                   observation.reasonEn.find("kilo-code") != std::string::npos &&
+                   observation.reasonEn.find("claude-code") != std::string::npos,
+               "the aggregate reason names every CLI");
+        Expect(observation.reasonEn.find("verified only by a controller-observed") !=
+                   std::string::npos,
                "the consequence for verification is stated");
 
         using mayasaba::research::ClassifyResearchSourceOrigin;
@@ -1180,6 +1228,241 @@ namespace
         std::error_code ec;
         std::filesystem::remove_all(folder, ec);
     }
+
+    // ------------------------------------------------------------------
+    // 17. Native web-tool events are read from RECORDED Hermes stream-json
+    // records, and no event is invented for a format that exposes none.
+    // ------------------------------------------------------------------
+    void AdapterNativeWebToolEvents()
+    {
+        using mayasaba::adapters::NativeWebToolEventKind;
+        using mayasaba::adapters::ParseCliOutput;
+        using mayasaba::gateway::Cli;
+
+        std::string const page = "The retention period is thirty days.";
+        std::string const pageSha = mayasaba::Sha256Hex(page).value_or(std::string{});
+        Expect(pageSha.size() == 64, "the fixture page digest is computed");
+
+        std::string const searchPayload =
+            "{\"success\":true,\"data\":{\"web\":[{\"title\":\"Retention\","
+            "\"url\":\"https://example.test/retention\",\"description\":\"A snippet\","
+            "\"position\":1}]}}";
+        std::string const extractPayload =
+            "{\"results\":[{\"url\":\"https://example.test/retention\","
+            "\"title\":\"Retention\",\"content\":" + JsonString(page) + "}]}";
+
+        // One record per line, exactly the shapes StreamJsonEmitter writes.
+        std::string stream;
+        stream += "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-native\",\"timestamp\":1766000000000}\n";
+        stream += "{\"type\":\"tool_use\",\"name\":\"web_search\",\"tool_call_id\":\"call-search-1\",\"input\":{\"query\":\"retention policy\",\"limit\":5},\"timestamp\":1766000001000}\n";
+        stream += "{\"type\":\"tool_result\",\"name\":\"web_search\",\"tool_call_id\":\"call-search-1\",\"output\":" +
+            JsonString(searchPayload) + ",\"duration_ms\":12,\"is_error\":false,\"timestamp\":1766000002000}\n";
+        stream += "{\"type\":\"tool_use\",\"name\":\"web_extract\",\"tool_call_id\":\"call-extract-1\",\"input\":{\"urls\":[\"https://example.test/retention\"]},\"timestamp\":1766000003000}\n";
+        stream += "{\"type\":\"tool_result\",\"name\":\"web_extract\",\"tool_call_id\":\"call-extract-1\",\"output\":" +
+            JsonString(extractPayload) + ",\"duration_ms\":40,\"is_error\":false,\"timestamp\":1766000004000}\n";
+        stream += "{\"type\":\"text\",\"text\":\"The page states the retention period.\",\"timestamp\":1766000005000}\n";
+        stream += "{\"type\":\"result\",\"session_id\":\"sess-native\",\"exit_code\":0,\"text\":\"The page states the retention period.\",\"timestamp\":1766000006000}\n";
+
+        auto const outcome = ParseCliOutput(Cli::Hermes, stream, "", 0);
+        Expect(outcome.ok, "hermes: the fixture turn parses");
+        Expect(outcome.responseText == "The page states the retention period.",
+               "hermes: the reply text is unchanged by event parsing");
+        Expect(outcome.observedSessionRef == "sess-native", "hermes: the session reference is read");
+        Expect(outcome.nativeWebTools.searchEventsExposed,
+               "hermes: stream-json can expose search events");
+        Expect(outcome.nativeWebTools.fetchEventsExposed,
+               "hermes: stream-json can expose fetch events");
+        Expect(outcome.webToolEvents.size() == 2,
+               "hermes: one search and one fetch event are recorded");
+
+        bool sawSearch = false;
+        bool sawFetch = false;
+        for (auto const& event : outcome.webToolEvents)
+        {
+            if (event.kind == NativeWebToolEventKind::SearchSnippet)
+            {
+                sawSearch = true;
+                Expect(event.url == "https://example.test/retention",
+                       "search: the result URL is recorded");
+                Expect(event.query == "retention policy",
+                       "search: the query is paired from its tool_use record");
+                Expect(event.contentSha256.empty(), "search: a snippet carries no content digest");
+                Expect(event.nativeToolResultId == "call-search-1",
+                       "search: the native result id is recorded");
+                Expect(!event.observedAtUtc.empty(), "search: the record's timestamp is carried");
+            }
+            else
+            {
+                sawFetch = true;
+                Expect(event.url == "https://example.test/retention",
+                       "fetch: the fetched URL is recorded");
+                Expect(event.contentSha256 == pageSha,
+                       "fetch: the digest is of the observed content");
+                Expect(event.contentBytes == page.size(),
+                       "fetch: the hashed byte count is recorded");
+                Expect(event.nativeToolResultId == "call-extract-1",
+                       "fetch: the native result id is recorded");
+                Expect(!event.observedAtUtc.empty(), "fetch: the record's timestamp is carried");
+            }
+        }
+        Expect(sawSearch && sawFetch, "hermes: both event kinds are present");
+
+        // A tool result that is not readable JSON -- the CLI caps tool output,
+        // so a large page can arrive truncated -- yields no event and is counted.
+        {
+            std::string line = "{\"type\":\"tool_result\",\"name\":\"web_extract\",\"tool_call_id\":\"call-extract-2\",\"output\":" +
+                JsonString(extractPayload.substr(0, 24)) + ",\"is_error\":false}\n";
+            auto const partial = ParseCliOutput(Cli::Hermes, line, "", 0);
+            Expect(partial.webToolEvents.empty(),
+                   "hermes: an unreadable tool result produces no event");
+            Expect(partial.nativeWebTools.resultsUnreadable == 1,
+                   "hermes: an unreadable tool result is counted, not dropped silently");
+        }
+
+        // An errored tool result is a failure record, not an observation.
+        {
+            std::string line = "{\"type\":\"tool_result\",\"name\":\"web_extract\",\"tool_call_id\":\"call-extract-3\",\"output\":" +
+                JsonString(extractPayload) + ",\"is_error\":true}\n";
+            auto const failed = ParseCliOutput(Cli::Hermes, line, "", 0);
+            Expect(failed.webToolEvents.empty(), "hermes: an errored tool result produces no event");
+        }
+
+        // The retained event list is bounded.
+        {
+            std::string many = "{\"success\":true,\"data\":{\"web\":[";
+            for (int i = 0; i < 20; ++i)
+            {
+                if (i) many += ",";
+                many += "{\"url\":\"https://example.test/page" + std::to_string(i) + "\"}";
+            }
+            many += "]}}";
+            std::string const line = "{\"type\":\"tool_result\",\"name\":\"web_search\",\"tool_call_id\":\"call-many\",\"output\":" +
+                JsonString(many) + ",\"is_error\":false}\n";
+            auto const bounded = ParseCliOutput(Cli::Hermes, line, "", 0);
+            Expect(bounded.webToolEvents.size() == mayasaba::adapters::kMaxNativeWebToolEvents,
+                   "hermes: the retained event list is bounded");
+            Expect(bounded.nativeWebTools.eventsDroppedAtBound == 4,
+                   "hermes: events beyond the bound are counted");
+        }
+
+        // Kilo Code's invoked format: no events, and the reason is precise.
+        {
+            auto const kilo = ParseCliOutput(Cli::KiloCode,
+                "{\"type\":\"text\",\"sessionID\":\"sess-k\",\"part\":{\"type\":\"text\",\"text\":\"The answer.\"}}\n",
+                "", 0);
+            Expect(kilo.ok, "kilo: the text record still parses");
+            Expect(kilo.webToolEvents.empty(), "kilo: no web-tool event is invented");
+            Expect(!kilo.nativeWebTools.searchEventsExposed && !kilo.nativeWebTools.fetchEventsExposed,
+                   "kilo: neither event kind is claimed");
+            Expect(kilo.nativeWebTools.reasonEn.find("no native tool-result event shape") !=
+                       std::string::npos,
+                   "kilo: the unestablished event shape is named");
+        }
+
+        // Claude Code's invoked format: one result object, no per-tool events.
+        {
+            auto const claude = ParseCliOutput(Cli::ClaudeCode,
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+                "\"result\":\"The answer.\",\"session_id\":\"sess-c\"}\n", "", 0);
+            Expect(claude.ok, "claude: the result object still parses");
+            Expect(claude.webToolEvents.empty(), "claude: no web-tool event is invented");
+            Expect(!claude.nativeWebTools.searchEventsExposed && !claude.nativeWebTools.fetchEventsExposed,
+                   "claude: neither event kind is claimed");
+            Expect(claude.nativeWebTools.reasonEn.find("--output-format json") !=
+                       std::string::npos,
+                   "claude: the invoked format is named as the reason");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 18. A dispatch's own observed events verify only that CLI's citations.
+    // ------------------------------------------------------------------
+    void DispatchEventsVerifyOnlyTheirOwnCli()
+    {
+        auto const folder = FreshFolder("research-engine-dispatch-events");
+        std::string const sha = std::string(64, 'a');
+        std::string const url = "https://example.test/retention";
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page", url, sha, "-") });
+                fake.outputs["kilo-code"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page", url, sha, "-") });
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+                // Only Hermes observed the fetch.
+                fake.toolEvents["hermes"] = { FetchEvent(url, sha) };
+
+                auto const outcome =
+                    ConductResearch(store, fake.Fn(), Request("session-dispatch-events"));
+                Expect(outcome.state == "COMPLETE", "the dispatch-event run is complete");
+                Expect(outcome.verifiedSources == 1,
+                       "only the observing CLI's citation is verified");
+
+                auto const findings =
+                    store.LoadResearchFindings(kProject, "session-dispatch-events");
+                for (auto const& finding : findings)
+                {
+                    if (finding.producingCli == "hermes")
+                        Expect(finding.verificationState == "VERIFIED",
+                               "hermes: its own observed fetch verifies its citation");
+                    else if (finding.producingCli == "kilo-code")
+                        Expect(finding.verificationState == "UNVERIFIED",
+                               "kilo: another CLI's observation of the same URL verifies nothing");
+                }
+                for (auto const& record : outcome.dispatches)
+                {
+                    if (record.cliKey == "hermes")
+                        Expect(record.observedToolEvents == 1,
+                               "hermes: one native event is recorded on its dispatch");
+                    else
+                        Expect(record.observedToolEvents == 0,
+                               record.cliKey + ": no native event is recorded");
+                }
+            }
+
+            // A snippet event reported for a fetched-page citation is still a
+            // snippet: it never verifies.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page", url, sha, "-") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+                fake.toolEvents["hermes"] = { SnippetEvent(url, "retention policy") };
+
+                auto const outcome =
+                    ConductResearch(store, fake.Fn(), Request("session-dispatch-snippet"));
+                Expect(outcome.verifiedSources == 0,
+                       "a dispatch snippet event never verifies a citation");
+            }
+
+            // A citation that recorded no digest cannot agree with the observed
+            // content, so the URL match alone does not verify it.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLine("web-fetched-page", "Retention page", url, "-") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+                fake.toolEvents["hermes"] = { FetchEvent(url, sha) };
+
+                auto const outcome =
+                    ConductResearch(store, fake.Fn(), Request("session-dispatch-no-digest"));
+                Expect(outcome.verifiedSources == 0,
+                       "a citation with no recorded digest is not verified by a URL match alone");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
 }
 
 int main()
@@ -1206,6 +1489,8 @@ int main()
     Run("15 capability observation and origin classification",
         &CapabilityObservationAndOriginClassification);
     Run("16 legacy key resolves domain identity", &LegacyProjectKeyResolvesDomainIdentity);
+    Run("17 adapter native web-tool events", &AdapterNativeWebToolEvents);
+    Run("18 dispatch events verify only their own CLI", &DispatchEventsVerifyOnlyTheirOwnCli);
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_cases << " groups executed, "
               << g_checks << " checks, " << g_failures << " failure(s)\n";

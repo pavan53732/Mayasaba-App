@@ -627,6 +627,14 @@ namespace
         EXPECT(!d1.allowed && d1.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
         EXPECT(d1.reasonCode == "CONFINEMENT_UNPROVEN");
 
+        // A request-only decision is a permit, and it says so: no caller may
+        // read it as an applied-confinement claim.
+        auto const requestOnly = mayasaba::policy::PolicyEngine::ValidateConfinementRequest(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
+        EXPECT(requestOnly.allowed);
+        EXPECT(requestOnly.reasonCode == "CONFINEMENT_REQUEST_ADMISSIBLE");
+        EXPECT(requestOnly.messageEn.find("no applied-mode proof") != std::string::npos);
+
         mayasaba::policy::ConfinementProof requested;
         requested.mode = mayasaba::policy::ConfinementMode::RestrictedLowIntegrity;
         requested.observation = mayasaba::policy::ConfinementObservation::RequestedOnly;

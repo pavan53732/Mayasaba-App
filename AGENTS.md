@@ -719,4 +719,11 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **A known-defect check becomes a regression test only after the defect is fixed and the test is mutated.** D-1 flipped from expected-failure to a passing round-trip test in the same change that defined the missing overload and projected the column.
 - **A test's scenario must encode the contract's precondition.** The handoff resume test expected `SYNCHRONIZING` while reporting the barrier still applied; the specification resumes at the earliest unproved phase, so the scenario now reports the barrier proof lost. Fix the scenario, not the product, when the product follows the specification.
 
+### 17.30 Durable rules from the second correction round (2026-12-17)
+
+- **A grace clock must carry the identity of the object it observed.** A clock recorded while a path was absent has no identity; when bytes later appear there, it authorizes only metadata retirement. Eligibility requires the present object's identity to match the recorded one.
+- **A shared batch bound can starve a later sub-pass; the failure must fall toward retention.** Each sub-pass needs its own keyset cursor, and an exact-multiple edge can still starve the blob pass. That is a liveness limit (no deletion), recorded rather than left implicit, and never a reason to delete.
+- **C08 blocks Start on an unresolved prior outcome.** A test that expects Start to succeed after a simulated crash must first settle the row as an owning reconciliation would; asserting the refusal is part of the contract, not a regression.
+- **A cancellation test must observe the launched child, not a durable state written just before the launch.** Poll the process table (or the CLI's own trace) before Stop; a BUSY row can precede process registration and turn a healthy run into a false failure.
+
 

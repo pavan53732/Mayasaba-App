@@ -15,11 +15,11 @@
 // admitted before it is acknowledged. Calling it directly would bypass that
 // durable record.
 //
-// It reports only what the adapter reports. The adapter invocation outcome
-// carries no native web-search or web-fetch event, so this transport cannot say
-// whether a snippet or a fetched page produced a source; see
-// ObserveNativeWebToolProtocol (ResearchEngine.h) for the precise missing
-// observation.
+// It reports only what the adapter reports, including the native web-tool events
+// the adapter observed in this CLI's own output (attributed to this CLI) and the
+// adapter's statement of what the invoked protocol can expose. It never infers
+// a fetch from a CLI's prose, and an empty event list carries the precise
+// reason; see ObserveNativeWebToolProtocol (ResearchEngine.h).
 //
 // pch-free and WinUI-independent (AGENTS.md §3: the deterministic core stays
 // testable without a window), and it executes no SQL.

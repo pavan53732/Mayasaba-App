@@ -2035,6 +2035,100 @@ namespace winrt::Mayasaba::implementation
             return key;
         }
 
+        // Durable agent-session projection (C08 machine #2).
+        //
+        // This run's in-memory Start/Pause permission is authority for what may
+        // be dispatched; the durable rows are what the last controller
+        // transaction recorded. Neither is inferred from the other:
+        //  - a LAUNCHED row (IDLE/BUSY/PAUSED) with no in-memory permission is
+        //    inconsistent and fails closed, not "not started";
+        //  - STARTING is admitted-not-launched, so a Start may re-admit it;
+        //  - UNKNOWN is an unresolved physical outcome (a prior launch or Stop
+        //    was never settled) and must not be re-admitted by Start.
+        struct SessionProjection
+        {
+            std::size_t unknown{ 0 };
+            std::size_t starting{ 0 };
+            std::size_t busy{ 0 };
+            std::size_t idle{ 0 };
+            std::size_t paused{ 0 };
+            std::size_t stopping{ 0 };
+            std::size_t settled{ 0 };
+            bool inconsistentDurableState{ false };
+        };
+
+        SessionProjection ProjectSessions(std::vector<mayasaba::AgentSessionRecord> const& rows, bool started)
+        {
+            SessionProjection p;
+            for (auto const& r : rows)
+            {
+                if (r.state == "UNKNOWN") ++p.unknown;
+                // STARTING is admitted-not-launched: no process was observed, so
+                // a Start may re-admit it. It is not a launched session and is
+                // never rendered as running or idle.
+                else if (r.state == "STARTING") ++p.starting;
+                else if (r.state == "BUSY") { ++p.busy; if (!started) p.inconsistentDurableState = true; }
+                else if (r.state == "IDLE") { ++p.idle; if (!started) p.inconsistentDurableState = true; }
+                else if (r.state == "PAUSED") { ++p.paused; if (!started) p.inconsistentDurableState = true; }
+                else if (r.state == "PAUSING" || r.state == "STOPPING") ++p.stopping;
+                else ++p.settled;
+            }
+            // A started project with no durable row has no record to render; the
+            // in-memory flag alone is not evidence of a session.
+            if (started && rows.empty()) p.inconsistentDurableState = true;
+            return p;
+        }
+
+        bool SessionsRequireReconciliation(SessionProjection const& p)
+        {
+            return p.unknown > 0 || p.stopping > 0 || p.inconsistentDurableState;
+        }
+
+        // One entry per required CLI in the fixed order, read from the durable
+        // rows. A missing row is stated rather than omitted, so a summary can
+        // never look complete when a project has only two records. Returns the
+        // UTF-8 form because it becomes TimelineEntry::operation, which is a
+        // std::string.
+        std::string PerCliSessionLine(std::vector<mayasaba::AgentSessionRecord> const& rows)
+        {
+            std::string line;
+            for (int i = 0; i < mayasaba::gateway::kCliCount; ++i)
+            {
+                auto const cli = static_cast<mayasaba::gateway::Cli>(i);
+                std::string const key = mayasaba::gateway::CliKey(cli);
+                std::string state = "NO ROW";
+                for (auto const& r : rows) if (r.cliKey == key) state = r.state;
+                if (!line.empty()) line += " · ";
+                line += CliDisplayNameUtf8(key) + " " + state;
+            }
+            return line;
+        }
+
+        // The one truthful condition sentence: durable rows plus this run's
+        // permission. It never says "idle" for a session that was only admitted,
+        // and never says "started" without permission.
+        std::wstring SessionConditionText(bool started, bool paused, bool turnInFlight,
+                                          std::vector<mayasaba::AgentSessionRecord> const& rows)
+        {
+            SessionProjection const p = ProjectSessions(rows, started);
+            if (SessionsRequireReconciliation(p))
+                return L"RECONCILIATION REQUIRED · session outcome unresolved";
+            if (started)
+            {
+                if (paused) return L"PAUSED · Sessions held; resume required";
+                if (turnInFlight) return L"Started · Running three-CLI turn";
+                std::wstring summary = L"Started · " + std::to_wstring(p.idle) + L" idle";
+                if (p.starting > 0)
+                    summary += L" · " + std::to_wstring(p.starting) + L" admitted (no launch observed)";
+                if (p.busy > 0)
+                    summary += L" · " + std::to_wstring(p.busy) + L" busy";
+                if (p.paused > 0)
+                    summary += L" · " + std::to_wstring(p.paused) + L" paused";
+                return summary;
+            }
+            return L"Bound · Explicit Start required for three-CLI sessions";
+        }
+
         std::string BuildTurnDetailsMarkdown(MainWindow::TurnTimelineBundle const& bundle)
         {
             std::ostringstream md;
@@ -2107,6 +2201,12 @@ namespace winrt::Mayasaba::implementation
             << turnBundles_.size() << "|" << workflowCache_.size()
             << "|" << taskCache_.size() << "|" << validationCache_.size()
             << "|" << deliveryCache_.size();
+        // The condition card now reads the durable rows, so a row change must
+        // rebuild it even when the in-memory Start flag did not move.
+        for (auto const& s : sessionCache_)
+        {
+            sig << "|ss:" << s.cliKey << ":" << s.state << ":" << (s.stopHold ? 1 : 0);
+        }
         for (auto const& b : turnBundles_)
         {
             sig << "|" << b.turn.turnId << ":" << b.turn.state
@@ -2329,6 +2429,10 @@ namespace winrt::Mayasaba::implementation
         entry.silentInsert = true;
         entry.identity = "condition:" + activeProject_;
 
+        bool const started = orchestrator_ && orchestrator_->IsProjectStarted(activeProject_);
+        bool const paused = started && orchestrator_->IsProjectPaused(activeProject_);
+        SessionProjection const sessions = ProjectSessions(sessionCache_, started);
+
         if (projectClosed_)
         {
             entry.state = mayasaba::ui::EntryState::Stopped;
@@ -2345,30 +2449,55 @@ namespace winrt::Mayasaba::implementation
             entry.operation = "pending submission · " + pendingAttemptId_;
             entry.nextAction = "Use Reconcile Send to resolve the same submission identity. A blind retry is not offered.";
         }
-        else if (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_))
+        else if (SessionsRequireReconciliation(sessions))
         {
-            if (orchestrator_->IsProjectPaused(activeProject_))
+            entry.state = mayasaba::ui::EntryState::Unknown;
+            entry.title = "Session outcome unresolved · reconciliation required";
+            entry.consequence = "One or more project-scoped CLI sessions are recorded UNKNOWN, PAUSING/STOPPING, or in a non-terminal state with no Start permission for this application run. C08 forbids restart or reuse until an owning reconciliation proves the prior process tree and its attributable helpers ceased or were effectively revoked, or a Handoff #9 replaces the session. Start does not clear this record.";
+            entry.operation = "AgentSession · " + PerCliSessionLine(sessionCache_);
+            entry.nextAction = "Inspect the recorded session outcome. No blind Start or retry is offered; a fresh Start is admitted only after a settled state is recorded.";
+        }
+        else if (started)
+        {
+            if (paused)
             {
                 entry.state = mayasaba::ui::EntryState::Waiting;
                 entry.title = "Sessions paused · turn dispatch held";
-                entry.consequence = "All idle project-scoped CLI sessions are paused. Further turn dispatches wait while prior history stays preserved.";
-                entry.operation = "AgentSession · PAUSED (Pause hold active; Stop not asserted)";
+                entry.consequence = "Project session dispatch is held by an explicit pause. Further turn dispatches wait while prior history stays preserved; an admitted-but-not-launched session stays STARTING rather than being reported as paused.";
+                entry.operation = "AgentSession · " + PerCliSessionLine(sessionCache_);
                 entry.nextAction = "Use Resume or Start (or send /resume) to revalidate sessions and continue.";
             }
             else if (turnRunInFlight_.load())
             {
                 entry.state = mayasaba::ui::EntryState::Running;
                 entry.title = "Sessions started · processing three-CLI turn";
-                entry.consequence = "All three project-scoped CLI sessions are executing isolated turn stages. No reply is presented until both peer reviews approve the exact final draft digest.";
-                entry.operation = "TurnOrchestrator · isolated responses -> rotating writer -> dual peer reviews";
+                entry.consequence = "The turn is executing its isolated stages across the three project-scoped CLI sessions. No reply is presented until both peer reviews approve the exact final draft digest.";
+                entry.operation = "TurnOrchestrator · " + PerCliSessionLine(sessionCache_);
                 entry.nextAction = "Use Stop at any time to terminate running CLI process trees immediately, or Pause to hold after the current invocation.";
+            }
+            else if (sessions.starting > 0)
+            {
+                entry.state = mayasaba::ui::EntryState::Waiting;
+                entry.title = "Sessions admitted · no CLI launch observed";
+                entry.consequence = "Start recorded the launch intent for " + std::to_string(sessions.starting) +
+                    " project-scoped session(s). No CLI process launch or native handshake has been observed, so none is reported as running or idle.";
+                entry.operation = "AgentSession · " + PerCliSessionLine(sessionCache_);
+                entry.nextAction = "Send a message; the first launch is what records the observed handshake and moves the session to IDLE.";
+            }
+            else if (sessions.busy > 0)
+            {
+                entry.state = mayasaba::ui::EntryState::Running;
+                entry.title = "Sessions started · " + std::to_string(sessions.busy) + " session(s) busy";
+                entry.consequence = "A session operation is assigned and its effects are not yet reconciled. A Stop is immediate; a new operation waits.";
+                entry.operation = "AgentSession · " + PerCliSessionLine(sessionCache_);
+                entry.nextAction = "Wait for the operation to settle, or use Stop to terminate its CLI process tree.";
             }
             else
             {
                 entry.state = mayasaba::ui::EntryState::Informational;
                 entry.title = "Sessions started · all three project-scoped CLIs idle";
-                entry.consequence = "Hermes Agent CLI, Kilo Code CLI and Claude Code CLI passed admission and project-root confinement for this application run.";
-                entry.operation = "AgentSession · Hermes IDLE · Kilo Code IDLE · Claude Code IDLE";
+                entry.consequence = "The three project-scoped CLI sessions passed session admission for this application run: pinned executable identity and project-root directory scope. Admission records no OS confinement proof; the kernel records the mode it actually applied when it launches a CLI.";
+                entry.operation = "AgentSession · " + PerCliSessionLine(sessionCache_);
                 entry.nextAction = "Send a message to trigger three independent responses, deterministic rotating writer, and peer-reviewed consolidation.";
             }
         }
@@ -2386,7 +2515,7 @@ namespace winrt::Mayasaba::implementation
             "### What exists\n"
             "- Contributions, drafts, closure state and attachments are durably persisted under immutable submission identities.\n"
             "- CLI detection probes Hermes Agent CLI, Kilo Code CLI and Claude Code CLI by canonical path, SHA-256 and bounded `--version`.\n"
-            "- Layer 4 CLI adapters and TurnOrchestrator enforce explicit per-run Start, Stop cancellation, directory confinement, isolated responses, rotating writer (`ordinal % 3`), exact-digest dual peer reviews and English-only validation.\n\n"
+            "- Layer 4 CLI adapters and TurnOrchestrator enforce explicit per-run Start, Stop cancellation, project-root directory scoping (which is not an OS access boundary), isolated responses, rotating writer (`ordinal % 3`), exact-digest dual peer reviews and English-only validation.\n\n"
             "### Current operational boundary\n"
             "- Sessions run only after explicit Start in this app run (relaunch or Stop requires a fresh Start).\n"
             "- Council rounds, task leasing, validation and publication remain outside this conversational turn slice.\n\n"
@@ -2402,10 +2531,16 @@ namespace winrt::Mayasaba::implementation
     {
         if (projectClosed_) return 0;
         if (!pendingAttemptId_.empty()) return 1;
-        if (orchestrator_ && orchestrator_->IsProjectStarted(activeProject_))
+        bool const started = orchestrator_ && orchestrator_->IsProjectStarted(activeProject_);
+        SessionProjection const sessions = ProjectSessions(sessionCache_, started);
+        if (SessionsRequireReconciliation(sessions)) return 6;
+        if (started)
         {
             if (orchestrator_->IsProjectPaused(activeProject_)) return 5;
-            return turnRunInFlight_.load() ? 3 : 4;
+            if (turnRunInFlight_.load()) return 3;
+            if (sessions.starting > 0) return 7;
+            if (sessions.busy > 0) return 8;
+            return 4;
         }
         return 2;
     }
@@ -5338,11 +5473,21 @@ namespace winrt::Mayasaba::implementation
         if(!BeginSelection())co_return;
         auto alive=get_strong();auto ui=DispatcherQueue();uint64_t gen=++selectorGeneration_;
         mayasaba::SelectionReceipt result;std::string error;
+        // The switch observation is computed, never asserted. It is captured on
+        // the UI thread and evaluated on the serial lane because it reads the
+        // durable session rows through SQLite. Project service refuses an
+        // Unknown observation, so an unproven switch keeps the old project,
+        // view and draft active instead of retargeting a live session.
+        std::string const currentProject=activeProject_;
+        bool const turnInFlight=turnRunInFlight_.load();
         try{
             co_await selectorQueue_.Background();
-            // This executable has no session-admission path; Start returns unsupported.
-            // A future runtime must supply current session/isolation evidence here.
-            result=mayasaba::ProjectService(*storage_).Select(request,mayasaba::SwitchObservation::NoAdmittedSessions,
+            mayasaba::SwitchObservation const observation=orchestrator_
+                ? orchestrator_->EvaluateSwitchObservation(currentProject,turnInFlight)
+                : (currentProject.empty()
+                    ? mayasaba::SwitchObservation::NoAdmittedSessions
+                    : mayasaba::SwitchObservation::Unknown);
+            result=mayasaba::ProjectService(*storage_).Select(request,observation,
                 [this,gen]{return selectorGeneration_.load()==gen;});
         }catch(std::exception const& e){error=e.what();}
         if(!co_await resume_foreground(ui))co_return;
@@ -5887,12 +6032,26 @@ namespace winrt::Mayasaba::implementation
 
         bool const started = orchestrator_ && orchestrator_->IsProjectStarted(activeProject_);
         bool const paused = orchestrator_ && orchestrator_->IsProjectPaused(activeProject_);
+        SessionProjection const sessions = ProjectSessions(sessionCache_, started);
 
-        if (started)
+        ProjectCondition().Text(hstring{ SessionConditionText(
+            started, paused, turnRunInFlight_.load(), sessionCache_) });
+
+        if (SessionsRequireReconciliation(sessions))
+        {
+            // Start over an unresolved record is refused by the orchestrator, so
+            // the control is disabled rather than offered and failing. Stop stays
+            // available: it is an immediate control and it never grants a restart.
+            StartButton().Visibility(Visibility::Visible);
+            StartButton().IsEnabled(false);
+            PauseButton().Visibility(Visibility::Visible);
+            PauseButton().IsEnabled(false);
+            ResumeButton().Visibility(Visibility::Collapsed);
+        }
+        else if (started)
         {
             if (paused)
             {
-                ProjectCondition().Text(L"PAUSED · Sessions held; resume required");
                 StartButton().Visibility(Visibility::Collapsed);
                 PauseButton().Visibility(Visibility::Visible);
                 PauseButton().IsEnabled(false);
@@ -5901,9 +6060,6 @@ namespace winrt::Mayasaba::implementation
             }
             else
             {
-                ProjectCondition().Text(turnRunInFlight_.load()
-                    ? L"Started · Running three-CLI turn"
-                    : L"Started · Three project-scoped CLIs idle");
                 StartButton().Visibility(Visibility::Collapsed);
                 PauseButton().Visibility(Visibility::Visible);
                 PauseButton().IsEnabled(!startInFlight_);
@@ -5912,7 +6068,6 @@ namespace winrt::Mayasaba::implementation
         }
         else
         {
-            ProjectCondition().Text(L"Bound · Explicit Start required for three-CLI sessions");
             StartButton().Visibility(Visibility::Visible);
             StartButton().IsEnabled(!startInFlight_);
             PauseButton().Visibility(Visibility::Visible);
@@ -5988,6 +6143,8 @@ namespace winrt::Mayasaba::implementation
         if (!co_await resume_foreground(ui)) co_return;
         if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
 
+        // Render the rows the pause actually recorded, not the pre-pause cache.
+        if (!outcome.sessions.empty()) sessionCache_ = outcome.sessions;
         UpdateSessionControlStates();
         ShowNotice(Utf16(outcome.summaryEn), !outcome.ok);
         RenderHistory(false);
@@ -6092,13 +6249,18 @@ namespace winrt::Mayasaba::implementation
         sessionCache_ = outcome.sessions;
         if (!outcome.ok)
         {
-            ProjectCondition().Text(L"Start incomplete · Inspect blocker details");
+            // Render the refusal from the rows it preserved: an unresolved row
+            // disables Start and says so, while a missing CLI leaves Start
+            // available for a later attempt. The summary names the blocker.
+            UpdateSessionControlStates();
             ShowNotice(Utf16(outcome.summaryEn), true);
             RenderHistory(false);
             co_return;
         }
 
-        ProjectCondition().Text(L"Started · Three project-scoped CLIs idle");
+        // The condition is derived from the rows Start just recorded: a fresh
+        // Start admits sessions as STARTING, so "idle" here would be a launch
+        // claim nothing observed.
         UpdateSessionControlStates();
         ShowNotice(Utf16(outcome.summaryEn));
         RenderHistory(false);
@@ -6112,6 +6274,7 @@ namespace winrt::Mayasaba::implementation
         if (windowClosed_ || !storage_ || !orchestrator_ || projectId.empty()) co_return;
 
         mayasaba::orchestrator::StopOutcome outcome;
+        std::vector<mayasaba::AgentSessionRecord> stoppedSessions;
         std::string error;
         try
         {
@@ -6119,6 +6282,10 @@ namespace winrt::Mayasaba::implementation
             // orchestratorQueue_ where ExecuteTurn may be blocking).
             co_await winrt::resume_background();
             outcome = orchestrator_->ExplicitStop(projectId);
+            // Read back what Stop recorded: the durable rows are the outcome
+            // (STOPPED, or UNKNOWN preserved), and a stale cache would render
+            // IDLE/STARTING with no permission as if it were a live session.
+            try { stoppedSessions = storage_->LoadAgentSessions(projectId); } catch (...) {}
         }
         catch (std::exception const& e)
         {
@@ -6129,8 +6296,10 @@ namespace winrt::Mayasaba::implementation
         if (windowClosed_ || activeProject_ != projectId || selectorGeneration_.load() != gen) co_return;
 
         turnRunInFlight_ = false;
+        if (!stoppedSessions.empty()) sessionCache_ = std::move(stoppedSessions);
+        // The condition text comes from the projection, which reports a
+        // preserved UNKNOWN instead of claiming the project is simply stopped.
         UpdateSessionControlStates();
-        ProjectCondition().Text(L"Stopped · Explicit Start required for three-CLI sessions");
         if (!error.empty())
         {
             ShowNotice(L"Stop error: " + Utf16(error), true);
@@ -6296,13 +6465,13 @@ namespace winrt::Mayasaba::implementation
         deliveryCache_ = std::move(loadedDeliveries);
         workflowIdByTaskId_ = std::move(loadedWfByTask);
         bool const started = orchestrator_ && orchestrator_->IsProjectStarted(projectId);
+        bool const paused = started && orchestrator_->IsProjectPaused(projectId);
+        // The condition is read from the durable rows just loaded, not from the
+        // in-memory Start flag alone: a row can be UNKNOWN or still STARTING
+        // while the flag says started, and saying "idle" then would be false.
         ProjectCondition().Text(closedNow
-            ? L"CLOSED · Explicit Reopen Project required"
-            : (started
-                ? (turnRunInFlight_.load()
-                    ? L"Started · Running three-CLI turn"
-                    : L"Started · Three project-scoped CLIs idle")
-                : L"Bound · Explicit Start required for three-CLI sessions"));
+            ? hstring{ L"CLOSED · Explicit Reopen Project required" }
+            : hstring{ SessionConditionText(started, paused, turnRunInFlight_.load(), sessionCache_) });
         RenderHistory(false);
     }
 

@@ -137,6 +137,26 @@ namespace mayasaba::research
             // MCF attempt record must not merge them into one.
             dispatch.cancelled = outcome.cancelled;
             dispatch.timedOut = outcome.timedOut;
+            // What this CLI's invoked protocol can expose, in the adapter's own
+            // words, so an empty event list is never ambiguous.
+            dispatch.nativeWebToolReasonEn = outcome.nativeWebTools.reasonEn;
+            // Native events observed in this CLI's own output, attributed to it
+            // here. They are evidence only of what the adapter recorded: a
+            // snippet never becomes a page and no digest is invented.
+            for (auto const& observed : outcome.webToolEvents)
+            {
+                ResearchToolEvent event;
+                event.kind = observed.kind == adapters::NativeWebToolEventKind::FetchedPage
+                    ? ResearchToolEventKind::FetchedPage
+                    : ResearchToolEventKind::SearchSnippet;
+                event.cliKey = cliKey;
+                event.query = observed.query;
+                event.url = observed.url;
+                event.contentSha256 = observed.contentSha256;
+                event.nativeToolResultId = observed.nativeToolResultId;
+                event.observedAtUtc = observed.observedAtUtc;
+                dispatch.observedToolEvents.push_back(std::move(event));
+            }
             if (outcome.ok)
             {
                 dispatch.output = outcome.responseText;

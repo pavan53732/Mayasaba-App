@@ -130,6 +130,12 @@ namespace mayasaba::orchestrator
         // `IDLE` is recorded only later, when a turn actually launches a CLI and
         // observes its native handshake. Never reopens a closed project and never
         // starts another project.
+        //
+        // A prior session recorded `UNKNOWN`, `PAUSING` or `STOPPING` refuses the
+        // Start and preserves its row: C08 #2 forbids restart or reuse until an
+        // owning reconciliation establishes the prior process tree's outcome, or
+        // Handoff #9 replaces the session. That refusal writes nothing and grants
+        // no permission, so it cannot leave a wedge behind.
         StartOutcome ExplicitStart(
             std::string const& projectId,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);
@@ -155,7 +161,15 @@ namespace mayasaba::orchestrator
             std::string const& projectId,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);
 
-        // Computes SwitchObservation from live orchestrator state and durable session rows.
+        // Computes SwitchObservation from live orchestrator state and durable
+        // session rows. `Unknown` is returned whenever isolation or effect
+        // cessation cannot be proven: an active process, an in-flight turn, a
+        // STARTING/BUSY/PAUSING/STOPPING/UNKNOWN row, a stop hold, a session
+        // without this run's Start permission, or a workspace that does not
+        // match the bound root. Project service refuses an `Unknown` switch, so
+        // the old project stays active. `UNKNOWN` rows are resolved only by a
+        // completed reconciliation (a settled STOPPED/FAILED/RETIRED record) or
+        // Handoff #9, never by switching or by a blind Start.
         SwitchObservation EvaluateSwitchObservation(
             std::string const& activeProjectId,
             bool turnRunInFlight = false) const;

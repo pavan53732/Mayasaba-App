@@ -20,11 +20,14 @@
 // is a duplicate rather than a second CLI launch.
 //
 // VERIFICATION. A citation is VERIFIED only from a controller-observed fetched
-// page whose URL and content digest match the citation. A CLI's own prose that
-// it searched or fetched is attribution, never verification, so a reported URL
-// or sha256 stays unverified. The current adapter protocol exposes no native
-// web-tool events (ObserveNativeWebToolProtocol reports that precise gap), so
-// in the product nothing is verified yet.
+// page whose URL and content digest match the citation, and only when the
+// observation is attributed to the same CLI that produced the finding. A CLI's
+// own prose that it searched or fetched is attribution, never verification, so
+// a reported URL or sha256 stays unverified. Hermes stream-json exposes its
+// native tool records, so its search and fetch events are observable; Kilo Code
+// and Claude Code expose none in the invoked formats.
+// ObserveNativeWebToolProtocol reports that per CLI instead of implying
+// coverage.
 //
 // OWNERSHIP. Storage owns the durable research records (Storage.h
 // ResearchSessionStorageRecord / ResearchFindingStorageRecord). This engine only
@@ -57,18 +60,17 @@ namespace mayasaba::research
     constexpr std::size_t kMaxResearchSourceTitleBytes = 300;
     constexpr std::size_t kMaxResearchSourcePathBytes = 2048;
 
-    // One native web-tool event, as an adapter would report it.
+    // One native web-tool event, as the adapter observed it.
     //
     // A search result snippet and a fetched page are DIFFERENT observations and
     // are never merged: a snippet is a search engine's excerpt, while a fetched
     // page is content a native web-fetch/extract tool actually retrieved.
     //
-    // The current adapter protocol (CliAdapters.h InvocationOutcome) exposes no
-    // such events, so nothing in the product produces one yet
-    // (ObserveNativeWebToolProtocol reports that gap). The engine accepts them
-    // only as controller-supplied observations so the verification rule is
-    // enforced and testable: an event must come from the adapter's own native
-    // tool result, never from text a CLI wrote about itself.
+    // The events come from the adapter's own native tool records
+    // (CliAdapters.h InvocationOutcome::webToolEvents) or from a controller
+    // supplying an already recorded observation; an event never comes from text
+    // a CLI wrote about itself. `cliKey` is the producing CLI, and a finding is
+    // verified only by events of its own producing CLI.
     enum class ResearchToolEventKind
     {
         SearchSnippet = 0,
@@ -86,11 +88,21 @@ namespace mayasaba::research
         std::string observedAtUtc;
     };
 
-    // What the adapter protocol can currently report about native web tools.
-    // Both flags are false today; reasonEn names the missing observations, so a
-    // caller states the gap instead of inferring capability from a CLI's prose.
+    // What each CLI's invoked output protocol can report about native web
+    // tools. The per-CLI entries are the observation; the two aggregate flags
+    // are the all-three capability and are true only when every CLI exposes it,
+    // because research requires all three and a partial exposure must never be
+    // rounded up to a capability. reasonEn names each CLI's case precisely.
     struct ResearchNativeWebToolObservation
     {
+        struct CliProtocol
+        {
+            std::string cliKey;
+            bool searchEventsExposed{ false };
+            bool fetchEventsExposed{ false };
+            std::string reasonEn;
+        };
+        std::array<CliProtocol, 3> clis{};
         bool searchEventsExposed{ false };
         bool fetchEventsExposed{ false };
         std::string reasonEn;
@@ -124,10 +136,12 @@ namespace mayasaba::research
         std::string contextDigest;
         std::uint64_t approvedEpoch{ 0 };
         bool researchAuthorized{ false };
-        // Native web-tool events the controller observed for this assignment.
-        // Empty when the adapter exposed none, and an empty list verifies
-        // nothing. A CLI's own claim about searching or fetching is never one
-        // of these.
+        // Native web-tool events the controller already observed for this
+        // assignment, in addition to those each dispatch reports. Empty when
+        // none were observed, and an empty list verifies nothing. Each event's
+        // cliKey must name the CLI that produced it: an event from one CLI never
+        // verifies another CLI's citation. A CLI's own claim about searching or
+        // fetching is never one of these.
         std::vector<ResearchToolEvent> observedToolEvents;
     };
 
@@ -142,6 +156,12 @@ namespace mayasaba::research
         std::string output;
         std::string errorEn;
         std::string observedSessionRef;
+        // Native web-tool events the adapter observed in this CLI's own output,
+        // already attributed to it. Empty when the invoked protocol exposes
+        // none; nativeWebToolReasonEn distinguishes "exposed none this turn"
+        // from "cannot expose any".
+        std::vector<ResearchToolEvent> observedToolEvents;
+        std::string nativeWebToolReasonEn;
     };
 
     using ResearchDispatcher = std::function<ResearchDispatch(std::string const& cliKey,
@@ -158,6 +178,10 @@ namespace mayasaba::research
         bool delivered{ false };
         bool duplicate{ false };
         bool deadLettered{ false };
+        // Native web-tool events this CLI's dispatch reported. Zero is normal:
+        // it means no web tool ran, or the invoked format cannot expose one
+        // (see ResearchOutcome::nativeWebTools).
+        std::size_t observedToolEvents{ 0 };
         std::string dispositionEn;
     };
 
@@ -167,8 +191,9 @@ namespace mayasaba::research
         std::string sessionId;
         std::string state;
         std::size_t findingsRecorded{ 0 };
-        // Citations that a controller-observed fetched page verified. Always 0
-        // while the adapter exposes no web-tool events.
+        // Citations that a controller-observed fetched page verified, counted
+        // across findings. It stays 0 when the invoked protocol exposed no
+        // fetch event or when no citation's URL and digest agreed with one.
         std::size_t verifiedSources{ 0 };
         std::vector<ResearchCliDispatchRecord> dispatches;
         ResearchNativeWebToolObservation nativeWebTools;

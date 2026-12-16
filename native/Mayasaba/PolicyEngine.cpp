@@ -364,7 +364,15 @@ namespace mayasaba::policy
             return Deny(ErrorCode::PolicyDenied, RetryKind::Never,
                 "ACTION_NOT_IN_PROFILE", "Requested material action is not permitted by the bound OperationProfile.");
         }
-        return AllowDecision();
+        // The message is part of the contract: a caller that stores or renders
+        // this decision must not be able to read it as an applied-confinement
+        // claim. Only ValidateConfinementPolicy, which consumes a recorded
+        // observation, may report confinement as established.
+        PolicyDecision permit = AllowDecision();
+        permit.reasonCode = "CONFINEMENT_REQUEST_ADMISSIBLE";
+        permit.messageEn =
+            "The requested confinement mechanism is admissible for this action; this decision establishes no applied-mode proof.";
+        return permit;
     }
 
     PolicyDecision PolicyEngine::ValidateConfinementPolicy(

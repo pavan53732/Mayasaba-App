@@ -1,4 +1,4 @@
-"""End-to-end WinUI + Storage v7 + WorkflowCoordinator native integration suite.
+"""End-to-end WinUI + Storage (current schema) + WorkflowCoordinator native integration suite.
 
 Drives the real Mayasaba.exe WinUI window through:
 Test A (Request-to-Delivery):
@@ -6,7 +6,7 @@ Test A (Request-to-Delivery):
   Click "Create Work Plan" -> Wait for PlanSync + Council (AWAITING_PLAN_APPROVAL) ->
   Click "Approve Plan" -> All-3 Sync Barrier -> Confined Staging Execution ->
   Validation -> Atomic B6 Publication -> DeliveryCard + notes.md on canonical root +
-  full Schema v7 durable verification.
+  full durable schema verification (Storage::SchemaVersion() at the time of the run).
 
 Test B (Mid-Work Interrupt & Restart Recovery):
   Relaunch with MAYASABA_TEST_INTERRUPT_MID_WORK_ONCE=1 -> Start -> Send request ->
@@ -131,7 +131,7 @@ def run_e2e():
     if os.path.exists(notes_file):
         os.unlink(notes_file)
 
-    # First boot briefly to initialize Schema v7, then seed mock cli_pins
+    # First boot briefly so the copied store is migrated to the current schema, then seed mock cli_pins
     proc_init = subprocess.Popen([EXE_PATH], cwd=BIN_DIR, env=env)
     try:
         win_init = VT.wait_for_window(proc_init)

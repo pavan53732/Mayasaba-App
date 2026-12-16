@@ -1,7 +1,10 @@
 # Mayasaba MSI: check classification, lifecycle test plan and evidence audit
 
-Assignment CB-20, agent A10, 2026-12-16. Repository state: `main` at `e40fba8` plus
-concurrent uncommitted edits by other agents; this audit touched none of them.
+Assignment CB-20, agent A10, 2026-12-16. Repository state for this revision of the
+document: `main` at `f4eaf4d`, clean working tree. The audit itself first ran at
+`e40fba8` plus concurrent uncommitted edits by other agents; this audit touched none of
+them. Every artifact identity below is a per-run observation and is never carried from
+one artifact to another (AGENTS.md section 13).
 
 This document does three things:
 
@@ -29,9 +32,15 @@ upgraded or uninstalled on this machine, and no GUI script was run.
 - Record the artifact identity per run (MSI SHA-256, `Mayasaba.exe` SHA-256,
   `MainWindow.xbf` SHA-256). Never carry an observation from one artifact to another.
 - Retain raw logs outside the staging directory: both verification scripts delete their
-  staging root in `finally`, so a PASS line that was not copied out leaves no evidence.
+  staging root in `finally` (`verify_msi.ps1` line 370, `verify_msi_lifecycle.ps1`
+  line 639), so a PASS line that was not copied out leaves no evidence to recheck.
 
 ## 2. Classification of every check
+
+The `Lines` column gives line ranges in the scripts at base revision `f4eaf4d`, where
+this classification was made. Later corrections in this document shifted some of them
+(the scripts' own comments now say where the logs are deleted), so use the check IDs,
+not the ranges, to locate a check.
 
 Class codes:
 
@@ -100,14 +109,17 @@ installation action was taken.
 sha256sum native/Installer/out/Mayasaba-x64.msi \
           native/Mayasaba/bin/x64/Release/Mayasaba.exe \
           native/Mayasaba/bin/x64/Release/MainWindow.xbf
-b73bceb9...  Mayasaba-x64.msi          (matches its .sha256 sidecar)
-a7b0a0c3...  Mayasaba.exe
-4fd24b99...  MainWindow.xbf
+b73bceb9828769e405e784cb587962a2c52ee79ac46899d2235f6d5234677e91  Mayasaba-x64.msi  (matches its .sha256 sidecar)
+624b9710f07a305c34aaccd0f033ff954d90d957d7f966da1eeb107fbfd01416  Mayasaba.exe
+4fd24b99aae5a7cb1b2ee3c62af4715e0b6aa17eabbdc2826d4cfd6f7f1a295a  MainWindow.xbf
 ```
 
-The MSI was built at 02:57; the payload executable at 14:00 and the XBF at 13:59. The
-executable and XBF hashes equal the identity recorded in LOCAL-VALIDATION section 54
-(research findings sheet), not section 53.
+Base revision `f4eaf4d`. The MSI is the stale 02:57 artifact; the payload executable was
+rebuilt at 17:31 and the XBF at 13:59. The current executable/XBF identity is the one
+recorded in LOCAL-VALIDATION section 56 (ten-agent integration pass, line 8209). It is
+neither section 53's identity (`76AC81D7...`/`C4F85672...`) nor section 55's
+(`A7B0A0C3...`/`4FD24B99...`, the research findings sheet); all three describe different
+artifacts and none may stand for another.
 
 ### 3.2 Administrative extraction of the existing MSI
 
@@ -120,7 +132,9 @@ extracted MainWindow.xbf = C4F85672...
 ```
 
 This reproduces section 53's identity from the packaged MSI: the MSI contains the
-76AC/C4F8 build, not the current working-tree build.
+76AC/C4F8 build, not the current working-tree build (624B/4FD2). The MSI's SHA-256 was
+re-read in this pass and is unchanged (`b73bceb9...`), so the recorded extraction still
+describes this MSI; it was not re-run here because that would invoke `msiexec`.
 
 ### 3.3 ICE validation of the existing MSI
 
@@ -158,7 +172,7 @@ their File keys) and the 430-character Language value.
   19045, 24H2, 26H2, S mode, Emode, EnterpriseS, auto-update flag, silent unapproved
   upgrade.
 
-### 3.6 Current-payload packaging and extraction (temporary, deleted afterwards)
+### 3.6 Payload-at-that-time packaging and extraction (temporary, deleted afterwards)
 
 Built directly with WiX (no MSBuild, no shared output touched):
 
@@ -175,9 +189,10 @@ extracted Mayasaba.exe  = a7b0a0c3...  (equals payload)
 extracted MainWindow.xbf = 4fd24b99... (equals payload)
 ```
 
-So a current MSI can be built from the current payload, and the non-destructive
-extraction checks can be run against it. The existing checked-in output MSI is simply
-stale.
+These values describe the then-current A7B0/4FD2 payload, not today's 624B/4FD2 one. The
+run shows that a current MSI can be built from a current payload and the non-destructive
+extraction checks run against it; the existing checked-in output MSI is simply stale. It
+was not repeated in this pass, which requires a WiX build and `msiexec`.
 
 ### 3.7 Upgrade/downgrade transition vectors (temporary 1.0.1.0 build)
 
@@ -200,7 +215,10 @@ consequence to remember: MSI byte hashes and sidecars are per-build, not reprodu
 ### 3.8 Signature state
 
 - `Mayasaba-x64.msi`: `NotSigned`; `signtool verify /pa` exit 1 ("No signature found").
-- `Mayasaba.exe`: `NotSigned`.
+  The MSI is unchanged, so this recorded observation still applies; it was not
+  re-measured in this pass.
+- `Mayasaba.exe` (current artifact `624b9710...`): `NotSigned`, re-measured with
+  `Get-AuthenticodeSignature` in this pass.
 - `Microsoft.ui.xaml.dll`: `Valid`, signer `CN=Microsoft Corporation...`; `signtool`
   exit 0.
 - Code-signing certificates with a private key in the user or machine store: 0.
@@ -350,26 +368,26 @@ a PASS.
 
 ## 6. Audit corrections
 
-**A1. LOCAL-VALIDATION section 53's artifact identity is stale for the current tree.**
-Lines 8094-8095 record `Mayasaba.exe` `76AC81D7...` and `MainWindow.xbf` `C4F85672...`.
-The working-tree binary and XBF are now `a7b0a0c3...` and `4fd24b99...` (section 54,
-research findings sheet, lines 8157-8158). Measured directly and confirmed by
-extracting the 02:57 MSI, which contains 76AC/C4F8. The section 53 figures are a
-historical record for that artifact, not a description of the current build; per
-AGENTS.md section 13 they must not be carried forward.
+**A1. Every LOCAL-VALIDATION artifact identity is per-artifact, and the current tree's
+is none of the recorded ones.** Section 53 (lines 8094-8095) records `76AC81D7...` /
+`C4F85672...`; section 55 (research findings sheet, lines 8157-8158) records
+`A7B0A0C3...` / `4FD24B99...`; section 56 (ten-agent integration, line 8209) records the
+current `624b9710...` / `4fd24b99...`. The current values were measured directly in this
+pass, and the 02:57 MSI still contains 76AC/C4F8 (confirmed earlier by extraction). None
+of these may be carried onto another artifact (AGENTS.md section 13).
 
 **A2. The checked-in `out\Mayasaba-x64.msi` no longer matches the payload.**
-It was built at 02:57 from the 76AC/C4F8 payload; the payload is now A7B0/4FD2. Running
+It was built at 02:57 from the 76AC/C4F8 payload; the payload is now 624B/4FD2. Running
 `verify_msi.ps1` as-is would fail at V13's hash-parity check (extracted 76AC vs release
-A7B0), independently of the product. A current MSI can be built (section 3.6), so the
+624B), independently of the product. A current MSI can be built (section 3.6), so the
 fix is to rebuild before checking, not to reinterpret the failure. `out/` is generated
 and gitignored.
 
-**A3. LOCAL-VALIDATION has two sections numbered 54.**
-"54. Context Synchronizer coverage..." (line 8125, commit `a474a6c`) and
-"54. Redesigned research findings sheet" (line 8153, commit `e40fba8`). Both agents
-appended their own section. Cross-references to "section 54" are now ambiguous; one
-should be renumbered and references updated. This agent may not edit that file.
+**A3. LOCAL-VALIDATION's duplicate section-54 numbering: resolved, this correction is
+closed.** When this audit was written, two sections were both numbered 54. The file now
+runs 53, 54 (Context Synchronizer), 55 (research findings sheet) and 56 (ten-agent
+integration). Earlier references in this document to "section 54" for the research
+sheet have been corrected to section 55.
 
 **A4. The retained negative-install log does not demonstrate the auto-update gate.**
 `native/Installer/out/test-neg.log` (dated 01-12-2026 as the log writes it, i.e.
@@ -385,25 +403,32 @@ registry searches confirm 26200/25H2, which is consistent with this host histori
 reporting 9600 to the installer engine. Correction: attribute the log to the OS gate, and
 do not cite it for V12.
 
-**A5. `verify_msi_lifecycle.ps1` claims a tampered-digest test it does not perform.**
-The comment at line 291 says "SHA-256 sidecar & tampered-digest rejection (C06 D10)", but
-lines 292-303 only compare the actual hash with the sidecar and assert the hash is not
-all zeros. No tampered sidecar is written and no refusal is observed. Either implement
-the tamper case or correct the comment and any report that repeats it.
+**A5. `verify_msi_lifecycle.ps1` claimed a tampered-digest test it does not perform
+(corrected).**
+The comment in step `[1/6]` said "SHA-256 sidecar & tampered-digest rejection (C06 D10)",
+but the loop that followed only compared the actual hash with the sidecar and asserted
+the hash is not all zeros. No tampered sidecar was written and no refusal was observed. Corrected in
+this pass: the comment now says exactly that, the misleading `$tamperedExpected`
+variable is renamed `$allZeroHash`, and the per-MSI success line no longer says
+"ICE valid" when ICE validation may have been skipped (`wix.exe` absent) or the
+baseline MSI reused rather than built. The tamper case is still not implemented; a
+future implementation must write a tampered sidecar and observe the refusal.
 
 **A6. Both verification scripts delete their raw logs.**
-`verify_msi.ps1` line 364 and `verify_msi_lifecycle.ps1` line 620 remove the staging root
+`verify_msi.ps1` line 370 and `verify_msi_lifecycle.ps1` line 639 remove the staging root
 in `finally`. A PASS claim from a past run therefore cannot be re-checked from retained
 evidence; only the console summary (not retained) would show it. Lifecycle runs should
-copy logs out before cleanup.
+copy logs out before cleanup. Both scripts now carry an inline note at the deletion
+point, and the staged logs are the only record of the `msiexec` invocations.
 
-**A7. Cross-build criterion-20 status differs between the two report sections.**
+**A7. Cross-build criterion-20 status differs between report sections, and neither
+describes the current artifact.**
 Section 53 records `test_full_ui_acceptance.py` as 21 PASS, 2 INCONCLUSIVE (criteria
-11/12). The research-sheet section 54 records 20 PASS, 3 INCONCLUSIVE (criteria 11/12
-and criterion 20, reduced-motion setting not observed). This is not necessarily a
-contradiction because the binaries differ, but a reader must not use section 53's
-criterion-20 PASS for the current binary. The later run is the one that describes the
-current artifact.
+11/12). Section 55 (research findings sheet) records 20 PASS, 3 INCONCLUSIVE (criteria
+11/12 and criterion 20, reduced-motion setting not observed). The binaries differ, so
+this is not a contradiction, but a reader must not use either section's criterion-20
+PASS for the current binary: the current artifact is `624b9710...`, and section 56.4
+records that no GUI acceptance harness was run for it.
 
 **A8. Confirmed claims.**
 Section 53's "124 payload files", "31 .vcxproj" (tracked projects; the extra 14 found by
@@ -435,6 +460,16 @@ Microsoft-signed control-DLL status were all independently reproduced.
 - **O6** The positive signed-MSI path is not tested anywhere today; only the refusal of
   unsigned artifacts is. Plan item T12 covers it once a certificate exists.
 - **O7** The exact `WinVerifyTrust` HRESULT was not re-measured in this audit; Authenticode
-  status and signtool were. The script's own P/Invoke produces the HR when run.
+  status and signtool were. The script's own P/Invoke produces the HR when run. The
+  current `Mayasaba.exe` was re-checked as `NotSigned` in this pass; that is the status,
+  not the HRESULT.
 - **O8** No GUI script was run, so the launch smoke tests and all UI assertions remain
   unexecuted here. The lifecycle plan above is a plan, not evidence.
+- **O9** `verify_msi.ps1` skips ICE validation with a warning when `wix.exe` is absent
+  (line 61) and still prints its final PASS summary. Such a run has V1 NOT_RUN, not
+  passed; the warning now says so. Do not read the summary line as covering a skipped
+  step.
+- **O10** The negative `msiexec /i` step is non-destructive only while the product's
+  `LaunchConditions` are correct. The script header previously claimed it "never installs
+  into Program Files"; that was corrected, because a broken condition would install the
+  product on this host. It is a lifecycle-class check (section 1).

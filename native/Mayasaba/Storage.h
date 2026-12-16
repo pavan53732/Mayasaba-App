@@ -276,6 +276,11 @@ namespace mayasaba
         std::string replayedEnvelopeId;
         bool superseded{false};
         std::string deadLetteredAtUtc;
+        // The explicit action that authorized the replay, recorded in the same
+        // transaction that created its successor. Empty until a replay happens;
+        // it is what makes the authorization auditable after a restart rather
+        // than only visible in the caller's in-memory request.
+        std::string replayAuthorizationRef;
     };
 
     struct McfInboundExpectation
@@ -301,6 +306,27 @@ namespace mayasaba
         std::optional<McfInboxReceiptRecord> receipt;
     };
 
+    // The bounded reconciliation of one outbox row left in SENDING by a crash.
+    // The physical outcome of the interrupted transport invocation is not
+    // stored anywhere, so this never guesses one: it completes the row only
+    // when the durable reply evidence exists, and otherwise preserves the
+    // unknown outcome as a BLOCKED operational disposition (UNKNOWN is an
+    // evidence status, BLOCKED the disposition; no new state machine).
+    enum class McfSendingReconciliation
+    {
+        NotFound = 0,   // no outbox row with that identity
+        NotSending,     // the row is not in SENDING; nothing was changed
+        ReplyAdmitted,  // the reply receipt was found; the row is now ACKNOWLEDGED
+        Unresolved,     // no reply evidence; the row is BLOCKED pending reconciliation
+    };
+
+    struct McfSendingReconcileResult
+    {
+        McfSendingReconciliation outcome{ McfSendingReconciliation::NotFound };
+        std::string ackState; // the row's acknowledgement state after the call
+        std::string reasonEn;
+    };
+
     struct ContextSnapshotRecord
     {
         std::string snapshotId;
@@ -309,7 +335,12 @@ namespace mayasaba
         std::uint64_t contextVersion{0};
         std::uint64_t graphRevision{0};
         std::string purpose{"TURN"};
-        std::string coverageResult{"COMPLETE"}; // COMPLETE | PARTIAL | UNKNOWN
+        // COMPLETE | PARTIAL | UNKNOWN. There is deliberately no COMPLETE
+        // default: an unset value has supplied no evidence, and the Context
+        // Synchronizer derives the stored label from the validated source
+        // manifest at registration. A default of COMPLETE would let a caller
+        // that never evaluated coverage read as if it had.
+        std::string coverageResult{"UNKNOWN"};
         std::string state{"BUILDING"};         // BUILDING | FROZEN | PARTIAL | DELIVERED | APPLIED | STALE | FAILED | BLOCKED
         std::string canonicalPayload;
         std::string contextDigest;
@@ -402,6 +433,8 @@ namespace mayasaba
         bool allApplied{false};
         bool snapshotFound{false};
         bool snapshotValid{false};
+        // The stored coverage label, repeated. It is a projection of a claim,
+        // not a re-derivation; see QueryContextBarrier.
         bool completeCoverage{false};
         std::string snapshotId;
         std::string projectId;
@@ -410,6 +443,17 @@ namespace mayasaba
         std::vector<ContextApplicationRecord> applications;
         std::vector<std::string> missingOrStaleClis;
         std::string reasonEn;
+    };
+
+    // Exact CLI session identities a context barrier query must attribute an
+    // application to. An empty field places no expectation on that CLI, which is
+    // the earlier CLI-only matching. A non-empty field means only an APPLIED
+    // application from that session counts for the CLI.
+    struct ContextSessionExpectation
+    {
+        std::string hermesSessionId;
+        std::string kiloCodeSessionId;
+        std::string claudeCodeSessionId;
     };
 
     // One owner record relevant to a closure request. `blockerClass` is the
@@ -1644,10 +1688,23 @@ namespace mayasaba
         bool RecordMcfOutboxFailure(std::string const& envelopeId, std::string const& outcome,
                                     std::string const& errorMessage, std::string const& nextRetryAtUtc,
                                     int maxRetries, std::string const& nowUtc);
-        bool ExpireDisposableMcfEnvelope(std::string const& envelopeId, std::string const& nowUtc);
+        // The age bound is checked inside the same serialized transaction as the
+        // state change: `createdBeforeUtc` is the youngest creation time still
+        // eligible (now minus the contract's five minutes), compared with the
+        // durable created_at_utc. An empty or non-canonical value fails closed.
+        bool ExpireDisposableMcfEnvelope(std::string const& envelopeId, std::string const& nowUtc,
+                                         std::string const& createdBeforeUtc);
+        // Resolves one outbox row left in SENDING by a crash. One exact evidence
+        // query and one transaction: there is no retry and no second transport
+        // invocation.
+        McfSendingReconcileResult ReconcileMcfOutboxSending(std::string const& envelopeId,
+                                                            std::string const& nowUtc = "");
+        // `authorizationRef` is the explicit action that authorized the replay.
+        // It is required and is recorded durably with the successor link.
         std::optional<McfOutboxRecord> ReplayDeadLetterMcfEnvelope(
             std::string const& deadLetterEnvelopeId, std::string const& newEnvelopeId,
-            std::string const& currentApprovedEpoch, std::string const& nowUtc);
+            std::string const& currentApprovedEpoch, std::string const& authorizationRef,
+            std::string const& nowUtc);
         std::vector<McfOutboxAttemptRecord> LoadMcfOutboxAttempts(std::string const& envelopeId);
         std::vector<McfDeadLetterRecord> LoadMcfDeadLetters(std::string const& projectId);
         std::optional<McfInboxReceiptRecord> LoadMcfInboxReceipt(std::string const& envelopeId);
@@ -1678,10 +1735,28 @@ namespace mayasaba
         std::size_t InvalidateProjectContexts(std::string const& projectId,
                                               std::optional<std::uint64_t> approvedEpoch,
                                               std::string const& reason);
+        // Raw projection over the stored records. It reports the stored coverage
+        // label as `completeCoverage`; it does not re-derive coverage, because
+        // Storage is the lowest layer and must not depend on the Context
+        // Synchronizer that owns that rule (AGENTS.md §4.1). A caller that needs
+        // a validated answer must use ContextSynchronizer::EvaluateBarrier or the
+        // SqlitePlanSyncRepository projection, both of which re-derive coverage
+        // from the stored manifest. Reading this method's `allApplied` as proof
+        // is therefore a mistake, and it is the whole reason the validation was
+        // placed above Storage rather than in it.
         SynchronizationBarrierStatus QueryContextBarrier(
             std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
+        // Same projection, additionally requiring each CLI's APPLIED application
+        // to belong to the named session wherever an expectation is supplied.
+        // The three-argument form binds no session and is unchanged.
+        SynchronizationBarrierStatus QueryContextBarrier(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest,
+            ContextSessionExpectation const& expectedSessions);
         bool AllThreeContextApplied(
             std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest);
+        bool AllThreeContextApplied(
+            std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest,
+            ContextSessionExpectation const& expectedSessions);
 
         // Nonce-bound plan application evidence. Additive tables within the
         // current compatibility version: created idempotently on open, and an
@@ -2202,14 +2277,18 @@ namespace mayasaba
         // store already recorded a retirement for is refused unless its bytes are
         // confirmed present: the retirement manifest is also the admission
         // tombstone, and a recorded cleanup plus an absent path means there is
-        // nothing left to register against. The owning service that writes the
-        // bytes remains responsible for admitting them (ReserveManagedBytes then
-        // CommitManagedReservation), exactly like every other managed-byte writer;
-        // this record does not authorize the write.
+        // nothing left to register against. An identity with any recorded retirement
+        // is refused outright, because the manifest is that identity's permanent
+        // record and a re-registered row would never become reclaimable again. The
+        // owning service that writes the bytes remains responsible for admitting
+        // them (ReserveManagedBytes then CommitManagedReservation), exactly like
+        // every other managed-byte writer; this record does not authorize the write.
         void RegisterOperationalLog(std::string const& logId, std::string const& projectId,
             std::string const& storagePath, OperationalLogClass logClass);
         // Marks a log finished and starts its 30-day clock. Only completed logs are
-        // reclaimable; an open log is retained indefinitely.
+        // reclaimable; an open log is retained indefinitely. The completion record is
+        // never rewritten: an identical repeat is a no-op and a repeat with a different
+        // recorded size is refused, so a retry cannot silently extend retention.
         void CompleteOperationalLog(std::string const& logId, std::uint64_t recordedBytes);
         // Records an authoritative dependency on the log. While at least one
         // reference exists the log is retained regardless of age.
@@ -2455,6 +2534,11 @@ namespace mayasaba
             std::vector<std::string> referencedPathsToInvalidateGrace;
             std::vector<BlobGraceStart> blobGraceStarts;
             std::vector<std::string> blobPathsToInvalidateGrace;
+            // Verified-backup manifest rows whose file is confirmed gone. The record
+            // no longer describes a retained backup, so it is retired in the same
+            // transactional write as the other observations rather than being
+            // re-probed as an error on every later pass.
+            std::vector<std::string> staleBackupManifestPaths;
             std::uint64_t blobScanExamined{0};
             std::uint64_t blobScanUnreferenced{0};
             bool blobScanComplete{true};

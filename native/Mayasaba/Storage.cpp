@@ -2822,10 +2822,13 @@ namespace mayasaba
                     continue;
                 }
 
-                if (!hasGrace || (recorded.valid && recorded != identity))
+                if (!hasGrace || !recorded.valid || recorded != identity)
                 {
                     // No durable observation yet, or the path now names a different
                     // object than the one whose clock was running: (re)start the clock.
+                    // An unknown recorded identity is not proof that it is the same
+                    // object - the clock may have started while the path was absent -
+                    // so it restarts rather than being inherited by the new bytes.
                     out.blobGraceStarts.push_back(BlobGraceStart{key, projectId, contentHash, identity});
                     continue;
                 }
@@ -2885,9 +2888,24 @@ namespace mayasaba
                     std::error_code chkEc;
                     auto const fsPath = std::filesystem::path(Utf8ToWide(key));
                     auto const actualSize = std::filesystem::file_size(fsPath, chkEc);
-                    if (chkEc || actualSize != expectedSize)
+                    if (chkEc)
                     {
-                        noteError("a retained verified backup size mismatch or missing (" + key + ")");
+                        std::error_code existEc;
+                        bool const present = std::filesystem::exists(fsPath, existEc);
+                        if (!present && !existEc)
+                        {
+                            // Confirmed gone: the record no longer describes a
+                            // retained backup, so it is retired instead of being
+                            // reported as an integrity error forever.
+                            out.staleBackupManifestPaths.push_back(key);
+                            continue;
+                        }
+                        noteError("a retained verified backup could not be read (" + key + ")");
+                        continue;
+                    }
+                    if (actualSize != expectedSize)
+                    {
+                        noteError("a retained verified backup size mismatch (" + key + ")");
                         continue;
                     }
 
@@ -3242,6 +3260,18 @@ namespace mayasaba
         }
         for (auto const& start : collection.blobGraceStarts)
         {
+            // A grace row belongs to the object at one path, never to an owner in the
+            // abstract. CommitDiffContent updates stored_path for an unchanged
+            // (project, content_hash), so an earlier row can name a path this blob no
+            // longer occupies; leaving it would let the old object's clock authorize
+            // removal of a different object. Retire the other-path rows with the start.
+            Statement stale(db_, "DELETE FROM unreferenced_blob_grace "
+                                 "WHERE project_id=?1 AND content_hash=?2 AND path_key<>?3;");
+            Bind(stale.value, 1, start.projectId);
+            Bind(stale.value, 2, start.contentHash);
+            Bind(stale.value, 3, start.pathKey);
+            Check(sqlite3_step(stale.value), db_);
+
             Statement ins(db_, "INSERT INTO unreferenced_blob_grace(path_key,project_id,content_hash,"
                                "first_unreferenced_at,volume_serial,file_index) "
                                "VALUES(?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4,?5) "
@@ -3254,6 +3284,16 @@ namespace mayasaba
             sqlite3_bind_int64(ins.value, 4, static_cast<sqlite3_int64>(start.identity.volumeSerial));
             sqlite3_bind_int64(ins.value, 5, static_cast<sqlite3_int64>(start.identity.fileIndex));
             Check(sqlite3_step(ins.value), db_);
+        }
+
+        for (auto const& staleKey : collection.staleBackupManifestPaths)
+        {
+            // The object was confirmed gone, so this record describes no retained
+            // backup. Keeping it would make every later pass treat the manifest as
+            // an integrity error and refuse all reclamation on a record about nothing.
+            Statement del(db_, "DELETE FROM backup_manifest WHERE path_key=?1;");
+            Bind(del.value, 1, staleKey);
+            Check(sqlite3_step(del.value), db_);
         }
 
         // The scan record is written in the same transaction as the grace starts it
@@ -3702,6 +3742,24 @@ namespace mayasaba
                 }
             }
 
+            // The same manifest is the permanent record for the log IDENTITY, and a
+            // settled retirement deletes the registry row. Any retirement row for this
+            // identity at this point therefore belongs to an earlier incarnation: the
+            // path check above would admit it, but evaluation would then treat the new
+            // row as "already settled" forever and never reclaim it. Refuse instead of
+            // leaking the new object, and keep the manifest as the identity's history.
+            {
+                Statement q(db_, "SELECT count(*) FROM operational_log_retirement WHERE log_id=?1;");
+                Bind(q.value, 1, logId);
+                Check(sqlite3_step(q.value), db_);
+                if (sqlite3_column_int(q.value, 0) > 0)
+                {
+                    throw std::runtime_error(
+                        "That log identity already has a recorded retirement, so it cannot be registered "
+                        "again; register the new file under a new identity. Nothing was changed.");
+                }
+            }
+
             Statement ins(db_, "INSERT INTO operational_logs(log_id,project_id,path_key,storage_path,log_class,state) "
                                "VALUES(?1,?2,?3,?4,?5,'OPEN');");
             Bind(ins.value, 1, logId);
@@ -3727,8 +3785,10 @@ namespace mayasaba
         try
         {
             std::string storagePath;
+            std::string state;
+            std::uint64_t completedBytes = 0;
             {
-                Statement q(db_, "SELECT storage_path FROM operational_logs WHERE log_id=?1;");
+                Statement q(db_, "SELECT storage_path,state,recorded_bytes FROM operational_logs WHERE log_id=?1;");
                 Bind(q.value, 1, logId);
                 int const rc = sqlite3_step(q.value);
                 if (rc != SQLITE_ROW)
@@ -3739,6 +3799,24 @@ namespace mayasaba
                         "Nothing was changed.");
                 }
                 storagePath = Text(q.value, 0);
+                state = Text(q.value, 1);
+                completedBytes = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 2));
+            }
+
+            if (state == "COMPLETED")
+            {
+                // The completion record is what starts the 30-day window, so a second call
+                // must never rewrite it: doing so would silently extend retention for as
+                // long as an owner keeps retrying. An identical repeat is a no-op (even if
+                // the bytes are now gone), and a conflicting one is refused.
+                if (completedBytes != recordedBytes)
+                {
+                    throw std::runtime_error(
+                        "That operational log is already completed with a different recorded size, so it "
+                        "cannot be completed again with this one. Nothing was changed.");
+                }
+                Exec("COMMIT;");
+                return;
             }
 
             // Completing a log whose bytes cannot be observed would create a record
@@ -3768,7 +3846,8 @@ namespace mayasaba
             }
 
             Statement q(db_, "UPDATE operational_logs SET state='COMPLETED',"
-                             "completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),recorded_bytes=?2 WHERE log_id=?1;");
+                             "completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),recorded_bytes=?2 "
+                             "WHERE log_id=?1 AND state='OPEN';");
             Bind(q.value, 1, logId);
             sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(recordedBytes));
             Check(sqlite3_step(q.value), db_);
@@ -4667,16 +4746,34 @@ namespace mayasaba
         // A project observed for the first time at eligibility still gets both
         // rows recorded, so the log never implies a warning was shown when none
         // could have been.
-        if (!status.warningsDueEn.empty())
+        //
+        // The gate is the day count plus what is already recorded, not the policy
+        // decision's warning field: once the period is complete the decision reports
+        // eligibility and names no warning stage, so keying on it skipped exactly the
+        // first-observation-at-eligibility case this comment promises to cover.
+        bool const warn30 = status.daysOnClock >=
+            (mayasaba::retention::kHistoryRetentionDays - mayasaba::retention::kHistoryWarningThirtyDays);
+        bool const warn7 = status.daysOnClock >=
+            (mayasaba::retention::kHistoryRetentionDays - mayasaba::retention::kHistoryWarningSevenDays);
+        if (warn30)
         {
-            bool const warn30 = status.daysOnClock >=
-                (mayasaba::retention::kHistoryRetentionDays - mayasaba::retention::kHistoryWarningThirtyDays);
-            bool const warn7 = status.daysOnClock >=
-                (mayasaba::retention::kHistoryRetentionDays - mayasaba::retention::kHistoryWarningSevenDays);
-            BeginRecoveryTransaction_locked();
-            try
+            bool need30 = false;
+            bool need7 = false;
             {
-                if (warn30)
+                Statement w(db_, "SELECT warning_30_at, warning_7_at FROM project_history_retention WHERE project_id=?1;");
+                Bind(w.value, 1, projectId);
+                int const wrc = sqlite3_step(w.value);
+                Check(wrc, db_);
+                if (wrc == SQLITE_ROW)
+                {
+                    need30 = Text(w.value, 0).empty();
+                    need7 = warn7 && Text(w.value, 1).empty();
+                }
+            }
+            if (need30 || need7)
+            {
+                BeginRecoveryTransaction_locked();
+                try
                 {
                     Statement q(db_, "UPDATE project_history_retention SET "
                                      "warning_30_at=coalesce(nullif(warning_30_at,''),strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
@@ -4684,15 +4781,15 @@ namespace mayasaba
                                      "strftime('%Y-%m-%dT%H:%M:%fZ','now')) ELSE warning_7_at END,"
                                      "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE project_id=?1;");
                     Bind(q.value, 1, projectId);
-                    sqlite3_bind_int(q.value, 2, warn7 ? 1 : 0);
+                    sqlite3_bind_int(q.value, 2, need7 ? 1 : 0);
                     Check(sqlite3_step(q.value), db_);
+                    Exec("COMMIT;");
                 }
-                Exec("COMMIT;");
-            }
-            catch (...)
-            {
-                RollbackAfterFailure_locked();
-                throw;
+                catch (...)
+                {
+                    RollbackAfterFailure_locked();
+                    throw;
+                }
             }
         }
 
@@ -4856,14 +4953,6 @@ namespace mayasaba
             return manifest;
         }
 
-        if (dryRun)
-        {
-            manifest.reasonEn = "Dry run: the recorded manifest authorizes at most " +
-                std::to_string(manifest.plannedRows - manifest.retiredRows) +
-                " more row(s); no row was deleted and nothing was recorded.";
-            return manifest;
-        }
-
         // One bounded batch. Each class is deleted in its own transaction after a
         // per-class count recheck under the same guard, so a dependency that
         // appeared after planning stops that class rather than being deleted.
@@ -4887,10 +4976,24 @@ namespace mayasaba
             return manifest;
         }
 
+        // A dry run reports what the manifest authorizes, so it comes after the
+        // digest check: a tampered manifest authorizes nothing, and saying otherwise
+        // would be an authorization claim about bytes no one verified.
+        if (dryRun)
+        {
+            manifest.reasonEn = "Dry run: the recorded manifest authorizes at most " +
+                std::to_string(manifest.plannedRows - manifest.retiredRows) +
+                " more row(s); no row was deleted and nothing was recorded.";
+            return manifest;
+        }
+
         struct PlannedClass
         {
             HistoryClassSpec const* spec;
             std::uint64_t planned{0};
+            // Highest rowid the manifest covered for this class. Execution never
+            // deletes past it: a row created after planning was not authorized.
+            std::uint64_t anchor{0};
         };
         std::vector<PlannedClass> plannedClasses;
         for (auto const& spec : kHistoryClasses)
@@ -4899,29 +5002,31 @@ namespace mayasaba
             auto const markerPos = manifest.entriesJson.find(marker);
             if (markerPos == std::string::npos) continue;
 
-            // The planned count for this class, read from the digest-verified
-            // manifest bytes. It is bounded to the object that names this table,
-            // so another class's count cannot be mistaken for it.
+            // The planned count and boundary anchor for this class, read from the
+            // digest-verified manifest bytes. Each is bounded to the object that
+            // names this table, so another class's value cannot be mistaken for it.
             std::uint64_t planned = 0;
+            std::uint64_t anchor = 0;
             auto const objectStart = manifest.entriesJson.rfind('{', markerPos);
+            auto readUnsigned = [&](char const* field, std::uint64_t& out)
+            {
+                std::string const key = std::string("\"") + field + "\":\"";
+                auto const pos = manifest.entriesJson.find(key, objectStart);
+                if (pos == std::string::npos || pos >= markerPos) return;
+                auto const begin = pos + key.size();
+                auto const end = manifest.entriesJson.find('"', begin);
+                if (end == std::string::npos || end > markerPos) return;
+                try { out = static_cast<std::uint64_t>(std::stoull(manifest.entriesJson.substr(begin, end - begin))); }
+                catch (...) { out = 0; }
+            };
             if (objectStart != std::string::npos)
             {
-                std::string const rowsKey = "\"rows\":\"";
-                auto const rowsPos = manifest.entriesJson.find(rowsKey, objectStart);
-                if (rowsPos != std::string::npos && rowsPos < markerPos)
-                {
-                    auto const begin = rowsPos + rowsKey.size();
-                    auto const end = manifest.entriesJson.find('"', begin);
-                    if (end != std::string::npos)
-                    {
-                        try { planned = static_cast<std::uint64_t>(std::stoull(manifest.entriesJson.substr(begin, end - begin))); }
-                        catch (...) { planned = 0; }
-                    }
-                }
+                readUnsigned("rows", planned);
+                readUnsigned("boundaryAnchor", anchor);
             }
             if (planned == 0) continue;
             plannedInManifest += planned;
-            plannedClasses.push_back(PlannedClass{&spec, planned});
+            plannedClasses.push_back(PlannedClass{&spec, planned, anchor});
         }
 
         for (auto const& plannedClass : plannedClasses)
@@ -4935,9 +5040,11 @@ namespace mayasaba
             {
                 {
                     std::string const countSql = std::string("SELECT count(*) FROM ") + spec.table +
-                        " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere + ");";
+                        " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere +
+                        ") AND rowid <= ?3;";
                     Statement q(db_, countSql.c_str());
                     Bind(q.value, 1, projectId);
+                    sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(plannedClass.anchor));
                     Check(sqlite3_step(q.value), db_);
                     auto const current = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
                     if (current == 0)
@@ -4949,10 +5056,11 @@ namespace mayasaba
                 std::string const deleteSql = std::string("DELETE FROM ") + spec.table +
                     " WHERE rowid IN (SELECT rowid FROM " + spec.table +
                     " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere +
-                    ") ORDER BY rowid LIMIT ?2);";
+                    ") AND rowid <= ?3 ORDER BY rowid LIMIT ?2);";
                 Statement d(db_, deleteSql.c_str());
                 Bind(d.value, 1, projectId);
                 sqlite3_bind_int64(d.value, 2, static_cast<sqlite3_int64>(kBatchRows - removedThisBatch));
+                sqlite3_bind_int64(d.value, 3, static_cast<sqlite3_int64>(plannedClass.anchor));
                 Check(sqlite3_step(d.value), db_);
                 removedHere = static_cast<std::uint64_t>(sqlite3_changes(db_));
                 Exec("COMMIT;");
@@ -4983,9 +5091,11 @@ namespace mayasaba
         {
             auto const& spec = *plannedClass.spec;
             std::string const countSql = std::string("SELECT count(*) FROM ") + spec.table +
-                " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere + ");";
+                " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere +
+                ") AND rowid <= ?3;";
             Statement q(db_, countSql.c_str());
             Bind(q.value, 1, projectId);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(plannedClass.anchor));
             Check(sqlite3_step(q.value), db_);
             remainingEligible += static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
         }
@@ -6114,8 +6224,15 @@ namespace mayasaba
                  "reason TEXT NOT NULL,"
                  "replayed_envelope_id TEXT NOT NULL DEFAULT '',"
                  "superseded INTEGER NOT NULL DEFAULT 0,"
-                 "dead_lettered_at_utc TEXT NOT NULL);");
+                 "dead_lettered_at_utc TEXT NOT NULL,"
+                 "replay_authorization_ref TEXT NOT NULL DEFAULT '');");
             Exec("CREATE INDEX IF NOT EXISTS dead_letters_project ON dead_letters(project_id, dead_lettered_at_utc);");
+            // Additive bookkeeping column, placed after the CREATE above so it
+            // applies to an existing store too. No schema version bump: an
+            // older build ignores it and reads the row as before, and the
+            // default preserves the records written before it existed.
+            if (!hasColumn("dead_letters", "replay_authorization_ref"))
+                Exec("ALTER TABLE dead_letters ADD COLUMN replay_authorization_ref TEXT NOT NULL DEFAULT '';");
 
             // Monotonic per-ordering-scope sequence allocation. `outbox_envelopes`
             // already carries UNIQUE(ordering_scope, sequence), but a maximum read
@@ -6142,6 +6259,14 @@ namespace mayasaba
                  "rejected_at_utc TEXT NOT NULL);");
             Exec("CREATE INDEX IF NOT EXISTS mcf_inbox_rejections_envelope ON mcf_inbox_rejections(envelope_id);");
 
+            // The coverage default is UNKNOWN, never COMPLETE: an insert that
+            // omits the column has supplied no evidence, and COMPLETE is a claim
+            // only validated manifest evidence can earn. A store created before
+            // this change keeps the old column default in its stored schema
+            // (CREATE TABLE IF NOT EXISTS never alters an existing table); every
+            // insert path here binds the column explicitly, and the validated
+            // barrier lives above Storage. Fully replacing the default on an
+            // existing store needs a schema version bump and a table rebuild.
             Exec("CREATE TABLE IF NOT EXISTS context_snapshots("
                  "snapshot_id TEXT PRIMARY KEY,"
                  "project_id TEXT NOT NULL REFERENCES projects(id),"
@@ -6149,7 +6274,7 @@ namespace mayasaba
                  "context_version INTEGER NOT NULL,"
                  "graph_revision INTEGER NOT NULL DEFAULT 0,"
                  "purpose TEXT NOT NULL DEFAULT 'TURN',"
-                 "coverage_result TEXT NOT NULL DEFAULT 'COMPLETE',"
+                 "coverage_result TEXT NOT NULL DEFAULT 'UNKNOWN',"
                  "state TEXT NOT NULL DEFAULT 'BUILDING',"
                  "canonical_payload TEXT NOT NULL,"
                  "context_digest TEXT NOT NULL,"
@@ -6160,15 +6285,26 @@ namespace mayasaba
                  "updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
                  "UNIQUE(project_id, approved_epoch, context_version));");
             Exec("CREATE INDEX IF NOT EXISTS context_snapshots_lookup ON context_snapshots(project_id, approved_epoch, context_digest);");
-            Exec("CREATE TRIGGER IF NOT EXISTS trg_context_snapshots_immutable "
+            // Dropped and recreated rather than created IF NOT EXISTS: an existing
+            // store already carries the earlier trigger, and a widened body under
+            // IF NOT EXISTS would be silently ignored, leaving the evidence the
+            // barrier re-derives rewritable. `state` and `error_message` stay
+            // mutable because the lifecycle transitions and invalidation write
+            // them; everything that defines the snapshot's identity or the
+            // evidence coverage is derived from is immutable.
+            Exec("DROP TRIGGER IF EXISTS trg_context_snapshots_immutable;");
+            Exec("CREATE TRIGGER trg_context_snapshots_immutable "
                  "BEFORE UPDATE ON context_snapshots "
                  "WHEN NEW.project_id != OLD.project_id "
                  "  OR NEW.approved_epoch != OLD.approved_epoch "
                  "  OR NEW.context_version != OLD.context_version "
+                 "  OR NEW.coverage_result != OLD.coverage_result "
                  "  OR NEW.canonical_payload != OLD.canonical_payload "
                  "  OR NEW.context_digest != OLD.context_digest "
+                 "  OR NEW.source_manifest_json != OLD.source_manifest_json "
+                 "  OR NEW.omitted_dependencies_json != OLD.omitted_dependencies_json "
                  "BEGIN "
-                 "  SELECT RAISE(ABORT, 'context_snapshots canonical content and identity are immutable'); "
+                 "  SELECT RAISE(ABORT, 'context_snapshots canonical content, coverage evidence and identity are immutable'); "
                  "END;");
 
             Exec("CREATE TABLE IF NOT EXISTS context_applications("
@@ -7666,6 +7802,7 @@ namespace mayasaba
             dead.replayedEnvelopeId = ColumnText(q, 12);
             dead.superseded = sqlite3_column_int(q, 13) != 0;
             dead.deadLetteredAtUtc = ColumnText(q, 14);
+            dead.replayAuthorizationRef = ColumnText(q, 15);
             return dead;
         }
 
@@ -7846,11 +7983,23 @@ namespace mayasaba
         // rather than by comparing against the empty string, which would wrongly
         // exclude every row waiting for a retry.
         std::string const now = RequireTimestampOrNow(db_, nowUtc);
+        // C09 B5 fairness: the priority lanes are served highest first, so a
+        // bulk backlog cannot consume the whole limit and starve control
+        // traffic. A scope is class-specific (B5 defines each ordering scope
+        // per class), so within a scope this cannot reorder anything: the same
+        // class still orders by sequence. Bounded round-robin within one class
+        // needs a persisted rotation cursor and is not implemented here; strict
+        // priority is what this query provides.
         std::string const sql = std::string("SELECT ") + kMcfOutboxColumns +
                                 " FROM outbox_envelopes WHERE project_id=?1 AND superseded=0 AND dispatched=0 "
                                 "AND ack_state IN ('QUEUED','RETRY_WAIT') "
                                 "AND (next_retry_at_utc='' OR next_retry_at_utc<=?2) "
-                                "ORDER BY ordering_scope ASC, sequence ASC LIMIT ?3;";
+                                "ORDER BY CASE message_class "
+                                "WHEN 'EMERGENCY_CONTROL' THEN 0 WHEN 'SYNCHRONIZATION' THEN 1 "
+                                "WHEN 'TASK_CONTROL' THEN 2 WHEN 'RECOVERY' THEN 3 "
+                                "WHEN 'COUNCIL' THEN 4 WHEN 'PROGRESS' THEN 5 "
+                                "WHEN 'HEARTBEAT_DISPOSABLE' THEN 6 WHEN 'BULK' THEN 7 ELSE 8 END, "
+                                "ordering_scope ASC, sequence ASC LIMIT ?3;";
         Statement q(db_, sql.c_str());
         Bind(q.value, 1, projectId);
         Bind(q.value, 2, now);
@@ -8083,19 +8232,24 @@ namespace mayasaba
         }
     }
 
-    bool Storage::ExpireDisposableMcfEnvelope(std::string const& envelopeId, std::string const& nowUtc)
+    bool Storage::ExpireDisposableMcfEnvelope(std::string const& envelopeId, std::string const& nowUtc,
+                                              std::string const& createdBeforeUtc)
     {
         std::lock_guard lock(mutex_);
         AdmitWrite_locked();
         std::string const now = RequireTimestampOrNow(db_, nowUtc);
+        // The age bound is part of the decision this transaction commits, not a
+        // check a caller may have made against a stale read: an unprovable
+        // threshold fails closed rather than expiring on a guess.
+        if (!canonical::IsCanonicalUtcTimestamp(createdBeforeUtc)) return false;
 
         Exec("BEGIN IMMEDIATE;");
         try
         {
-            std::string messageClass, ackState;
+            std::string messageClass, ackState, createdAt;
             bool superseded = false;
             {
-                Statement s(db_, "SELECT message_class,ack_state,superseded FROM outbox_envelopes "
+                Statement s(db_, "SELECT message_class,ack_state,superseded,created_at_utc FROM outbox_envelopes "
                                  "WHERE envelope_id=?1;");
                 Bind(s.value, 1, envelopeId);
                 int const rc = sqlite3_step(s.value);
@@ -8104,11 +8258,24 @@ namespace mayasaba
                 messageClass = Text(s.value, 0);
                 ackState = Text(s.value, 1);
                 superseded = sqlite3_column_int(s.value, 2) != 0;
+                createdAt = Text(s.value, 3);
             }
             // Only a disposable class may expire. Expiring a control message
             // because the caller asked would silently drop work, so the class is
             // checked here rather than trusted from the call site.
-            if (superseded || IsTerminalOutboxAckState(ackState) || messageClass != "HEARTBEAT_DISPOSABLE")
+            //
+            // The state is re-read inside this transaction, so an acknowledgement
+            // or supersession that committed first is seen here and wins: exactly
+            // one terminal disposition is ever written. A row still SENDING is
+            // expirable (C08 permits it for declared heartbeat traffic); the
+            // in-flight reply is then discarded by the dispatcher, which reports
+            // that truthfully instead of claiming delivery.
+            //
+            // Both timestamps are canonical fixed-width UTC, so the text
+            // comparison is chronological (the same argument the retry queue
+            // relies on).
+            if (superseded || IsTerminalOutboxAckState(ackState) || messageClass != "HEARTBEAT_DISPOSABLE" ||
+                !canonical::IsCanonicalUtcTimestamp(createdAt) || createdAt > createdBeforeUtc)
             {
                 Exec("COMMIT;");
                 return false;
@@ -8131,14 +8298,136 @@ namespace mayasaba
         }
     }
 
+    McfSendingReconcileResult Storage::ReconcileMcfOutboxSending(std::string const& envelopeId,
+                                                                 std::string const& nowUtc)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        std::string const now = RequireTimestampOrNow(db_, nowUtc);
+
+        McfSendingReconcileResult result;
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string ackState, projectId, orderingScope, originalEnvelopeId, sessionId, contributionId;
+            bool found = false;
+            {
+                Statement q(db_, "SELECT ack_state,project_id,ordering_scope,original_envelope_id,session_id,"
+                                 "contribution_id FROM outbox_envelopes WHERE envelope_id=?1;");
+                Bind(q.value, 1, envelopeId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    found = true;
+                    ackState = Text(q.value, 0);
+                    projectId = Text(q.value, 1);
+                    orderingScope = Text(q.value, 2);
+                    originalEnvelopeId = Text(q.value, 3);
+                    sessionId = Text(q.value, 4);
+                    contributionId = Text(q.value, 5);
+                }
+            }
+            if (!found)
+            {
+                Exec("COMMIT;");
+                result.outcome = McfSendingReconciliation::NotFound;
+                result.reasonEn = "No outbound envelope exists with that identity.";
+                return result;
+            }
+            if (ackState != "SENDING")
+            {
+                Exec("COMMIT;");
+                result.outcome = McfSendingReconciliation::NotSending;
+                result.ackState = ackState;
+                result.reasonEn =
+                    "The envelope is not awaiting a transport outcome (" + ackState + "); nothing was reconciled.";
+                return result;
+            }
+
+            // The exact reply identity the interrupted attempt would have
+            // written, derived the same way CompleteDelivery derives it. A
+            // replay successor's scope is unique to its envelope; an ordinary
+            // dispatch's is disambiguated by project, session and contribution,
+            // which the reply copies from the outbound row.
+            std::string const replyScope = originalEnvelopeId.empty()
+                                               ? orderingScope + ":reply"
+                                               : "replay-reply:" + envelopeId;
+            bool replyAdmitted = false;
+            {
+                Statement q(db_, "SELECT 1 FROM inbox_receipts r JOIN inbox_envelopes i "
+                                 "ON i.envelope_id=r.envelope_id "
+                                 "WHERE r.ordering_scope=?1 AND r.project_id=?2 AND r.session_id=?3 "
+                                 "AND r.contribution_id=?4 AND i.admitted=1 LIMIT 1;");
+                Bind(q.value, 1, replyScope);
+                Bind(q.value, 2, projectId);
+                Bind(q.value, 3, sessionId);
+                Bind(q.value, 4, contributionId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                replyAdmitted = rc == SQLITE_ROW;
+            }
+
+            if (replyAdmitted)
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='ACKNOWLEDGED', dispatched=1, "
+                                 "next_retry_at_utc='', last_error='', updated_at_utc=?2 "
+                                 "WHERE envelope_id=?1 AND ack_state='SENDING';");
+                Bind(u.value, 1, envelopeId);
+                Bind(u.value, 2, now);
+                Check(sqlite3_step(u.value), db_);
+                RecordOutboxAttemptOutcome(db_, envelopeId, "ACKNOWLEDGED", "", now);
+                Exec("COMMIT;");
+                result.outcome = McfSendingReconciliation::ReplyAdmitted;
+                result.ackState = "ACKNOWLEDGED";
+                result.reasonEn = "The reply was durably admitted; the outbound prompt is acknowledged.";
+                return result;
+            }
+
+            // No reply evidence. The transport may or may not have run, so its
+            // outcome is unknown and no retry is permitted: repetition is how
+            // an unknown side effect becomes a duplicated one. BLOCKED is the
+            // operational disposition that keeps the row visible and out of the
+            // retry queue; a later explicit action with evidence may still
+            // acknowledge or supersede it.
+            std::string const unknown = "The delivery outcome is unknown after an interruption; "
+                                        "the reply was not observed. Reconcile before retrying.";
+            {
+                Statement u(db_, "UPDATE outbox_envelopes SET ack_state='BLOCKED', last_error=?2, "
+                                 "updated_at_utc=?3 WHERE envelope_id=?1 AND ack_state='SENDING';");
+                Bind(u.value, 1, envelopeId);
+                Bind(u.value, 2, unknown);
+                Bind(u.value, 3, now);
+                Check(sqlite3_step(u.value), db_);
+            }
+            RecordOutboxAttemptOutcome(db_, envelopeId, "UNKNOWN", unknown, now);
+            Exec("COMMIT;");
+            result.outcome = McfSendingReconciliation::Unresolved;
+            result.ackState = "BLOCKED";
+            result.reasonEn = unknown;
+            return result;
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
     std::optional<McfOutboxRecord> Storage::ReplayDeadLetterMcfEnvelope(
         std::string const& deadLetterEnvelopeId, std::string const& newEnvelopeId,
-        std::string const& currentApprovedEpoch, std::string const& nowUtc)
+        std::string const& currentApprovedEpoch, std::string const& authorizationRef,
+        std::string const& nowUtc)
     {
         using namespace mayasaba::delivery;
 
         if (!canonical::IsCanonicalUuid(newEnvelopeId)) return std::nullopt;
         if (newEnvelopeId == deadLetterEnvelopeId) return std::nullopt;
+        // A replay is never automatic: without the identity of the explicit
+        // action that authorized it there is nothing to audit after a restart,
+        // so the write is refused rather than recorded anonymously.
+        if (authorizationRef.empty()) return std::nullopt;
+        if (authorizationRef.size() > 512) return std::nullopt;
 
         std::lock_guard lock(mutex_);
         AdmitWrite_locked();
@@ -8152,7 +8441,8 @@ namespace mayasaba
             {
                 Statement q(db_, "SELECT dead_letter_id,envelope_id,project_id,approved_epoch,message_class,"
                                  "operation_id,effect_id,session_id,contribution_id,context_digest,retry_count,"
-                                 "reason,replayed_envelope_id,superseded,dead_lettered_at_utc "
+                                 "reason,replayed_envelope_id,superseded,dead_lettered_at_utc,"
+                                 "replay_authorization_ref "
                                  "FROM dead_letters WHERE envelope_id=?1;");
                 Bind(q.value, 1, deadLetterEnvelopeId);
                 int const rc = sqlite3_step(q.value);
@@ -8261,9 +8551,15 @@ namespace mayasaba
             Check(sqlite3_step(q.value), db_);
 
             {
-                Statement m(db_, "UPDATE dead_letters SET replayed_envelope_id=?2 WHERE envelope_id=?1;");
+                // The successor link and the authorization that produced it are
+                // written together: a link without its authorization is an
+                // unauditable replay, and a crash between two writes could
+                // leave exactly that.
+                Statement m(db_, "UPDATE dead_letters SET replayed_envelope_id=?2, "
+                                 "replay_authorization_ref=?3 WHERE envelope_id=?1;");
                 Bind(m.value, 1, deadLetterEnvelopeId);
                 Bind(m.value, 2, newEnvelopeId);
+                Bind(m.value, 3, authorizationRef);
                 Check(sqlite3_step(m.value), db_);
             }
             Exec("COMMIT;");
@@ -8305,7 +8601,8 @@ namespace mayasaba
         std::vector<McfDeadLetterRecord> dead;
         Statement q(db_, "SELECT dead_letter_id,envelope_id,project_id,approved_epoch,message_class,operation_id,"
                          "effect_id,session_id,contribution_id,context_digest,retry_count,reason,"
-                         "replayed_envelope_id,superseded,dead_lettered_at_utc FROM dead_letters "
+                         "replayed_envelope_id,superseded,dead_lettered_at_utc,replay_authorization_ref "
+                         "FROM dead_letters "
                          "WHERE project_id=?1 ORDER BY dead_lettered_at_utc ASC, envelope_id ASC;");
         Bind(q.value, 1, projectId);
         int rc{};
@@ -16516,6 +16813,13 @@ namespace mayasaba
     SynchronizationBarrierStatus Storage::QueryContextBarrier(
         std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest)
     {
+        return QueryContextBarrier(projectId, approvedEpoch, contextDigest, ContextSessionExpectation{});
+    }
+
+    SynchronizationBarrierStatus Storage::QueryContextBarrier(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest,
+        ContextSessionExpectation const& expectedSessions)
+    {
         // Composes the individually locked reads below; taking mutex_ here and then
         // calling them would deadlock a non-recursive mutex. Each read is atomic, and
         // a concurrent invalidation between them can only make the barrier fail closed.
@@ -16539,12 +16843,25 @@ namespace mayasaba
         status.snapshotId = snapshot->snapshotId;
         status.snapshotValid =
             snapshot->state == "FROZEN" || snapshot->state == "DELIVERED" || snapshot->state == "APPLIED";
+        // The stored label, repeated. Re-deriving it here would require this
+        // lowest layer to depend on the Context Synchronizer (layer 6) that owns
+        // the rule, which AGENTS.md §4.1 forbids; the validated projection is
+        // ContextSynchronizer::EvaluateBarrier, and SqlitePlanSyncRepository
+        // applies the same rule for callers that bypass it. Do not treat this
+        // field as proof.
         status.completeCoverage = snapshot->coverageResult == "COMPLETE";
         status.applications = LoadContextApplicationsForSnapshot(snapshot->snapshotId);
+
+        auto expectedSessionFor = [&expectedSessions](std::string const& cliKey) -> std::string const& {
+            if (cliKey == "hermes") return expectedSessions.hermesSessionId;
+            if (cliKey == "kilo-code") return expectedSessions.kiloCodeSessionId;
+            return expectedSessions.claudeCodeSessionId;
+        };
 
         static char const* const kRequiredClis[] = {"hermes", "kilo-code", "claude-code"};
         for (char const* cliKey : kRequiredClis)
         {
+            std::string const& expectedSession = expectedSessionFor(cliKey);
             bool applied = false;
             for (auto const& application : status.applications)
             {
@@ -16552,7 +16869,8 @@ namespace mayasaba
                     application.projectId == snapshot->projectId &&
                     application.approvedEpoch == snapshot->approvedEpoch &&
                     application.contextDigest == snapshot->contextDigest &&
-                    application.state == "APPLIED")
+                    application.state == "APPLIED" &&
+                    (expectedSession.empty() || application.sessionId == expectedSession))
                 {
                     applied = true;
                     break;
@@ -16587,7 +16905,11 @@ namespace mayasaba
             {
                 std::string keys;
                 for (auto const& key : status.missingOrStaleClis)
+                {
+                    std::string const& expected = expectedSessionFor(key);
                     keys += (keys.empty() ? "" : ", ") + key;
+                    if (!expected.empty()) keys += " (expected session " + expected + ")";
+                }
                 append("no APPLIED application for: " + keys);
             }
             status.reasonEn = reason + ".";
@@ -16598,7 +16920,15 @@ namespace mayasaba
     bool Storage::AllThreeContextApplied(
         std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest)
     {
-        return QueryContextBarrier(projectId, approvedEpoch, contextDigest).allApplied;
+        return AllThreeContextApplied(
+            projectId, approvedEpoch, contextDigest, ContextSessionExpectation{});
+    }
+
+    bool Storage::AllThreeContextApplied(
+        std::string const& projectId, std::uint64_t approvedEpoch, std::string const& contextDigest,
+        ContextSessionExpectation const& expectedSessions)
+    {
+        return QueryContextBarrier(projectId, approvedEpoch, contextDigest, expectedSessions).allApplied;
     }
 
     // ------------------------------------------------------------------
@@ -17449,19 +17779,57 @@ namespace mayasaba
         //   - no reference is protected, unexpired, or attached to a publication
         //     whose journal is not terminal (active publication / unresolved recovery);
         //   - the blob has references that all became reclaimable, or it has no
-        //     reference at all AND a durable scan recorded it unreferenced at least
-        //     seven days ago, so a capture that is still writing cannot be mistaken
-        //     for garbage. Creation time is deliberately not usable here: an old
-        //     unreferenced blob may be exactly the result of an interrupted capture.
-        char const* const kEligibility =
+        //     reference at all AND a durable scan recorded THIS OBJECT unreferenced at
+        //     least seven days ago, so a capture that is still writing cannot be
+        //     mistaken for garbage. Creation time is deliberately not usable here: an
+        //     old unreferenced blob may be exactly the result of an interrupted capture.
+        //
+        // The grace test is deliberately not in this SQL. unreferenced_blob_grace is
+        // keyed by path_key and holds one object's clock, while CommitDiffContent can
+        // update stored_path for an unchanged (project, content_hash); matching the
+        // clock by owner would let the previous path's observation authorize removal
+        // of a different object. Grace is therefore tested against the blob's own path
+        // by GraceElapsedForBlob below, for the listing and the recheck alike.
+        char const* const kNoLiveReference =
             " NOT EXISTS (SELECT 1 FROM diff_content_refs r WHERE r.project_id=b.project_id AND r.content_hash=b.content_hash AND ("
             "  r.protected=1 OR r.expires_at_utc='' OR r.expires_at_utc > ?3 OR EXISTS("
             "   SELECT 1 FROM publication_journals p WHERE p.publication_id=r.publication_id "
-            "   AND p.state NOT IN ('PUBLISHED','ROLLED_BACK','CONFLICT_DETECTED'))))"
-            " AND (EXISTS (SELECT 1 FROM diff_content_refs any_ref WHERE any_ref.project_id=b.project_id AND any_ref.content_hash=b.content_hash)"
-            "      OR EXISTS (SELECT 1 FROM unreferenced_blob_grace g WHERE g.project_id=b.project_id "
-            "                 AND g.content_hash=b.content_hash "
-            "                 AND (julianday('now') - julianday(g.first_unreferenced_at)) >= 7))";
+            "   AND p.state NOT IN ('PUBLISHED','ROLLED_BACK','CONFLICT_DETECTED'))))";
+
+        // Whether the durable unreferenced clock for exactly this path has elapsed.
+        // An unreadable or absent clock is not elapsed: unknown never authorizes removal.
+        auto GraceElapsedForBlob = [this](std::string const& storedPath) -> bool
+        {
+            auto const key = CleanupPathKey(storedPath);
+            if (key.empty()) return false;
+            Statement g(db_, "SELECT (julianday('now') - julianday(first_unreferenced_at)) >= 7, "
+                             "volume_serial, file_index FROM unreferenced_blob_grace WHERE path_key=?1;");
+            Bind(g.value, 1, key);
+            int const rc = sqlite3_step(g.value);
+            if (rc != SQLITE_ROW)
+            {
+                Check(rc, db_);
+                return false;
+            }
+            if (sqlite3_column_int(g.value, 0) == 0) return false;
+            StagedObjectIdentity recorded;
+            recorded.volumeSerial = static_cast<unsigned long>(sqlite3_column_int64(g.value, 1));
+            recorded.fileIndex = static_cast<unsigned long long>(sqlite3_column_int64(g.value, 2));
+            recorded.valid = recorded.volumeSerial != 0 || recorded.fileIndex != 0;
+
+            // The clock authorizes removal only of the object it observed. If the
+            // path is now absent, only dangling metadata is left to retire. If bytes
+            // are present, their identity must match the recorded one: a grace row
+            // written while the path was absent has no identity, and a path that now
+            // names a different object is not the one a scan found unreferenced.
+            std::string presenceReason;
+            auto const presence = ObserveStagedPresence(storedPath, &presenceReason);
+            if (presence == StagedPresence::Absent) return true;
+            if (presence != StagedPresence::Present) return false;
+            if (!recorded.valid) return false;
+            auto const current = CaptureStagedObjectIdentity(storedPath);
+            return current.valid && !(current != recorded);
+        };
 
         struct Candidate
         {
@@ -17472,8 +17840,10 @@ namespace mayasaba
         };
         std::vector<Candidate> candidates;
         {
-            std::string sql = std::string("SELECT b.project_id,b.content_hash,b.stored_path,b.stored_size "
-                                          "FROM diff_content_blobs b WHERE (?1='' OR b.project_id=?1) AND") + kEligibility +
+            std::string sql = std::string("SELECT b.project_id,b.content_hash,b.stored_path,b.stored_size,"
+                                          " EXISTS (SELECT 1 FROM diff_content_refs any_ref "
+                                          "WHERE any_ref.project_id=b.project_id AND any_ref.content_hash=b.content_hash) "
+                                          "FROM diff_content_blobs b WHERE (?1='' OR b.project_id=?1) AND") + kNoLiveReference +
                               " ORDER BY b.created_at_utc,b.project_id,b.content_hash;";
             Statement q(db_, sql.c_str());
             Bind(q.value, 1, projectId);
@@ -17486,6 +17856,12 @@ namespace mayasaba
                 c.contentHash = Text(q.value, 1);
                 c.storedPath = Text(q.value, 2);
                 c.storedSize = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3));
+                bool const hasAnyReference = sqlite3_column_int(q.value, 4) != 0;
+                // No reference at all: the object needs its own elapsed durable clock.
+                if (!hasAnyReference && !GraceElapsedForBlob(c.storedPath))
+                {
+                    continue;
+                }
                 // The SQL predicate can see diff-content references, but not the
                 // filesystem-equivalent spellings in attachment/draft rows. A path
                 // that any protected owner still names is retained, never listed.
@@ -17526,15 +17902,26 @@ namespace mayasaba
             {
                 bool eligible = false;
                 {
-                    std::string sql = std::string("SELECT 1 FROM diff_content_blobs b WHERE b.project_id=?1 AND b.content_hash=?2 AND")
-                                      + kEligibility + ";";
+                    // The same rule as the listing, re-read now. The path is selected
+                    // too: if it moved since the listing, this intent no longer names
+                    // the object whose eligibility was established.
+                    std::string sql = std::string("SELECT b.stored_path,"
+                                                  " EXISTS (SELECT 1 FROM diff_content_refs any_ref "
+                                                  "WHERE any_ref.project_id=b.project_id AND any_ref.content_hash=b.content_hash) "
+                                                  "FROM diff_content_blobs b WHERE b.project_id=?1 AND b.content_hash=?2 AND")
+                                      + kNoLiveReference + ";";
                     Statement q(db_, sql.c_str());
                     Bind(q.value, 1, cand.projectId);
                     Bind(q.value, 2, cand.contentHash);
                     Bind(q.value, 3, nowUtc);
                     int const rc = sqlite3_step(q.value);
                     Check(rc, db_);
-                    eligible = (rc == SQLITE_ROW);
+                    if (rc == SQLITE_ROW)
+                    {
+                        bool const hasAnyReference = sqlite3_column_int(q.value, 1) != 0;
+                        eligible = Text(q.value, 0) == cand.storedPath &&
+                            (hasAnyReference || GraceElapsedForBlob(cand.storedPath));
+                    }
                 }
                 // Immediate pre-effect reference recheck: eligibility read earlier is
                 // not authorization, and the SQL predicate cannot compare paths the

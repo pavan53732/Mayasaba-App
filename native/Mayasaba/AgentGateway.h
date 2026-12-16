@@ -120,6 +120,12 @@ namespace mayasaba::gateway
     inline constexpr char const* kSessionStatePaused = "PAUSED";
     inline constexpr char const* kSessionStateFailed = "FAILED";
     inline constexpr char const* kSessionStateStopped = "STOPPED";
+    // An unresolved physical outcome (C08 #2 `RecordSessionUnknown`): the prior
+    // launch or Stop was neither proven ceased nor proven failed. It is never a
+    // synonym for FAILED, and C08 forbids restart or reuse of the session until
+    // an owning reconciliation establishes the outcome, or Handoff #9 replaces
+    // the session. A fresh Start must not overwrite the row that records it.
+    inline constexpr char const* kSessionStateUnknown = "UNKNOWN";
 
     // True while a session was admitted but no CLI process launch or native
     // handshake has been observed for it, so it must not be presented as a
@@ -127,6 +133,16 @@ namespace mayasaba::gateway
     inline bool IsSessionAdmittedNotLaunched(std::string_view state) noexcept
     {
         return state == kSessionStateStarting;
+    }
+
+    // True for a durable session state that carries no settled outcome. A Start
+    // over one of these is a blind re-admission: it would erase the only record
+    // of the uncertainty while the prior process tree may still be
+    // effect-capable. PAUSING/STOPPING are unresolved for the same reason: the
+    // transition was requested and its completion was not observed.
+    inline bool IsSessionOutcomeUnresolved(std::string_view state) noexcept
+    {
+        return state == kSessionStateUnknown || state == "PAUSING" || state == "STOPPING";
     }
 
     // English product text recorded with an admitted-not-launched session.

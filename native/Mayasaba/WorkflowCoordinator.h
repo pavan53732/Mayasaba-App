@@ -69,20 +69,31 @@ namespace mayasaba::orchestrator
 
     // Facts a task lease consumes, each derived from an owning record. A
     // default-constructed value establishes nothing and is a refusal.
+    //
+    // `confinementRequestPermitted` is a PERMIT, not proof of applied
+    // confinement. A lease is decided before any process exists, so the only
+    // honest confinement question at that point is whether the requested mode
+    // is registered and compatible with the action (C08's minimum order puts
+    // the lease fence before execution admission). The applied-mode claim is
+    // made only after launch, by the kernel's observed token telemetry, which
+    // CliAdapters re-checks through ValidateConfinementPolicy and returns as
+    // InvocationOutcome::confinementProof. Nothing here may be read as that
+    // proof.
     struct TaskLeaseAdmissionFacts
     {
         bool admissible{ false };
         bool contextApplied{ false };
         bool barrierSatisfied{ false };
-        bool confinementProven{ false };
+        bool confinementRequestPermitted{ false };
         std::string refusalEn;
     };
 
     // Pure derivation used by ExecutePlanTaskGraph. `readinessReady` and
     // `barrierStateSatisfied` come from PlanSyncService's owning-record
     // evaluation (which re-checks the Context Synchronizer barrier), and
-    // `confinementDecision` from PolicyEngine. Any unknown or partial state
-    // refuses with the owner's own reason; no input is defaulted to true.
+    // `confinementDecision` from PolicyEngine's request admissibility check.
+    // Any unknown or partial state refuses with the owner's own reason; no
+    // input is defaulted to true.
     inline TaskLeaseAdmissionFacts DeriveTaskLeaseAdmission(
         bool readinessReady,
         bool barrierStateSatisfied,
@@ -104,12 +115,13 @@ namespace mayasaba::orchestrator
         }
         if (!confinementDecision.allowed)
         {
-            facts.refusalEn = "Confinement is unproven for this execution: " + confinementDecision.messageEn;
+            facts.refusalEn = "The requested confinement is not admissible for this execution: " +
+                confinementDecision.messageEn;
             return facts;
         }
         facts.contextApplied = true;
         facts.barrierSatisfied = true;
-        facts.confinementProven = true;
+        facts.confinementRequestPermitted = true;
         facts.admissible = true;
         return facts;
     }

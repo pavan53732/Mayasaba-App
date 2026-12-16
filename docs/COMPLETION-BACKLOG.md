@@ -9,6 +9,7 @@ This is a working backlog, not an acceptance record. Evidence status is updated 
 ## Status legend
 
 - `OPEN` — not started.
+- `PARTIAL` — some scope delivered and native-verified; acceptance evidence (GUI, live CLI, MSI, certification) still pending.
 - `ACTIVE` — an owner is working it.
 - `BLOCKED` — a named external prerequisite is missing; the reason and recovery action are recorded.
 - `DONE` — implemented and verified; the evidence location is named.
@@ -19,29 +20,29 @@ This is a working backlog, not an acceptance record. Evidence status is updated 
 |---|---|---|---|---|---|
 | W1 | Read-only contract/integration audit: layer owners, state machines, production vs test-only paths, conflicts, unsupported claims | none (read-only) | — | Backlog refined with exact source locations; conflicts between §53, AGENTS and the spec resolved by the documented hierarchy | DONE: findings recorded below (CB-01..CB-20); no build, test or GUI was executed by the audit |
 | W2 | Context Synchronizer coverage: derive coverage from validated controller-owned manifest; no default `COMPLETE`; preserve `PARTIAL`/`UNKNOWN`; mutant test | `ContextSynchronizer.h/.cpp`, focused tests | W1 (caller contract) | Missing/stale/malformed manifest blocks any complete-context gate; a mutant restoring the old default fails a production-linked test | DONE (source-level): 4 linked suites pass, both mutations fail the test; reference comparison at the gate limited by the SQLite projection. Evidence: LOCAL-VALIDATION §54 |
-| W3 | MCF-v2 product drivers: replay, expiry, supersede; C09 classes and bounds; restart recovery | `McfDispatcher.h/.cpp`, `mcf_tests.cpp` | W1 | Product path (not only Storage APIs) exercises replay/expiry/supersede safely; fresh authority for material effects; restart-safe | OPEN |
-| W4 | R05 operational log/diagnostic retention (30-day completed window) with scheduler/owner integration | `RetentionPolicy.h/.cpp`, Storage retention entry points, `storage_tests.cpp` | W1 | Evaluation separate from deletion; reference recheck; bounded batches; restart recovery; protected evidence retained | OPEN |
-| W5 | R05 staging grace, unreferenced-blob grace, three verified backups, optional 365-day history | Same Storage/Retention area as W4 (integrator resolves overlap) | W4 interface | Crash-safe intent before irreversible removal; object identity; durable outcomes; never deletes user files/protected drafts | OPEN |
-| W6 | Per-CLI web-tool capability observation (tool events, permissions, results; VERIFIED only from controller-observed fetch) | `CliAdapters.h/.cpp`, `AgentGateway` tool-event parts, gateway/research tests | W1 | Search snippets distinguished from fetched content; no config changes; blocked with precise missing observation if tools cannot initialize | OPEN |
-| W7 | Execution containment and policy gates per operation profile (pre-effect mediation or enforced OS boundary; negative canary tests) | `WorkspaceManager`, `PolicyEngine`, `ExecutionKernel`, their suites | W1 | Prohibited reads/writes/network/descendant effects proven absent; unsupported profiles stay blocked | OPEN |
-| W8 | Start, sessions, project switching A→B→A (project-scoped permission and identity, revalidation, fresh Start after Stop/restart) | `MainWindow` session UI, `TurnOrchestrator`, `AgentGateway` session parts, `ProjectService` | W7 for live runs | No agent launch on folder open; actual session outcomes shown; B inherits nothing; live agent invocation only if confinement is proven | OPEN |
-| W9 | End-to-end recovery/failure integration tests (contribution commit/receipt loss, reply persistence, restart, switching, Stop, replacement, unknown outcomes) | test projects only | W8 for live parts | Exactly one contribution and one final projection after post-commit receipt-loss reconciliation with the same submission identity | OPEN |
-| W10 | Installer test plan and independent evidence audit (non-destructive extraction vs lifecycle; clean install/repair/upgrade/uninstall; audit every claim against raw logs) | `native/Installer/*`, audit report | final tree | Each MSI check classified; unavailable checks `NOT_RUN` with prerequisite; no product code edits | OPEN |
+| W3 | MCF-v2 product drivers: replay, expiry, supersede; C09 classes and bounds; restart recovery | `McfDispatcher.h/.cpp`, `mcf_tests.cpp` | W1 | Product path (not only Storage APIs) exercises replay/expiry/supersede safely; fresh authority for material effects; restart-safe | PARTIAL (see integration note) |
+| W4 | R05 operational log/diagnostic retention (30-day completed window) with scheduler/owner integration | `RetentionPolicy.h/.cpp`, Storage retention entry points, `storage_tests.cpp` | W1 | Evaluation separate from deletion; reference recheck; bounded batches; restart recovery; protected evidence retained | PARTIAL (see integration note) |
+| W5 | R05 staging grace, unreferenced-blob grace, three verified backups, optional 365-day history | Same Storage/Retention area as W4 (integrator resolves overlap) | W4 interface | Crash-safe intent before irreversible removal; object identity; durable outcomes; never deletes user files/protected drafts | PARTIAL (see integration note) |
+| W6 | Per-CLI web-tool capability observation (tool events, permissions, results; VERIFIED only from controller-observed fetch) | `CliAdapters.h/.cpp`, `AgentGateway` tool-event parts, gateway/research tests | W1 | Search snippets distinguished from fetched content; no config changes; blocked with precise missing observation if tools cannot initialize | PARTIAL (see integration note) |
+| W7 | Execution containment and policy gates per operation profile (pre-effect mediation or enforced OS boundary; negative canary tests) | `WorkspaceManager`, `PolicyEngine`, `ExecutionKernel`, their suites | W1 | Prohibited reads/writes/network/descendant effects proven absent; unsupported profiles stay blocked | PARTIAL (see integration note) |
+| W8 | Start, sessions, project switching A→B→A (project-scoped permission and identity, revalidation, fresh Start after Stop/restart) | `MainWindow` session UI, `TurnOrchestrator`, `AgentGateway` session parts, `ProjectService` | W7 for live runs | No agent launch on folder open; actual session outcomes shown; B inherits nothing; live agent invocation only if confinement is proven | PARTIAL (see integration note) |
+| W9 | End-to-end recovery/failure integration tests (contribution commit/receipt loss, reply persistence, restart, switching, Stop, replacement, unknown outcomes) | test projects only | W8 for live parts | Exactly one contribution and one final projection after post-commit receipt-loss reconciliation with the same submission identity | PARTIAL (see integration note) |
+| W10 | Installer test plan and independent evidence audit (non-destructive extraction vs lifecycle; clean install/repair/upgrade/uninstall; audit every claim against raw logs) | `native/Installer/*`, audit report | final tree | Each MSI check classified; unavailable checks `NOT_RUN` with prerequisite; no product code edits | PARTIAL (see integration note) |
 
 ## End-to-end journey (integration target)
 
 | Step | What must be shown | Status |
 |---|---|---|
-| J1 | Bind an isolated project; verify the three actual executable identities | OPEN |
-| J2 | Press Start; record all three actual session outcomes | OPEN |
-| J3 | Send through the production composer; contribution durable before dispatch | OPEN |
-| J4 | Three independent responses before peer disclosure | OPEN |
-| J5 | Rotating writer draft; both peers review the exact digest | OPEN |
-| J6 | One consolidated reply persisted/displayed with participants and reviews | OPEN |
-| J7 | Three turns show Hermes → Kilo Code → Claude Code rotation | OPEN |
-| J8 | Active Stop, fresh Start, restart recovery, A→B→A isolation | OPEN |
-| J9 | Authorized sample task: requirements, FULL council with six critiques, plan, all-three context barrier | OPEN |
-| J10 | Authorized-profile execution, validation, repair, journal publication, byte verification, delivery | OPEN |
+| J1 | Bind an isolated project; verify the three actual executable identities | PARTIAL (see integration note) |
+| J2 | Press Start; record all three actual session outcomes | PARTIAL (see integration note) |
+| J3 | Send through the production composer; contribution durable before dispatch | PARTIAL (see integration note) |
+| J4 | Three independent responses before peer disclosure | PARTIAL (see integration note) |
+| J5 | Rotating writer draft; both peers review the exact digest | PARTIAL (see integration note) |
+| J6 | One consolidated reply persisted/displayed with participants and reviews | PARTIAL (see integration note) |
+| J7 | Three turns show Hermes → Kilo Code → Claude Code rotation | PARTIAL (see integration note) |
+| J8 | Active Stop, fresh Start, restart recovery, A→B→A isolation | PARTIAL (see integration note) |
+| J9 | Authorized sample task: requirements, FULL council with six critiques, plan, all-three context barrier | PARTIAL (see integration note) |
+| J10 | Authorized-profile execution, validation, repair, journal publication, byte verification, delivery | PARTIAL (see integration note) |
 
 ## Environment-gated (blocked, with prerequisite)
 

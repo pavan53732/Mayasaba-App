@@ -1782,7 +1782,14 @@ namespace mayasaba::orchestrator
             leaseContext.paused = projectPaused;
             leaseContext.contextApplied = leaseFacts.contextApplied;
             leaseContext.barrierSatisfied = leaseFacts.barrierSatisfied;
-            leaseContext.confinementProven = leaseFacts.confinementProven;
+            // The Task/DAG field is named `confinementProven`, but at lease time
+            // it can only mean "the requested confinement is admissible": no
+            // process exists yet to observe. This assignment is therefore a
+            // permit, not a claim that a mode was applied. The applied-mode
+            // claim is made after launch from the kernel's token telemetry and
+            // re-checked by ValidateConfinementPolicy in CliAdapters; a lease
+            // that later fails to launch confined simply never executes.
+            leaseContext.confinementProven = leaseFacts.confinementRequestPermitted;
             leaseContext.nowActiveMs = NowActiveMs();
             leaseContext.leaseDurationMs = 3600000ULL;
 

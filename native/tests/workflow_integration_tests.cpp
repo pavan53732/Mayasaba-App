@@ -7,7 +7,8 @@
 // S-*: a SEEDED unresolved state, reconciled on restart. Distinct from the
 //      P-* groups, which reach their state through the production path.
 // U-*: an UNKNOWN physical outcome, its quarantine and authorized recovery.
-// D-*: a known product-defect check that is expected to FAIL.
+// D-*: a Storage contract round trip through the ordinary read path (the
+//      control-only flag), expected to PASS. It is not a known-defect check.
 //
 // Every group states its run mode: "controlled CLI" means mock_cli.exe, which
 // emulates the three native protocols deterministically. NO real CLI runs here.
@@ -21,6 +22,7 @@
 #include "TurnOrchestrator.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cassert>
@@ -814,6 +816,43 @@ namespace
             throw std::runtime_error("a CLI session reaches BUSY before Stop is issued");
         }
 
+        // BUSY is recorded just before the CLI is launched, so also observe the
+        // actual child process before Stop. Without this, Stop can race process
+        // registration and measure zero cancelled trees on a healthy run.
+        bool childObserved = false;
+        {
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (std::chrono::steady_clock::now() < deadline && !childObserved)
+            {
+                HANDLE const snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if (snap != INVALID_HANDLE_VALUE)
+                {
+                    PROCESSENTRY32W entry{};
+                    entry.dwSize = sizeof(entry);
+                    if (Process32FirstW(snap, &entry))
+                    {
+                        do
+                        {
+                            if (entry.th32ParentProcessID == GetCurrentProcessId() &&
+                                std::wstring(entry.szExeFile).find(L"mock_cli") != std::wstring::npos)
+                            {
+                                childObserved = true;
+                                break;
+                            }
+                        } while (Process32NextW(snap, &entry));
+                    }
+                    CloseHandle(snap);
+                }
+                if (!childObserved) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        if (!childObserved)
+        {
+            orch.ExplicitStop(project.id);
+            worker.join();
+            throw std::runtime_error("the hanging CLI child is observed before Stop");
+        }
+
         auto const stopStarted = std::chrono::steady_clock::now();
         auto const stop = orch.ExplicitStop(project.id);
         worker.join();
@@ -1220,13 +1259,40 @@ namespace
                 "an UNKNOWN session makes switch isolation unknown, so a switch is not admitted");
 
             auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+            // C08 #2: an unresolved previous outcome blocks Start until an owning
+            // reconciliation settles it. The refusal must grant no permission.
+            auto const refusedStart = orch.ExplicitStart(projectId, detections);
+            Require(!refusedStart.ok,
+                "Start is refused while a session's prior outcome is unresolved");
+            Require(refusedStart.failureReasonEn.find("Reconcile") != std::string::npos,
+                "the refusal tells the user to reconcile the recorded outcome");
+            Require(!orch.IsProjectStarted(projectId), "a refused Start grants no permission");
+
+            // The owning reconciliation settles the row once cessation is proven.
+            for (auto session : storage.LoadAgentSessions(projectId))
+            {
+                if (session.state != "UNKNOWN") continue;
+                session.state = "STOPPED";
+                session.lastError = "Reconciled by the owning test after proving cessation.";
+                storage.UpsertAgentSession(session);
+            }
             Require(orch.ExplicitStart(projectId, detections).ok,
                 "fresh explicit Start succeeds after reconciliation");
             auto const afterStart = storage.LoadAgentSessions(projectId);
             Require(afterStart.size() == 3,
                 "Start replaces rows by (project, CLI) instead of adding a second set");
             for (auto const& session : afterStart)
+            {
                 Require(!session.stopHold, "Start clears the stop hold for the new run");
+                // Admission is not a launch: after a restart every session is
+                // re-admitted, so the only honest state is STARTING. Checking
+                // only the stop hold would accept a row wrongly presented as
+                // running (IDLE) or as a failed one (FAILED).
+                Require(session.state == "STARTING",
+                    "Start records the admitted-but-not-launched state; IDLE requires an observed launch");
+                Require(session.lastError == gateway::kAdmittedNotLaunchedReason,
+                    "the admitted session carries the registered English reason");
+            }
             Require(storage.LoadChatTurns(projectId)[0].state == "STOPPED",
                 "Start does not rewrite the stopped turn's history");
 

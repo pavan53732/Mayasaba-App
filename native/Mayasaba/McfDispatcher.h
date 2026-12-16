@@ -17,10 +17,11 @@
 //
 // The recovery actions are separate, explicit and controller-invoked:
 // Replay() creates a linked successor under current authority, DeliverReplay()
-// continues that successor, ExpireDisposable() retires declared heartbeat
-// traffic after the five-minute bound, and Supersede() withholds queued traffic
-// by marking it. None of them runs automatically, and a replay grants no fresh
-// material authority.
+// continues that successor, ReconcileSendingDelivery() resolves a row an
+// interrupted delivery left in SENDING, ExpireDisposable() retires declared
+// heartbeat traffic after the five-minute bound, and Supersede() withholds
+// queued traffic by marking it. None of them runs automatically, and a replay
+// grants no fresh material authority.
 //
 // The invariants this enforces:
 // - Nothing is delivered that was not persisted first; nothing is reported as
@@ -135,6 +136,16 @@ namespace mayasaba::mcf
             auto const parsed = system_clock::from_time_t(seconds) + milliseconds(millis);
             if (FormatUtc(parsed) != std::string(text)) return std::nullopt;
             return parsed;
+        }
+
+        // Subtracts from a supplied canonical timestamp. Empty when the
+        // reference is unparseable, so a caller can fail closed instead of
+        // comparing against a guess.
+        inline std::string UtcMinus(std::string_view reference, std::chrono::milliseconds delta)
+        {
+            auto const parsed = ParseUtc(reference);
+            if (!parsed.has_value()) return {};
+            return FormatUtc(*parsed - delta);
         }
 
         inline std::string JsonString(std::string_view value)
@@ -310,6 +321,18 @@ namespace mayasaba::mcf
         // The request was valid and executed; count may legitimately be zero.
         bool ok{false};
         std::size_t count{0};
+        std::string errorEn;
+    };
+
+    // The result of resolving a row an interrupted delivery left in SENDING.
+    // Nothing here retries the transport: a disposition is recorded and the
+    // caller decides the next explicit action.
+    struct ReconcileOutcome
+    {
+        bool dispositionRecorded{false};
+        bool replyAdmitted{false}; // the durable reply was found; the prompt is acknowledged
+        bool unresolved{false};    // no reply evidence; the row is BLOCKED, outcome unknown
+        std::string ackState;
         std::string errorEn;
     };
 
@@ -516,14 +539,42 @@ namespace mayasaba::mcf
             {
                 // SENDING is deliberately excluded: after a restart it may
                 // describe an effect whose physical outcome is unknown. That
-                // row must be reconciled (its delivery timeout recorded)
-                // before this path runs again; a blind second attempt is the
-                // one thing that must not happen. This driver deliberately
-                // exposes no retry for it rather than guessing an outcome.
+                // row is resolved by ReconcileSendingDelivery(), which completes
+                // it only from durable reply evidence and otherwise records the
+                // unknown outcome as BLOCKED; a blind second attempt is the one
+                // thing that must not happen.
                 out.errorEn = "The replay successor is not in a deliverable state (" + record->ackState + ").";
                 return out;
             }
             return RunAttempts(envelopeId, "mcf-replay-reply:" + envelopeId, deliver, out);
+        }
+
+        // Resolves an outbox row an interrupted delivery left in SENDING. It is
+        // explicit and controller-invoked, performs one exact evidence query and
+        // one transaction, and never invokes the transport again. When the reply
+        // is durably present the row is acknowledged; otherwise the unknown
+        // outcome is preserved as BLOCKED for an explicit later decision.
+        ReconcileOutcome ReconcileSendingDelivery(std::string const& envelopeId)
+        {
+            ReconcileOutcome out;
+            auto const result = storage_.ReconcileMcfOutboxSending(envelopeId, detail::UtcNow());
+            out.ackState = result.ackState;
+            out.errorEn = result.reasonEn;
+            switch (result.outcome)
+            {
+            case McfSendingReconciliation::ReplyAdmitted:
+                out.dispositionRecorded = true;
+                out.replyAdmitted = true;
+                break;
+            case McfSendingReconciliation::Unresolved:
+                out.dispositionRecorded = true;
+                out.unresolved = true;
+                break;
+            case McfSendingReconciliation::NotSending:
+            case McfSendingReconciliation::NotFound:
+                break;
+            }
+            return out;
         }
 
         // Explicitly replays one dead-lettered envelope. C09 B5: a new envelope
@@ -580,8 +631,12 @@ namespace mayasaba::mcf
             }
 
             std::string const newEnvelopeId = request.newEnvelopeId.empty() ? NewUuid() : request.newEnvelopeId;
+            // The authorization reference travels with the write: it is the
+            // durable record that this replay was an explicit, authorized
+            // action, and it must survive a restart.
             auto const replay = storage_.ReplayDeadLetterMcfEnvelope(
-                request.deadLetterEnvelopeId, newEnvelopeId, request.currentApprovedEpoch, detail::UtcNow());
+                request.deadLetterEnvelopeId, newEnvelopeId, request.currentApprovedEpoch,
+                request.authorizationRef, detail::UtcNow());
             if (!replay.has_value())
             {
                 out.errorEn = "The delivery store refused the replay; no new envelope was created.";
@@ -593,10 +648,13 @@ namespace mayasaba::mcf
         }
 
         // Expires one declared disposable heartbeat envelope. C06 D9 / C09 B5:
-        // five minutes minimum age, and only for HEARTBEAT_DISPOSABLE. The
-        // store also refuses other classes; the age is checked here because the
-        // store does not check it. Age is read from the durable UTC timestamps
-        // because it must hold across a restart; an unprovable age refuses.
+        // five minutes minimum age, and only for HEARTBEAT_DISPOSABLE. Age is
+        // read from the durable UTC timestamps because it must hold across a
+        // restart; an unprovable age refuses. The pre-check here produces the
+        // precise refusal text, and the same threshold is passed to the store so
+        // the age and the state change commit in one serialized transaction: an
+        // acknowledgement that commits first is seen there and wins, and a
+        // caller cannot bypass the bound by calling the store directly.
         ExpiryOutcome ExpireDisposable(std::string const& envelopeId, std::string const& nowUtc = "")
         {
             ExpiryOutcome out;
@@ -644,9 +702,11 @@ namespace mayasaba::mcf
                 out.errorEn = "Disposable heartbeat traffic expires only after five minutes; this envelope is younger.";
                 return out;
             }
-            out.expired = storage_.ExpireDisposableMcfEnvelope(envelopeId, nowText);
+            std::string const createdBefore = detail::UtcMinus(nowText, kDisposableHeartbeatExpiry);
+            out.expired = storage_.ExpireDisposableMcfEnvelope(envelopeId, nowText, createdBefore);
             if (!out.expired)
-                out.errorEn = "The envelope was not in an expirable state (terminal, superseded or not disposable).";
+                out.errorEn = "The envelope was not in an expirable state at commit "
+                              "(terminal, superseded, not disposable, or younger than the bound).";
             return out;
         }
 

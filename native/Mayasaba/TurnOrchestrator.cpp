@@ -25,6 +25,7 @@ namespace mayasaba::orchestrator
     using gateway::kSessionStatePaused;
     using gateway::kSessionStateStarting;
     using gateway::kSessionStateStopped;
+    using gateway::kSessionStateUnknown;
 
     namespace
     {
@@ -392,6 +393,55 @@ namespace mayasaba::orchestrator
         bool const alreadyStarted = IsProjectStarted(projectId);
         std::vector<AgentSessionRecord> candidateSessions;
         std::vector<std::string> blockers;
+
+        // C08 #2: UNKNOWN is an unresolved physical outcome, and its transition
+        // rule is "no restart/reuse until reconciliation or Handoff #9". A Start
+        // that re-admitted the CLI would overwrite the only durable record of
+        // that uncertainty with a fresh STARTING row while the prior process
+        // tree may still be effect-capable. So the unresolved rows are preserved
+        // and Start is refused.
+        //
+        // What proof resolves them: an owning reconciliation that observes the
+        // prior process tree and its attributable helpers/services ceased or
+        // were effectively revoked, then records a settled state (STOPPED,
+        // FAILED or RETIRED); or a completed Handoff #9 replacing the session.
+        // This slice stores no process identity with the session, so it cannot
+        // establish cessation itself and must not guess one. PAUSING/STOPPING
+        // are unresolved for the same reason, and IDLE/BUSY/PAUSED with no
+        // in-memory Start permission is an inconsistent durable state that also
+        // fails closed.
+        for (auto const& prev : existing)
+        {
+            bool const inconsistentWithoutPermission =
+                !alreadyStarted &&
+                (prev.state == kSessionStateIdle || prev.state == kSessionStateBusy ||
+                 prev.state == kSessionStatePaused);
+            if (gateway::IsSessionOutcomeUnresolved(prev.state) || inconsistentWithoutPermission)
+            {
+                std::string const cliName = DisplayNameUtf8(CliFromKey(prev.cliKey));
+                blockers.push_back(cliName + " session " + prev.sessionId + " is recorded " + prev.state +
+                    ": its prior outcome is unresolved. Reconcile the recorded session outcome, or complete a "
+                    "Handoff #9 replacement, before Start; a restart is not a reconciliation.");
+            }
+        }
+        if (!blockers.empty())
+        {
+            // An unresolved record revokes this run's permission as well: a
+            // session whose outcome is unknown must not be reused by a turn.
+            {
+                std::lock_guard lock(mutex_);
+                startedProjects_.erase(projectId);
+                pausedProjects_.erase(projectId);
+            }
+            out.ok = false;
+            out.failureReasonEn = blockers.front();
+            for (std::size_t idx = 1; idx < blockers.size(); ++idx)
+                out.failureReasonEn += " | " + blockers[idx];
+            out.summaryEn = "Start refused: " + out.failureReasonEn;
+            // Preserve the durable rows exactly; a refused Start writes nothing.
+            out.sessions = existing;
+            return out;
+        }
 
         for (int i = 0; i < gateway::kCliCount; ++i)
         {
@@ -904,6 +954,7 @@ namespace mayasaba::orchestrator
         }
 
         std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
+        auto const currentEpoch = static_cast<std::uint64_t>(project->version);
         for (auto const& s : sessions)
         {
             if ((s.state != "IDLE" && s.state != "PAUSED") || s.stopHold)
@@ -912,6 +963,12 @@ namespace mayasaba::orchestrator
             }
             if (!PathsEqualIgnoreCase(Utf8ToWide(s.workspaceRoot), projectRootW))
             {
+                return SwitchObservation::Unknown;
+            }
+            if (s.approvedEpoch != currentEpoch)
+            {
+                // A session admitted under a superseded project epoch cannot
+                // prove that the old activity is isolated from the current one.
                 return SwitchObservation::Unknown;
             }
         }
@@ -1118,7 +1175,12 @@ namespace mayasaba::orchestrator
             // C08: AssignSessionOperation moves IDLE -> BUSY. A session still in
             // STARTING (admitted, launch never observed) stays STARTING through
             // its first launch; the observed native reply below is what records
-            // IDLE. Never claim a running session before the launch.
+            // IDLE. This is deliberate and is not a missing transition: C08's
+            // session machine has no STARTING -> BUSY edge, because BUSY means an
+            // operation was assigned to an already observed session. A first
+            // launch is the observation itself, so it is recorded only when the
+            // reply (process identity + native handshake) is admitted. Never
+            // claim a running session before the launch.
             bool const firstLaunch = IsSessionAdmittedNotLaunched(sess.state);
             if (firstLaunch)
             {

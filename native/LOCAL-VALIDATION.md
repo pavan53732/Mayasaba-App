@@ -8214,3 +8214,44 @@ Base revision `8e93733` (branch `main`, equal to `origin/main` at integration st
 - MSI not rebuilt; no install lifecycle.
 - No live three-CLI turn or research; no per-profile containment certification (I3).
 - Per-hunk review of all 7.9k added lines was not performed; each agent reported its owned files and the parent checked the ownership map and the test outcomes.
+
+## 57. Second correction round and integration (2026-12-17)
+
+Base `f4eaf4d`. Ten agents ran in the main checkout with partitioned ownership and no builds; the parent reviewed, built and ran the matrix. No live CLI and no GUI harness ran.
+
+### 57.1 Delivered by area
+
+- Context/Storage: coverage defaults are now `UNKNOWN` in the record and in fresh DDL; the immutability trigger covers coverage, manifest and omitted-dependency columns; session expectations were added to the barrier queries (B1).
+- MCF: replay authorization is persisted; crash-left `SENDING` rows gain explicit reconciliation; expiry is serialized with the five-minute age checked inside the store; the due queue follows the C09 priority lanes (B2).
+- Retention: a retired log identity cannot be re-registered and a repeated completion cannot restart the clock (B3); blob grace is bound to the observed object identity, stale backup manifests are retired, history warnings and manifest anchors are enforced, and a dry run authorizes only after digest verification (B4).
+- Adapters: Hermes `web_search`/`web_extract` become bounded snippet/fetched-page events with observed digests; Kilo Code and Claude Code report their precise gap instead of a guess (B5).
+- Sessions: unresolved rows are preserved and Start is refused; switch observation is wired; the condition card renders durable states; the admission field is a permit, not a proof (B6).
+- Tests, harnesses, installer, audit: native assertions tightened (B7); Python harnesses reconciled and a duplicate mutation anchor fixed (B8); installer records corrected (B9); independent claim audit with the corrections in 57.4 (B10).
+
+### 57.2 Integrator corrections
+
+- Grace eligibility now requires the recorded object identity to match the object present at the path. A grace recorded while the path was absent carries no identity and authorizes only metadata retirement, never removal of bytes that later appeared (124H).
+- S-1 now encodes C08's rule that an unresolved previous outcome blocks Start: it asserts the refusal, settles the row as an owning reconciliation would, and only then starts.
+- P-4 observes the actual mock_cli child through a process snapshot before Stop, removing the race between the recorded BUSY state and process registration.
+
+### 57.3 Executed results
+
+- All 30 test/tool `.vcxproj` projects build (exit 0); `Mayasaba.vcxproj` Release x64 v145 builds (exit 0).
+- Suites, all exit 0: storage (all groups, including 124G-K and 145-146), council 10/10, mcf 23/23, research_engine 23 groups / 294 checks, workflow integration (all groups), turn orchestration (all), execution 17 criteria, task_workspace 6/6, gateway 13, council_comparison 83, evidence_grammar 7/7, research_viewer 16 groups / 89 checks, root isolation 25, canonical vectors, command palette 108, diff content 13, evidence export 12, evidence timeline 22, layout budget 9, native diff 24, recovery inspector 12, task dependency 13, validation_pub 6. `test_harness_oracles.py`: PASS, 0 failures.
+- Artifact identity: `Mayasaba.exe` SHA-256 `d0cd85d4674d03c6552c2c132cfa1f1f8e9caf8ca390ad0035401f4e590bb8bd`; `MainWindow.xbf` SHA-256 `4fd24b99aae5a7cb1b2ee3c62af4715e0b6aa17eabbdc2826d4cfd6f7f1a295a`.
+
+### 57.4 Corrections to the record (independent audit, B10)
+
+- §56's "the bare `confinementProven` boolean is gone" is scoped: it was removed from the policy evaluation (`policy::OperationProfile`). The Task/DAG lease context still carries a `confinementProven` fact, now derived from the owning services rather than asserted.
+- §56's "CB-01..CB-20" overstates the delivered scope. Actually addressed: CB-01, CB-07, CB-08, CB-09, CB-10, CB-13, CB-17 and the CB-20 test plan. Still open: CB-02 (dual lease authority), CB-03 (durable handoff path), CB-04 (durable execution records), CB-05 (repair loop wiring), CB-06 (epoch/version conflation), CB-11 (project lifecycle phase), CB-12 (RepositoryManifest), CB-14 (runtime schema conformance).
+- The suite counts in §54-57 are executed results from this session, but their console logs are not retained in the tree; they are reproducible with the commands recorded here.
+- §55's executable hash is a past-build identity with no retained binary (MSBuild is not reproducible here); it must not be carried onto a later build.
+- §56.4 is superseded: `f4eaf4d` updated the Start wording and IDLE assertions in `verify_turn_native.py` and `verify_e2e_workflow_native.py`, but neither harness was executed.
+
+### 57.5 Not verified
+
+- GUI acceptance, accessibility, Phase 2/3/4A, turn, workflow and walkthrough harnesses were not run.
+- The MSI was not rebuilt and no install lifecycle ran.
+- No live three-CLI turn or research; no per-profile containment certification (I3).
+- A known liveness limit remains: if the staging tree's file count is an exact multiple of the 500-object batch bound, the blob pass can be starved on every pass, so a blob grace may never start. It fails toward retention (no deletion), not removal.
+- Per-hunk review of every added line was not performed.

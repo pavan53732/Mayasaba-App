@@ -1655,6 +1655,16 @@ namespace
                 EXPECT(badProjection.snapshotFound);
                 EXPECT(!badProjection.completeCoverage);
                 EXPECT(!badProjection.allApplied);
+                // Storage's own projection repeats the stored COMPLETE label and
+                // reads ready on the same row. That is the documented limit of the
+                // lowest layer, not an acceptance: re-deriving there would make
+                // Storage depend on the Context Synchronizer (layer 6). If these
+                // ever become false the limit was closed, and Storage.h's comment
+                // must be updated with them.
+                auto const rawProjection =
+                    storage.QueryContextBarrier(badProject, 1, record.contextDigest);
+                EXPECT(rawProjection.completeCoverage);
+                EXPECT(rawProjection.allApplied);
                 auto const badBarrier =
                     sqliteContext.EvaluateBarrier(badProject, 1, record.contextDigest);
                 EXPECT(!badBarrier.completeCoverage);
@@ -1662,6 +1672,134 @@ namespace
                 EXPECT(!sqliteRepo.AllThreeContextApplied(badProject, 1, record.contextDigest));
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Test 5d: context snapshot defaults, evidence immutability and
+    // session-bound barrier matching
+    // ------------------------------------------------------------------
+    void TestContextSnapshotEvidenceGuards()
+    {
+        // An unset coverage value is UNKNOWN, never COMPLETE: a caller that never
+        // evaluated coverage must not read as if it had.
+        EXPECT(ContextSnapshotRecord{}.coverageResult == "UNKNOWN");
+
+        auto tmp = MakeTempTestDir("m3-10");
+        TempDirCleanup cleanup{ tmp };
+        auto const dbPath = tmp / "context-guards.db";
+
+        auto execRaw = [](sqlite3* raw, char const* sql) {
+            char* err = nullptr;
+            int const rc = sqlite3_exec(raw, sql, nullptr, nullptr, &err);
+            if (err) sqlite3_free(err);
+            return rc;
+        };
+
+        std::string const proj = "proj-context-guards";
+        std::string const digest = "digest-guards";
+        Storage storage(dbPath);
+        storage.BindProject(proj, "Context Guards", "C:/Projects/ContextGuards");
+
+        // A direct insert that omits coverage_result takes the safe column
+        // default. The manifest is empty as well, so a COMPLETE default here
+        // would be an assumption with no evidence behind it at all.
+        {
+            sqlite3* raw = nullptr;
+            EXPECT(sqlite3_open16(dbPath.wstring().c_str(), &raw) == SQLITE_OK);
+            EXPECT(execRaw(raw,
+                "INSERT INTO context_snapshots(snapshot_id, project_id, context_version, "
+                "canonical_payload, context_digest) "
+                "VALUES('snap-default', 'proj-context-guards', 1, 'payload', 'digest-default');") ==
+                SQLITE_OK);
+            sqlite3_stmt* stmt = nullptr;
+            EXPECT(sqlite3_prepare_v2(raw,
+                "SELECT coverage_result FROM context_snapshots WHERE snapshot_id='snap-default';",
+                -1, &stmt, nullptr) == SQLITE_OK);
+            EXPECT(sqlite3_step(stmt) == SQLITE_ROW);
+            char const* const text = reinterpret_cast<char const*>(sqlite3_column_text(stmt, 0));
+            EXPECT(text != nullptr && std::string(text) == "UNKNOWN");
+            sqlite3_finalize(stmt);
+            sqlite3_close(raw);
+        }
+
+        // The evidence the barrier re-derives is immutable: the coverage label,
+        // the source manifest and the omitted-dependency record cannot be
+        // rewritten after registration. The lifecycle state and its error message
+        // stay mutable because transitions and invalidation write them.
+        ContextSnapshotRecord snapshot;
+        snapshot.snapshotId = "snap-guards";
+        snapshot.projectId = proj;
+        snapshot.approvedEpoch = 1;
+        snapshot.contextVersion = 1;
+        snapshot.coverageResult = "COMPLETE";
+        snapshot.state = "FROZEN";
+        snapshot.canonicalPayload = "payload-guards";
+        snapshot.contextDigest = digest;
+        snapshot.sourceManifestJson = "[{\"id\":\"graph-guards\",\"kind\":\"graph\"}]";
+        EXPECT(storage.CreateContextSnapshot(snapshot).snapshotId == "snap-guards");
+
+        {
+            sqlite3* raw = nullptr;
+            EXPECT(sqlite3_open16(dbPath.wstring().c_str(), &raw) == SQLITE_OK);
+            // The pinned winsqlite3 shim does not declare SQLITE_CONSTRAINT; 19 is
+            // its stable base result code.
+            int constexpr kSqliteConstraint = 19;
+            EXPECT(execRaw(raw,
+                "UPDATE context_snapshots SET coverage_result='PARTIAL' WHERE snapshot_id='snap-guards';") ==
+                kSqliteConstraint);
+            EXPECT(execRaw(raw,
+                "UPDATE context_snapshots SET source_manifest_json='[]' WHERE snapshot_id='snap-guards';") ==
+                kSqliteConstraint);
+            EXPECT(execRaw(raw,
+                "UPDATE context_snapshots SET omitted_dependencies_json='[\"dep\"]' "
+                "WHERE snapshot_id='snap-guards';") == kSqliteConstraint);
+            EXPECT(execRaw(raw,
+                "UPDATE context_snapshots SET state='DELIVERED', error_message='probe' "
+                "WHERE snapshot_id='snap-guards';") == SQLITE_OK);
+            sqlite3_close(raw);
+        }
+
+        auto const stored = storage.LoadContextSnapshot("snap-guards");
+        EXPECT(stored.has_value());
+        EXPECT(stored->coverageResult == "COMPLETE");
+        EXPECT(stored->sourceManifestJson == "[{\"id\":\"graph-guards\",\"kind\":\"graph\"}]");
+        EXPECT(stored->omittedDependenciesJson == "[]");
+        EXPECT(stored->state == "DELIVERED");
+        EXPECT(stored->errorMessage == "probe");
+
+        // Session binding. The three-argument query accepts an APPLIED
+        // application from any session of a CLI; when the current session is
+        // known, an expectation requires exactly that session, so a stale one
+        // cannot satisfy the barrier.
+        auto recordApplication = [&](std::string const& cli, std::string const& session) {
+            ContextApplicationRecord application;
+            application.applicationId = proj + ":" + cli + ":" + session;
+            application.snapshotId = "snap-guards";
+            application.projectId = proj;
+            application.approvedEpoch = 1;
+            application.contextDigest = digest;
+            application.cliKey = cli;
+            application.sessionId = session;
+            application.state = "APPLIED";
+            application.appliedAtUtc = "2026-12-16T00:00:00.000Z";
+            application.updatedAtUtc = application.appliedAtUtc;
+            return storage.UpsertContextApplication(application);
+        };
+        recordApplication("hermes", "sess-old");
+        recordApplication("kilo-code", "sess-k");
+        recordApplication("claude-code", "sess-c");
+
+        EXPECT(storage.QueryContextBarrier(proj, 1, digest).allApplied);
+        ContextSessionExpectation const wrongSessions{ "sess-new", "", "" };
+        auto const wrong = storage.QueryContextBarrier(proj, 1, digest, wrongSessions);
+        EXPECT(!wrong.allApplied);
+        EXPECT(wrong.missingOrStaleClis.size() == 1);
+        EXPECT(wrong.missingOrStaleClis[0] == "hermes");
+        EXPECT(wrong.reasonEn.find("sess-new") != std::string::npos);
+        EXPECT(!storage.AllThreeContextApplied(proj, 1, digest, wrongSessions));
+
+        ContextSessionExpectation const rightSessions{ "sess-old", "sess-k", "sess-c" };
+        EXPECT(storage.AllThreeContextApplied(proj, 1, digest, rightSessions));
     }
 
     // ------------------------------------------------------------------
@@ -1817,6 +1955,8 @@ int main()
     Run("M3-7", "Context Synchronizer ownership, idempotency and all-three barrier", TestContextSynchronizerOwnershipAndBarrier);
     Run("M3-8", "Research assignment authority record persistence, idempotency & guards", TestResearchAssignmentAuthority);
     Run("M3-9", "Context coverage is derived from validated manifest evidence", TestContextCoverageIsDerived);
+    Run("M3-10", "Context snapshot defaults, evidence immutability and session-bound barrier",
+        TestContextSnapshotEvidenceGuards);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

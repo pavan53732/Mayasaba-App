@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -312,6 +313,72 @@ namespace mayasaba::adapters
             std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             return mayasaba::Sha256Hex(bytes).value_or(std::string{});
         }
+
+        // The CLI records carry a millisecond epoch timestamp. It is converted
+        // to UTC text only for display/attribution; a value outside a sane range
+        // yields no timestamp rather than a wrong date.
+        std::string UtcFromEpochMilliseconds(double milliseconds)
+        {
+            if (!(milliseconds > 0.0) || milliseconds > 4102444800000.0) return {}; // before 2100
+            std::time_t const seconds = static_cast<std::time_t>(milliseconds / 1000.0);
+            std::tm utc{};
+#ifdef _WIN32
+            if (gmtime_s(&utc, &seconds) != 0) return {};
+#else
+            if (gmtime_r(&seconds, &utc) == nullptr) return {};
+#endif
+            char buffer[32]{};
+            if (std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) return {};
+            return buffer;
+        }
+
+        // A URL or identity is kept only when it is non-empty and within its
+        // bound. Truncating one would produce a different value that could never
+        // match the citation it is meant to describe, so an over-bound value is
+        // dropped and counted instead.
+        std::string BoundedIdentity(std::string const& value, std::size_t maxBytes)
+        {
+            if (value.empty() || value.size() > maxBytes) return {};
+            return value;
+        }
+    }
+
+    NativeWebToolObservation ObserveNativeWebToolProtocol(gateway::Cli cli)
+    {
+        NativeWebToolObservation observation;
+        switch (cli)
+        {
+        case gateway::Cli::Hermes:
+            // Hermes stream-json writes one JSON object per line:
+            //   {"type":"system","subtype":"init",...}
+            //   {"type":"tool_use","name":...,"tool_call_id":...,"input":{...}}
+            //   {"type":"tool_result","name":...,"tool_call_id":...,"output":...}
+            //   {"type":"text","text":...}
+            //   {"type":"result","session_id":...,"exit_code":...,"text":...}
+            // so a web_search or web_extract call and its own result record are
+            // both present in the stream the adapter already reads.
+            observation.searchEventsExposed = true;
+            observation.fetchEventsExposed = true;
+            observation.reasonEn =
+                "Hermes stream-json emits tool_use and tool_result records for every tool, "
+                "including web_search and web_extract, so bounded search and fetch events are "
+                "read from its own records.";
+            break;
+        case gateway::Cli::KiloCode:
+            observation.reasonEn =
+                "Kilo Code run --format json is parsed for text and errors only; no native "
+                "tool-result event shape has been established by a recorded observation, so no "
+                "search or fetch event is claimed for it.";
+            break;
+        case gateway::Cli::ClaudeCode:
+            observation.reasonEn =
+                "Claude Code is invoked with --output-format json, which emits one final result "
+                "object and no per-tool events, and the ChatReadOnly profile passes --tools \"\" "
+                "(no tools at all); native web tool activity is not observable in this invocation, "
+                "so no search or fetch event is claimed for it.";
+            break;
+        }
+        return observation;
     }
 
     char const* OperationProfileText(OperationProfile profile) noexcept
@@ -576,6 +643,9 @@ namespace mayasaba::adapters
     {
         InvocationOutcome outcome;
         outcome.exitCode = exitCode;
+        // Always attached, for every CLI: an empty event list must be accompanied
+        // by the precise statement of whether the protocol could have exposed one.
+        outcome.nativeWebTools = ObserveNativeWebToolProtocol(cli);
 
         auto fallbackError = [&]() -> std::string
         {
@@ -592,6 +662,19 @@ namespace mayasaba::adapters
             bool resultError = false;
             std::string accumulatedText;
             std::string streamText;
+            // web_search tool_use inputs, keyed by the CLI's own tool-call id, so
+            // a snippet event can carry the query that produced it. Bounded: at
+            // most one entry per retained event.
+            std::map<std::string, std::string> pendingSearchQueries;
+            auto appendWebEvent = [&outcome](NativeWebToolEvent event)
+            {
+                if (outcome.webToolEvents.size() >= kMaxNativeWebToolEvents)
+                {
+                    ++outcome.nativeWebTools.eventsDroppedAtBound;
+                    return;
+                }
+                outcome.webToolEvents.push_back(std::move(event));
+            };
             std::istringstream lines(stdoutBytes);
             std::string line;
             while (std::getline(lines, line))
@@ -607,6 +690,9 @@ namespace mayasaba::adapters
                     if (!s.empty()) outcome.observedSessionRef = s;
                 }
                 std::string const type = doc.Get("type") ? doc.Get("type")->AsString() : "";
+                std::string const observedAtUtc =
+                    doc.Get("timestamp") ? UtcFromEpochMilliseconds(doc.Get("timestamp")->AsNumber())
+                                         : std::string{};
                 if (type == "result")
                 {
                     sawResult = true;
@@ -639,6 +725,132 @@ namespace mayasaba::adapters
                     else if (auto const* content = doc.Get("content"))
                     {
                         if (!content->AsString().empty()) accumulatedText = content->AsString();
+                    }
+                }
+                else if (type == "tool_use")
+                {
+                    // Only the tool's own declared input is read. Nothing is
+                    // inferred from the model's prose, and only the two native
+                    // web tool names this adapter knows are tracked.
+                    std::string const name = doc.Get("name") ? doc.Get("name")->AsString() : "";
+                    std::string const callId = doc.Get("tool_call_id")
+                        ? BoundedIdentity(doc.Get("tool_call_id")->AsString(),
+                                          kMaxNativeWebToolResultIdBytes)
+                        : std::string{};
+                    if (name == "web_search" && !callId.empty() &&
+                        pendingSearchQueries.size() < kMaxNativeWebToolEvents)
+                    {
+                        if (auto const* input = doc.Get("input"))
+                        {
+                            if (auto const* query = input->Get("query"))
+                            {
+                                pendingSearchQueries[callId] = BoundedIdentity(
+                                    query->AsString(), kMaxNativeWebToolQueryBytes);
+                            }
+                        }
+                    }
+                }
+                else if (type == "tool_result")
+                {
+                    std::string const name = doc.Get("name") ? doc.Get("name")->AsString() : "";
+                    if (name != "web_search" && name != "web_extract") continue;
+                    bool const isError = doc.Get("is_error") && doc.Get("is_error")->AsBool(false);
+                    // An errored tool result observed no content. It is a
+                    // failure record, not a search or fetch event.
+                    if (isError) continue;
+                    std::string const callId = doc.Get("tool_call_id")
+                        ? BoundedIdentity(doc.Get("tool_call_id")->AsString(),
+                                          kMaxNativeWebToolResultIdBytes)
+                        : std::string{};
+                    std::string const output = doc.Get("output") ? doc.Get("output")->AsString() : "";
+                    JsonValue payload;
+                    if (output.empty() || !JsonParser(output).Parse(payload) || !payload.IsObject())
+                    {
+                        // The CLI caps a tool result's text (5000 chars for
+                        // Hermes), so a large result can arrive truncated and
+                        // unparseable. It yields no event and is counted.
+                        ++outcome.nativeWebTools.resultsUnreadable;
+                        continue;
+                    }
+                    if (name == "web_search")
+                    {
+                        std::string query;
+                        if (!callId.empty())
+                        {
+                            auto const it = pendingSearchQueries.find(callId);
+                            if (it != pendingSearchQueries.end()) query = it->second;
+                        }
+                        auto const* data = payload.Get("data");
+                        auto const* web = data ? data->Get("web") : nullptr;
+                        if (!web || !web->IsArray())
+                        {
+                            ++outcome.nativeWebTools.resultsUnreadable;
+                            continue;
+                        }
+                        for (auto const& entry : std::get<JsonArray>(web->data))
+                        {
+                            auto const* urlValue = entry.Get("url");
+                            std::string const url = urlValue
+                                ? BoundedIdentity(urlValue->AsString(), kMaxNativeWebToolUrlBytes)
+                                : std::string{};
+                            if (url.empty())
+                            {
+                                ++outcome.nativeWebTools.resultsUnreadable;
+                                continue;
+                            }
+                            NativeWebToolEvent event;
+                            event.kind = NativeWebToolEventKind::SearchSnippet;
+                            event.url = url;
+                            event.query = query;
+                            event.nativeToolResultId = callId;
+                            event.observedAtUtc = observedAtUtc;
+                            appendWebEvent(std::move(event));
+                        }
+                    }
+                    else // web_extract: the native fetch/extract result
+                    {
+                        auto const* results = payload.Get("results");
+                        if (!results || !results->IsArray())
+                        {
+                            ++outcome.nativeWebTools.resultsUnreadable;
+                            continue;
+                        }
+                        for (auto const& entry : std::get<JsonArray>(results->data))
+                        {
+                            auto const* urlValue = entry.Get("url");
+                            std::string const url = urlValue
+                                ? BoundedIdentity(urlValue->AsString(), kMaxNativeWebToolUrlBytes)
+                                : std::string{};
+                            std::string const content = entry.Get("content")
+                                ? entry.Get("content")->AsString() : std::string{};
+                            std::string const errorText = entry.Get("error")
+                                ? entry.Get("error")->AsString() : std::string{};
+                            // A failed extraction is not a fetched page.
+                            if (!errorText.empty()) continue;
+                            if (url.empty() || content.empty())
+                            {
+                                ++outcome.nativeWebTools.resultsUnreadable;
+                                continue;
+                            }
+                            std::optional<std::string> const digest =
+                                mayasaba::Sha256Hex(content);
+                            if (!digest)
+                            {
+                                // No digest means no identity of the bytes that
+                                // were retrieved; a URL-only event would invite
+                                // a match on the URL alone.
+                                ++outcome.nativeWebTools.resultsUnreadable;
+                                continue;
+                            }
+                            NativeWebToolEvent event;
+                            event.kind = NativeWebToolEventKind::FetchedPage;
+                            event.url = url;
+                            event.contentSha256 = *digest;
+                            event.contentBytes = content.size();
+                            event.nativeToolResultId = callId;
+                            event.observedAtUtc = observedAtUtc;
+                            appendWebEvent(std::move(event));
+                        }
                     }
                 }
             }

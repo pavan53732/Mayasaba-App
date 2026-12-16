@@ -10842,6 +10842,234 @@ fs::remove(bigManaged);
             CASES_END();
         }
 
+        // 124G. The unreferenced-blob grace belongs to the object at one path. A
+        // blob identity whose stored_path moves (CommitDiffContent updates it for
+        // an unchanged (project, content_hash)) must not inherit the old path's
+        // clock and be reclaimed without ever having been observed.
+        {
+            CASES_BEGIN("124G. Unreferenced-blob grace authorizes only the path it observed");
+            auto const dbFile = folder / "case124g_blob_path_grace.db";
+            std::string const projectId = "proj-124g";
+            std::string const contentHash(64, 'f');
+            auto const path1 = folder / "case124g-managed" / "diff-content" / projectId / "ff" /
+                               (std::wstring(contentHash.begin(), contentHash.end()) + L".dcz");
+            auto const path2 = folder / "case124g-managed" / "diff-content" / projectId / "ff" / L"moved.dcz";
+            fs::create_directories(path1.parent_path());
+            {
+                std::ofstream of(path1, std::ios::binary);
+                of.write("blob at the first path", 23);
+            }
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(projectId, projectId, "C:/Projects/" + projectId);
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const sql =
+                    "INSERT INTO diff_content_blobs(project_id,content_hash,stored_path,plaintext_size,stored_size) "
+                    "VALUES('" + projectId + "','" + contentHash + "','" + WideToUtf8(path1.wstring()) + "',23," +
+                    std::to_string(fs::file_size(path1)) + ");";
+                EXPECT(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+            {
+                mayasaba::Storage store(dbFile);
+                EXPECT(store.EvaluateCleanup("EXPLICIT").evaluated);
+                store.BackdateUnreferencedBlobGraceForTesting(projectId, contentHash, 8);
+                // The clock is real for path1: it alone would make the blob eligible.
+                EXPECT(store.ReclaimDiffContent(projectId, true).removedBlobs == 1);
+
+                // The same identity is now stored at path2 - exactly the state
+                // CommitDiffContent's ON CONFLICT update produces.
+                {
+                    std::ofstream of(path2, std::ios::binary);
+                    of.write("blob at the second path", 24);
+                }
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const update =
+                    "UPDATE diff_content_blobs SET stored_path='" + WideToUtf8(path2.wstring()) +
+                    "' WHERE project_id='" + projectId + "' AND content_hash='" + contentHash + "';";
+                EXPECT(sqlite3_exec(raw, update.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+
+                // path2 has never had a durable unreferenced observation, so the
+                // eight-day clock recorded for path1 authorizes nothing here.
+                EXPECT(store.ReclaimDiffContent(projectId, true).removedBlobs == 0);
+            }
+            CASES_END();
+        }
+
+        // 124H. A grace recorded while the path was absent carries no object
+        // identity. When bytes later appear there, the old clock must restart
+        // instead of being inherited by an object no scan ever observed.
+        {
+            CASES_BEGIN("124H. A new object does not inherit a grace recorded while its path was absent");
+            auto const dbFile = folder / "case124h_blob_absent_grace.db";
+            std::string const projectId = "proj-124h";
+            std::string const contentHash(64, 'e');
+            auto const blobPath = folder / "case124h-managed" / "diff-content" / projectId / "ee" /
+                                  (std::wstring(contentHash.begin(), contentHash.end()) + L".dcz");
+            fs::create_directories(blobPath.parent_path());
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(projectId, projectId, "C:/Projects/" + projectId);
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const sql =
+                    "INSERT INTO diff_content_blobs(project_id,content_hash,stored_path,plaintext_size,stored_size) "
+                    "VALUES('" + projectId + "','" + contentHash + "','" + WideToUtf8(blobPath.wstring()) + "',9,9);";
+                EXPECT(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+            {
+                mayasaba::Storage store(dbFile);
+                // The bytes are absent, so the durable observation records a grace
+                // with no identity.
+                EXPECT(store.EvaluateCleanup("EXPLICIT").evaluated);
+                EXPECT(store.UnreferencedBlobGraceStartForTesting(projectId, contentHash).has_value());
+                store.BackdateUnreferencedBlobGraceForTesting(projectId, contentHash, 8);
+
+                // New bytes appear at the same content-addressed path. An unknown
+                // recorded identity is not proof that this is the same object.
+                {
+                    std::ofstream of(blobPath, std::ios::binary);
+                    of.write("new bytes", 9);
+                }
+                EXPECT(store.EvaluateCleanup("EXPLICIT").evaluated);
+                EXPECT(store.ReclaimDiffContent(projectId, true).removedBlobs == 0);
+            }
+            CASES_END();
+        }
+
+        // 124I. Retiring a verified backup retires its manifest record too. A
+        // record left behind makes every later pass treat a reclaimed file as an
+        // integrity error and refuse all reclamation.
+        {
+            CASES_BEGIN("124I. A verified backup record is retired with its reclaimed file");
+            // A dedicated directory: backup retention enumerates the store's own
+            // directory, which must not hold every other case's files.
+            auto const storeDir = folder / "case124i";
+            fs::create_directories(storeDir);
+            auto const dbFile = storeDir / "store.db";
+            {
+                mayasaba::Storage store(dbFile);
+                std::vector<std::filesystem::path> backups;
+                for (int i = 0; i < 5; ++i)
+                {
+                    auto const backupPath = storeDir / ("store.db.pre_migration.bak." + std::to_string(i));
+                    {
+                        std::ofstream of(backupPath, std::ios::binary);
+                        of << "backup-" << i;
+                    }
+                    store.RecordVerifiedBackup(WideToUtf8(backupPath.wstring()));
+                    backups.push_back(backupPath);
+                }
+
+                auto const first = store.ReclaimEligibleCleanup();
+                EXPECT(first.removed >= 2);   // the three most recent verified backups are retained
+                auto const second = store.ReclaimEligibleCleanup();
+                // The reclaimed files' records must not turn the next pass into a
+                // permanent integrity error that deletes nothing.
+                EXPECT(second.reasonEn.find("Reclamation did not run") == std::string::npos);
+                EXPECT(second.complete);
+
+                std::size_t remaining = 0;
+                for (auto const& backupPath : backups)
+                {
+                    std::error_code existsEc;
+                    if (fs::exists(backupPath, existsEc)) ++remaining;
+                }
+                EXPECT(remaining == 3);
+            }
+            CASES_END();
+        }
+
+        // 124J. A project first observed at eligibility still gets both warning
+        // rows recorded: the decision reports eligibility there and names no
+        // warning stage, so the rows cannot depend on the decision's stage.
+        {
+            CASES_BEGIN("124J. Warnings are recorded when a project is first observed at eligibility");
+            auto const dbFile = folder / "case124j_history_warnings.db";
+            std::string const pid = "proj-124j";
+            mayasaba::Storage store(dbFile);
+            store.BindProject(pid, "Warning History", "C:/Projects/WarningHistory");
+            auto const closed = store.CloseProject(pid, store.Project(pid)->version, "", "Close for warning test");
+            EXPECT(closed.ok);
+            // Opt-in granted after closure: the clock starts at the later boundary,
+            // so the opt-in commit is the start and expiry is never retroactive.
+            auto const opted = store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", true);
+            EXPECT(opted.optedIn);
+            EXPECT(!opted.clockStartUtc.empty());
+            EXPECT(opted.clockStartUtc >= opted.optInAtUtc);
+
+            // No prior warning was ever due: the first observation is past the period.
+            store.BackdateHistoryClockForTesting(366);
+            auto const plan = store.PlanProjectHistoryRetirement(pid);
+            EXPECT(plan.state == "PLANNED" || plan.state == "COMPLETE");
+
+            sqlite3* raw = nullptr;
+            EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+            sqlite3_stmt* q = nullptr;
+            EXPECT(sqlite3_prepare_v2(raw, "SELECT warning_30_at, warning_7_at FROM project_history_retention "
+                "WHERE project_id=?1;", -1, &q, nullptr) == SQLITE_OK);
+            sqlite3_bind_text(q, 1, pid.c_str(), -1, SQLITE_TRANSIENT);
+            EXPECT(sqlite3_step(q) == SQLITE_ROW);
+            for (int column = 0; column < 2; ++column)
+            {
+                auto const* text = reinterpret_cast<char const*>(sqlite3_column_text(q, column));
+                EXPECT(text != nullptr && *text != '\0');
+            }
+            sqlite3_finalize(q);
+            sqlite3_close(raw);
+            CASES_END();
+        }
+
+        // 124K. The manifest's per-class boundary anchor is a bound, not a label:
+        // a row created after planning is never deleted under that manifest.
+        {
+            CASES_BEGIN("124K. Retirement never deletes rows created after the manifest was planned");
+            auto const dbFile = folder / "case124k_history_anchor.db";
+            std::string const pid = "proj-124k";
+            mayasaba::Storage store(dbFile);
+            store.BindProject(pid, "Anchor History", "C:/Projects/AnchorHistory");
+            auto addSession = [&](std::string const& id, std::string const& cli)
+            {
+                mayasaba::AgentSessionRecord session;
+                session.sessionId = id;
+                session.projectId = pid;
+                session.cliKey = cli;
+                session.state = "STOPPED";
+                session.pinnedPath = "C:/Tools/" + cli + ".exe";
+                session.pinnedSha256 = std::string(64, 'a');
+                session.workspaceRoot = "C:/Projects/AnchorHistory";
+                store.UpsertAgentSession(session);
+            };
+            addSession("session-anchor-1", "hermes");
+
+            auto const closed = store.CloseProject(pid, store.Project(pid)->version, "", "Close for anchor test");
+            EXPECT(closed.ok);
+            EXPECT(store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", true).optedIn);
+            store.BackdateHistoryClockForTesting(366);
+            auto const plan = store.PlanProjectHistoryRetirement(pid);
+            EXPECT(plan.state == "PLANNED");
+            EXPECT(plan.plannedRows == 1);
+
+            // A terminal session created after planning is eligible now, but it is
+            // not part of the record the manifest authorized.
+            addSession("session-anchor-2", "kilo-code");
+
+            auto const retired = store.RetireProjectHistory(pid, false);
+            EXPECT(retired.retiredRows == 1);
+            auto const sessions = store.LoadAgentSessions(pid);
+            EXPECT(sessions.size() == 1);
+            EXPECT(!sessions.empty() && sessions[0].sessionId == "session-anchor-2");
+            CASES_END();
+        }
+
         // 125. Project closure check names every blocking owner record
         {
             CASES_BEGIN("125. Project closure check names every blocking owner record");
@@ -12094,6 +12322,93 @@ fs::remove(bigManaged);
             try { store.CompleteOperationalLog("log-a-retry", 2); }
             catch (std::exception const&) { refused = true; }
             EXPECT(refused);
+            CASES_END();
+        }
+
+        // 145. A settled retirement is the permanent record for that identity. The
+        // path tombstone alone would admit re-registration once bytes exist again,
+        // and the new row would then be permanently ineligible for reclamation.
+        {
+            CASES_BEGIN("145. A retired log identity cannot be re-registered and shadowed");
+            mayasaba::Storage store(folder / "oplog-identity-reuse.db");
+            store.BindProject("proj-reuse", "Reuse", "C:/Projects/reuse");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-reuse";
+            fs::create_directories(logsDir);
+            auto const logPath = logsDir / "run.log";
+            auto const logPathUtf8 = WideToUtf8(logPath.wstring());
+
+            writeLogFile(logPath, "first");
+            store.RegisterOperationalLog("log-reuse", "proj-reuse", logPathUtf8,
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            store.CompleteOperationalLog("log-reuse", 5);
+            store.BackdateOperationalLogCompletionForTesting("log-reuse", 31);
+            EXPECT(store.ReclaimEligibleCleanup().removed >= 1);
+            EXPECT(!fs::exists(logPath));
+            EXPECT(store.OperationalLogs().empty());
+
+            // New bytes at the same path do not revive the retired identity.
+            writeLogFile(logPath, "second");
+            bool refused = false;
+            try
+            {
+                store.RegisterOperationalLog("log-reuse", "proj-reuse", logPathUtf8,
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+            }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
+            EXPECT(store.OperationalLogs().empty());
+            // The retirement record is preserved rather than rewritten by the attempt.
+            auto const manifest = store.OperationalLogRetirementManifest();
+            EXPECT(manifest.size() == 1);
+            EXPECT(manifest[0].logId == "log-reuse");
+            EXPECT(manifest[0].state == "DELETED");
+
+            // A fresh identity at the same path is still admitted...
+            store.RegisterOperationalLog("log-reuse-2", "proj-reuse", logPathUtf8,
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            EXPECT(store.OperationalLogs().size() == 1);
+            // ...and is reclaimable after its own window, so the admission is not a leak.
+            store.CompleteOperationalLog("log-reuse-2", 6);
+            store.BackdateOperationalLogCompletionForTesting("log-reuse-2", 31);
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 1);
+            EXPECT(store.ReclaimEligibleCleanup().removed >= 1);
+            EXPECT(!fs::exists(logPath));
+            CASES_END();
+        }
+
+        // 146. The completion record starts the 30-day window, so a repeated
+        // completion must not rewrite it: that would let a retrying owner retain a
+        // log forever, and would rewrite the authoritative clock of the window.
+        {
+            CASES_BEGIN("146. A repeated completion does not restart the retention clock");
+            mayasaba::Storage store(folder / "oplog-clock.db");
+            store.BindProject("proj-clock", "Clock", "C:/Projects/clock");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-clock";
+            fs::create_directories(logsDir);
+            auto const logPath = logsDir / "clock.log";
+            writeLogFile(logPath, "clock bytes");
+            store.RegisterOperationalLog("log-clock", "proj-clock", WideToUtf8(logPath.wstring()),
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+
+            store.CompleteOperationalLog("log-clock", 11);
+            store.BackdateOperationalLogCompletionForTesting("log-clock", 20);
+            auto const firstCompletion = store.OperationalLogs()[0].completedAt;
+            EXPECT(!firstCompletion.empty());
+
+            // An identical repeat is a no-op: the clock is not moved.
+            store.CompleteOperationalLog("log-clock", 11);
+            EXPECT(store.OperationalLogs()[0].completedAt == firstCompletion);
+
+            // A conflicting repeat is refused, and still does not move it.
+            bool refused = false;
+            try { store.CompleteOperationalLog("log-clock", 12); }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
+            EXPECT(store.OperationalLogs()[0].completedAt == firstCompletion);
+
+            // The original window is what governs eligibility.
+            store.BackdateOperationalLogCompletionForTesting("log-clock", 31);
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 1);
             CASES_END();
         }
         }

@@ -263,32 +263,47 @@ $externalPrereqs = New-Object System.Collections.Generic.List[string]
 try {
     # [1/6] Build baseline (if absent) and upgrade (1.0.1.0) MSIs via build_msi.ps1 + ICE validate + SHA-256 binding
     Write-Host "`n[1/6] Building & ICE-validating baseline (1.0.0.0) and upgrade (1.0.1.0) MSIs..."
+    $baselineNote = "baseline 1.0.0.0"
     if (-not (Test-Path $BaselineMsiPath)) {
         $baseDir = Split-Path -Parent $BaselineMsiPath
         $baseName = Split-Path -Leaf $BaselineMsiPath
         & $buildScript -ProductVersion "1.0.0.0" -PayloadDir $PayloadDir -OutputDir $baseDir -MsiFileName $baseName -WixExe $WixExe
+        $baselineNote += " built"
     } else {
         Write-Host "  Using existing baseline MSI: $BaselineMsiPath"
+        $baselineNote += " reused"
         if (Test-Path $WixExe) {
             & $WixExe msi validate $BaselineMsiPath
             if ($LASTEXITCODE -ne 0) { throw "Baseline wix msi validate failed ($LASTEXITCODE)" }
+            $baselineNote += ", ICE validated"
+        } else {
+            $baselineNote += ", ICE NOT RUN (wix.exe absent)"
         }
     }
     $BaselineMsiPath = (Resolve-Path $BaselineMsiPath).Path
 
+    $upgradeNote = "upgrade 1.0.1.0"
     if ([string]::IsNullOrWhiteSpace($UpgradeMsiPath)) {
         $upgradeOutDir = Join-Path $stageRoot "upgrade-out"
         & $buildScript -ProductVersion "1.0.1.0" -PayloadDir $PayloadDir -OutputDir $upgradeOutDir -MsiFileName "Mayasaba-x64-1.0.1.0.msi" -WixExe $WixExe
         $UpgradeMsiPath = Join-Path $upgradeOutDir "Mayasaba-x64-1.0.1.0.msi"
+        $upgradeNote += " built"
     } else {
+        $upgradeNote += " supplied"
         if (Test-Path $WixExe) {
             & $WixExe msi validate $UpgradeMsiPath
             if ($LASTEXITCODE -ne 0) { throw "Upgrade wix msi validate failed ($LASTEXITCODE)" }
+            $upgradeNote += ", ICE validated"
+        } else {
+            $upgradeNote += ", ICE NOT RUN (wix.exe absent)"
         }
     }
     $UpgradeMsiPath = (Resolve-Path $UpgradeMsiPath).Path
 
-    # Verify SHA-256 sidecar & tampered-digest rejection (C06 D10)
+    # Verify each MSI's SHA-256 against its .sha256 sidecar and reject an all-zero hash.
+    # No tampered-digest case is implemented here: nothing writes a tampered sidecar and
+    # no refusal is observed, so this is a binding check, not a rejection test. A real
+    # rejection test must do both.
     foreach ($msiFile in @($BaselineMsiPath, $UpgradeMsiPath)) {
         $actualHash = (Get-FileHash -Path $msiFile -Algorithm SHA256).Hash
         $shaFile = "$msiFile.sha256"
@@ -297,11 +312,11 @@ try {
         if ($actualHash -ne $recordedHash) {
             throw "SHA-256 mismatch for $msiFile ($actualHash != $recordedHash)"
         }
-        $tamperedExpected = "0" * 64
-        if ($actualHash -eq $tamperedExpected) { throw "Unexpected zero hash" }
-        Write-Host "  PASS: $(Split-Path -Leaf $msiFile) ICE valid + SHA-256 verified ($actualHash)"
+        $allZeroHash = "0" * 64
+        if ($actualHash -eq $allZeroHash) { throw "Unexpected all-zero SHA-256 for $msiFile" }
+        Write-Host "  PASS: $(Split-Path -Leaf $msiFile) SHA-256 sidecar verified ($actualHash)"
     }
-    $verifiedChecks.Add("Built and ICE-validated 1.0.0.0 and 1.0.1.0 MSIs (exit 0, 0 ICE errors) with SHA-256 binding verification")
+    $verifiedChecks.Add("MSI pair prepared ($baselineNote; $upgradeNote) with SHA-256 sidecar binding verified")
 
     # [2/6] Authenticode / WinVerifyTrust Signed-Update Gate Verification
     Write-Host "`n[2/6] Verifying Authenticode / WinVerifyTrust signed-update enforcement..."
@@ -617,6 +632,10 @@ finally {
     $prodWalAfter = Get-OptionalFileHash $prodWal
     $prodShmAfter = Get-OptionalFileHash $prodShm
     Write-Host "`nProd DB After    : $prodDbAfter"
+    # $stageRoot holds every raw msiexec/WiX log from this run, including the live-install
+    # logs when -ExecuteLiveInstall was used. Deleting it here means a PASS printed above
+    # cannot be re-checked afterwards: copy the logs out before the run ends if they are
+    # evidence that must be retained.
     Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
     if ($prodDbBefore -ne $prodDbAfter -or $prodWalBefore -ne $prodWalAfter -or $prodShmBefore -ne $prodShmAfter) {
         throw "CRITICAL: Production database files changed! db=($prodDbBefore->$prodDbAfter) wal=($prodWalBefore->$prodWalAfter) shm=($prodShmBefore->$prodShmAfter)"

@@ -34,6 +34,18 @@ namespace
         }
     }
 
+    // For assertions about a returned reason: a bare `find() == npos` failure
+    // would not say what the product actually returned, and the reason is the
+    // evidence the assertion exists to check.
+    void RequireText(std::string const& actual, char const* needle, char const* msg)
+    {
+        if (actual.find(needle) == std::string::npos)
+        {
+            std::cerr << "FAIL: " << msg << " (actual: \"" << actual << "\")\n";
+            std::exit(1);
+        }
+    }
+
     std::wstring ExeDirectory()
     {
         wchar_t buf[MAX_PATH]{};
@@ -188,21 +200,37 @@ try
         gateway::Cli::Hermes, detH.pinned->canonicalPath, detH.pinned->sha256,
         projDir.wstring(), projDir.wstring());
     Require(okAdm.admitted, "Same canonical root must be admitted");
+    // CliAdapters.h states the contract: admission runs before any process
+    // exists, so it can validate the requested mechanism but never claim an
+    // applied or effective confinement proof.
+    Require(!okAdm.confinementProof.has_value(),
+        "Admission must not claim a confinement proof it cannot observe");
+    Require(okAdm.observedCapabilities.find("ChatReadOnly") != std::string::npos,
+        "Admission reports the validated operation profile");
 
     auto subAdm = adapters::VerifySessionAdmissionAndConfinement(
         gateway::Cli::KiloCode, detK.pinned->canonicalPath, detK.pinned->sha256,
         projDir.wstring(), (projDir / L"sub").wstring());
     Require(!subAdm.admitted, "Non-existent execution subdir fails closed");
+    // The exact cause matters: a refusal for any other reason would also make
+    // `!admitted` true, so the bare boolean cannot discriminate this case.
+    RequireText(subAdm.reasonEn, "Directory does not exist or cannot be opened",
+        "A missing execution directory is refused as missing, not as a boundary escape");
 
     auto escAdm = adapters::VerifySessionAdmissionAndConfinement(
         gateway::Cli::ClaudeCode, detC.pinned->canonicalPath, detC.pinned->sha256,
         projDir.wstring(), escapeDir.wstring());
     Require(!escAdm.admitted, "Execution outside bound project root must be refused");
+    RequireText(escAdm.reasonEn, "Execution directory escapes the authorized project root boundary",
+        "An execution directory outside the bound root is refused as a boundary escape");
 
     auto shaMismatch = adapters::VerifySessionAdmissionAndConfinement(
         gateway::Cli::Hermes, detH.pinned->canonicalPath, std::string(64, '0'),
         projDir.wstring(), projDir.wstring());
     Require(!shaMismatch.admitted, "SHA-256 mismatch must be refused");
+    Require(shaMismatch.reasonEn ==
+            "The CLI executable changed on disk since its pin; re-probe before starting sessions.",
+        "A SHA-256 mismatch is refused as a changed executable, not as a directory problem");
 
     std::cout << "  T-1 Session admission, SHA lock, and directory confinement ... PASS\n";
 
@@ -329,11 +357,13 @@ try
         {
             Require(s.state == "STARTING",
                 "Admission alone must record STARTING; IDLE requires an observed launch and handshake");
-            Require(!s.lastError.empty(),
-                "An admitted-not-launched session must carry its English reason");
+            Require(s.lastError == gateway::kAdmittedNotLaunchedReason,
+                "An admitted-not-launched session carries the registered English reason, not any non-empty text");
         }
         Require(startOut.summaryEn.find("IDLE") == std::string::npos,
             "The Start summary must not report IDLE sessions that were never launched");
+        Require(startOut.summaryEn.find("STARTING") != std::string::npos,
+            "The Start summary must report the admitted-not-launched state it recorded");
     }
 
     // Turn 0 (Writer: hermes)
@@ -382,13 +412,18 @@ try
     // Turn 1 (Writer: kilo-code)
     Contribution c1 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000102", "Second prompt checking writer rotation.");
     auto t1 = orch.ExecuteTurn(projectId, c1, detections);
-    Require(t1.completed && t1.turn.turnOrdinal == 1 && t1.turn.writerCli == "kilo-code" && t1.reply->writerCli == "kilo-code",
+    // Check reply presence before dereferencing it: `completed` is the outcome
+    // under test, so a broken turn must report a clear failure rather than
+    // crash on a null optional and hide which assertion was reached.
+    Require(t1.completed && t1.reply.has_value() && t1.turn.turnOrdinal == 1 &&
+            t1.turn.writerCli == "kilo-code" && t1.reply->writerCli == "kilo-code",
         "Turn 1 rotating writer must be kilo-code");
 
     // Turn 2 (Writer: claude-code)
     Contribution c2 = PersistUserMessage(store, projectId, "00000000-0000-4000-8000-000000000103", "Third prompt checking third writer slot.");
     auto t2 = orch.ExecuteTurn(projectId, c2, detections);
-    Require(t2.completed && t2.turn.turnOrdinal == 2 && t2.turn.writerCli == "claude-code" && t2.reply->writerCli == "claude-code",
+    Require(t2.completed && t2.reply.has_value() && t2.turn.turnOrdinal == 2 &&
+            t2.turn.writerCli == "claude-code" && t2.reply->writerCli == "claude-code",
         "Turn 2 rotating writer must be claude-code");
     Require(store.LoadConsolidatedReplies(projectId).size() == 3, "Exactly 3 durable consolidated replies stored");
 
@@ -585,8 +620,38 @@ try
     std::thread worker([&]() {
         hangOut = orch.ExecuteTurn(projectId, c5, detections);
     });
-    // Wait briefly until child process registers in activeProcesses_
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // Bounded poll for the hanging invocation to actually be running, instead
+    // of a fixed sleep that turns scheduling jitter into a product failure:
+    // mock_cli writes its invocation trace line before it hangs, so an observed
+    // TRIGGER_HANG line proves the child was launched. Stop measures the tree it
+    // can see, so issuing it before the launch would test the harness, not the
+    // cancellation.
+    bool hangInvocationObserved = false;
+    {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            std::ifstream tf(traceLog);
+            std::string line;
+            while (std::getline(tf, line))
+            {
+                if (line.find("TRIGGER_HANG") != std::string::npos)
+                {
+                    hangInvocationObserved = true;
+                    break;
+                }
+            }
+            if (hangInvocationObserved) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+    if (!hangInvocationObserved)
+    {
+        // Join before reporting: a joinable std::thread destructor terminates.
+        orch.ExplicitStop(projectId);
+        worker.join();
+        Require(false, "The hanging CLI invocation must be observed before Stop is issued");
+    }
     auto const stopStart = std::chrono::steady_clock::now();
     auto stopOut = orch.ExplicitStop(projectId);
     worker.join();
@@ -686,15 +751,33 @@ try
             "A fresh Start(A) must be admitted after Stop and reconciliation");
 
         // A refused Start records no launched session: the admitted CLIs stay
-        // STARTING, the refused one is FAILED, and none is IDLE.
+        // STARTING, the refused one is FAILED, and none is IDLE. Asserting only
+        // "not IDLE" would also pass for STOPPED, UNKNOWN or PAUSED, so it could
+        // not tell the documented projection from a broken one.
         auto refusedDets = detections;
         refusedDets[static_cast<std::size_t>(gateway::Cli::ClaudeCode)].reset();
         auto const refused = orchRestarted.ExplicitStart(projA, refusedDets);
         Require(!refused.ok, "Start must refuse when one CLI detection is unavailable");
+        Require(!orchRestarted.IsProjectStarted(projA),
+            "A refused Start must leave no Start permission behind");
+        Require(refused.sessions.size() == 3, "A refused Start still records one row per CLI");
         for (auto const& s : refused.sessions)
         {
-            Require(s.state != "IDLE", "A refused Start must not record any IDLE session");
+            if (s.cliKey == gateway::CliKey(gateway::Cli::ClaudeCode))
+            {
+                Require(s.state == "FAILED",
+                    "The CLI with no completed detection is recorded FAILED");
+                RequireText(s.lastError, "detection has not completed",
+                    "The refused CLI records the precise cause");
+            }
+            else
+            {
+                Require(s.state == "STARTING",
+                    "A CLI admitted by the refused Start stays STARTING; only an observed launch is IDLE");
+            }
         }
+        RequireText(refused.failureReasonEn, "Claude Code CLI",
+            "The Start refusal names the blocking CLI");
     }
     std::cout << "  T-9 Project-scoped Start permission across A -> B -> A ... PASS\n";
 
@@ -844,9 +927,31 @@ try
     }
 
     std::array<std::optional<gateway::Detection>, gateway::kCliCount> liveDets = { liveH, liveK, liveC };
-    auto liveStart = orchRestarted.ExplicitStart(projectId, liveDets);
-    Require(!liveStart.ok, "Live Start must refuse when Claude is unpinned D-11 tie or any CLI is unauthenticated/unselected");
-    std::cout << "  T-7 Live machine CLI D-11 admission gate ... PASS (" << liveStart.failureReasonEn << ")\n";
+    // The admission contract is conditional on what was observed, not on what
+    // this machine happens to have installed: Start succeeds exactly when all
+    // three CLIs are pinned, selected and READY, and refuses naming a blocker
+    // otherwise. Asserting !ok unconditionally would encode this machine's
+    // current CLI state as a product requirement and fail on a fully equipped one.
+    auto const liveAdmissible = [](std::optional<gateway::Detection> const& det)
+    {
+        return det.has_value() && det->pinned.has_value() && !det->requiresSelection &&
+            det->readiness == gateway::Readiness::Ready;
+    };
+    bool const allLiveAdmissible = liveAdmissible(liveDets[0]) && liveAdmissible(liveDets[1]) &&
+        liveAdmissible(liveDets[2]);
+    auto const liveStart = orchRestarted.ExplicitStart(projectId, liveDets);
+    if (allLiveAdmissible)
+    {
+        Require(liveStart.ok, "Start must succeed when all three live CLIs are pinned, selected and READY");
+        orchRestarted.ExplicitStop(projectId);
+    }
+    else
+    {
+        Require(!liveStart.ok, "Start must refuse when any live CLI is not pinned, selected and READY");
+        Require(!liveStart.failureReasonEn.empty(), "A refused Start names its blocker");
+    }
+    std::cout << "  T-7 Live machine CLI D-11 admission gate ... PASS ("
+              << (liveStart.ok ? liveStart.summaryEn : liveStart.failureReasonEn) << ")\n";
 
     if (requireLiveAllThree)
     {
@@ -913,6 +1018,112 @@ try
                   << oLive.reply->writerCli << ", ordinal=" << oLive.turn.turnOrdinal
                   << ", reply=\"" << oLive.reply->body << "\")\n";
     }
+
+    // ------------------------------------------------------------------
+    // T-10: an UNKNOWN session outcome is reconciled, never re-admitted
+    // ------------------------------------------------------------------
+    {
+        // The unresolved vocabulary is exact: UNKNOWN/PAUSING/STOPPING block
+        // re-admission, while a known terminal state and the admitted-not-launched
+        // STARTING do not. FAILED is a known outcome and is retryable.
+        Require(gateway::IsSessionOutcomeUnresolved(gateway::kSessionStateUnknown) &&
+                gateway::IsSessionOutcomeUnresolved("PAUSING") &&
+                gateway::IsSessionOutcomeUnresolved("STOPPING") &&
+                !gateway::IsSessionOutcomeUnresolved(gateway::kSessionStateFailed) &&
+                !gateway::IsSessionOutcomeUnresolved(gateway::kSessionStateStopped) &&
+                !gateway::IsSessionOutcomeUnresolved(gateway::kSessionStateStarting),
+            "Only UNKNOWN/PAUSING/STOPPING are unresolved session outcomes");
+
+        fs::path const unknownDir = root / L"unknown_probe";
+        fs::create_directories(unknownDir);
+        // A separate store keeps this case independent of every earlier project's rows.
+        Storage unknownStore(root / L"store_unknown.db");
+        std::string const unknownProj = unknownStore.BindProject(
+            "00000000-0000-4000-8000-000000000301", "unknown_probe", Utf8(unknownDir.wstring()));
+        Require(!unknownProj.empty(), "UNKNOWN probe project must bind");
+
+        orchestrator::TurnOrchestrator unknownOrch(unknownStore);
+        Require(unknownOrch.EvaluateSwitchObservation(unknownProj) == SwitchObservation::NoAdmittedSessions,
+            "A project with no admitted session needs no isolation proof to switch");
+        auto const firstStart = unknownOrch.ExplicitStart(unknownProj, detections);
+        Require(firstStart.ok, "UNKNOWN probe Start must admit the three sessions");
+        Require(unknownOrch.EvaluateSwitchObservation(unknownProj) == SwitchObservation::Unknown,
+            "Admitted-not-launched sessions cannot prove isolation, so the switch observation is Unknown");
+
+        // A crash while a session operation was active leaves UNKNOWN after
+        // launch reconciliation (Storage::ReconcileSessionsOnLaunch).
+        auto rows = unknownStore.LoadAgentSessions(unknownProj);
+        Require(rows.size() == 3, "Start records exactly three durable session rows");
+        for (auto& r : rows)
+        {
+            r.state = "BUSY";
+            unknownStore.UpsertAgentSession(r);
+        }
+        orchestrator::TurnOrchestrator restarted(unknownStore);
+        Require(restarted.ReconcileOnLaunch() == std::size_t{ 3 }, "Launch reconciliation settles three active rows");
+        rows = unknownStore.LoadAgentSessions(unknownProj);
+        for (auto const& r : rows)
+        {
+            Require(r.state == "UNKNOWN",
+                "An active session operation across a restart is UNKNOWN, never FAILED or IDLE");
+        }
+
+        // The proof that resolves UNKNOWN (observed effect cessation recorded by
+        // the owning reconciliation, or Handoff #9) is not available in this
+        // slice, so Start must refuse and must preserve the record. Overwriting
+        // it with STARTING would erase the only record of the uncertainty.
+        auto const refused = restarted.ExplicitStart(unknownProj, detections);
+        Require(!refused.ok, "Start must refuse while a prior session outcome is UNKNOWN");
+        RequireText(refused.failureReasonEn, "unresolved", "The refusal names the unresolved outcome");
+        for (auto const& r : unknownStore.LoadAgentSessions(unknownProj))
+        {
+            Require(r.state == "UNKNOWN", "A refused Start must not overwrite the UNKNOWN record");
+        }
+        Require(!restarted.IsProjectStarted(unknownProj), "A refused Start grants no Start permission");
+        Require(restarted.EvaluateSwitchObservation(unknownProj) == SwitchObservation::Unknown,
+            "UNKNOWN sessions block a project switch until reconciled");
+
+        // A settled terminal record is retryable: a reconciliation that established
+        // the outcome records STOPPED, and Start then proceeds. A restart is not
+        // that reconciliation, but a recorded settled state is what Start consumes.
+        for (auto& r : rows)
+        {
+            r.state = "STOPPED";
+            r.stopHold = true;
+            unknownStore.UpsertAgentSession(r);
+        }
+        auto const retry = restarted.ExplicitStart(unknownProj, detections);
+        Require(retry.ok && restarted.IsProjectStarted(unknownProj),
+            "Start is admitted from a settled STOPPED record");
+
+        // A started project whose rows are all IDLE and whose workspace root is
+        // the bound root proves isolation and supervision, so the switch may
+        // proceed. A stop hold or a single UNKNOWN row takes that proof away.
+        for (auto& r : unknownStore.LoadAgentSessions(unknownProj))
+        {
+            r.state = "IDLE";
+            r.stopHold = false;
+            unknownStore.UpsertAgentSession(r);
+        }
+        Require(restarted.EvaluateSwitchObservation(unknownProj) == SwitchObservation::IsolatedAndSupervised,
+            "All sessions IDLE under this run's Start permission is a supervised, isolated switch");
+        {
+            auto held = unknownStore.LoadAgentSessions(unknownProj);
+            held[0].stopHold = true;
+            unknownStore.UpsertAgentSession(held[0]);
+        }
+        Require(restarted.EvaluateSwitchObservation(unknownProj) == SwitchObservation::Unknown,
+            "A stop hold removes the switch proof");
+        {
+            auto held = unknownStore.LoadAgentSessions(unknownProj);
+            held[1].state = "UNKNOWN";
+            unknownStore.UpsertAgentSession(held[1]);
+        }
+        Require(restarted.EvaluateSwitchObservation(unknownProj) == SwitchObservation::Unknown,
+            "One UNKNOWN row is enough to refuse the switch");
+        restarted.ExplicitStop(unknownProj);
+    }
+    std::cout << "  T-10 UNKNOWN session outcome is preserved and never re-admitted ... PASS\n";
 
     std::cout << "\nALL TURN ORCHESTRATION CHECKS PASSED.\n";
     return 0;

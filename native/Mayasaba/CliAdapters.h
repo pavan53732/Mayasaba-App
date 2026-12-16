@@ -11,6 +11,8 @@
 #include "PolicyEngine.h"
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -53,12 +55,72 @@ namespace mayasaba::adapters
         std::function<void(std::shared_ptr<kernel::Process> const&)> onProcessLaunched;
     };
 
+    // Bounds on native web-tool event capture. A CLI's output is already bounded
+    // by maxCaptureBytes; these bound what is retained from it, so one long
+    // research turn cannot turn into unbounded memory or a huge inherited record.
+    constexpr std::size_t kMaxNativeWebToolEvents = 16;
+    constexpr std::size_t kMaxNativeWebToolUrlBytes = 2048;
+    constexpr std::size_t kMaxNativeWebToolQueryBytes = 1024;
+    constexpr std::size_t kMaxNativeWebToolResultIdBytes = 200;
+
+    // One native web-tool event the adapter observed in a CLI's own
+    // machine-readable output record.
+    //
+    // This is a controller observation of the CLI's protocol record, never the
+    // model's prose about what it did: a sentence claiming a fetch produces no
+    // event. A SEARCH event is a result snippet and carries no content digest,
+    // because a snippet is not the page. A FETCH event names the URL a native
+    // extract/fetch tool actually retrieved and the SHA-256 of the content bytes
+    // observed in that tool result; `contentBytes` says how many bytes were
+    // hashed so a digest of truncated content is not mistaken for a digest of a
+    // whole page. `nativeToolResultId` is the CLI's own result identity, so an
+    // event stays traceable to the record it came from.
+    enum class NativeWebToolEventKind
+    {
+        SearchSnippet = 0,
+        FetchedPage
+    };
+
+    struct NativeWebToolEvent
+    {
+        NativeWebToolEventKind kind{ NativeWebToolEventKind::SearchSnippet };
+        std::string url;
+        std::string query;             // search query, when the tool reported one
+        std::string contentSha256;      // lowercase hex of observed fetched bytes; empty for a snippet
+        std::size_t contentBytes{ 0 };  // bytes hashed for contentSha256
+        std::string nativeToolResultId;
+        std::string observedAtUtc;     // the CLI record's own timestamp, ISO-8601 UTC, or empty
+    };
+
+    // What one CLI's invoked output protocol can expose about native web tools.
+    //
+    // A statement about the protocol, not a probe of the CLI's configured
+    // backend: a protocol that can expose the event may still produce none in a
+    // turn where no web tool ran. `reasonEn` always says which case applies.
+    struct NativeWebToolObservation
+    {
+        bool searchEventsExposed{ false };
+        bool fetchEventsExposed{ false };
+        // Web-tool records that produced no event: the retention bound was
+        // reached, the payload was unreadable (e.g. truncated by the CLI's own
+        // output cap) or a digest could not be computed. Reported rather than
+        // silently dropped.
+        std::size_t eventsDroppedAtBound{ 0 };
+        std::size_t resultsUnreadable{ 0 };
+        std::string reasonEn;
+    };
+
     struct InvocationOutcome
     {
         bool ok{ false };
         bool cancelled{ false };
         bool timedOut{ false };
         std::string responseText;
+        // Native web-tool events observed in this invocation's own output
+        // stream, bounded by kMaxNativeWebToolEvents, and what the invoked
+        // protocol can expose. An empty list verifies nothing.
+        std::vector<NativeWebToolEvent> webToolEvents;
+        NativeWebToolObservation nativeWebTools;
         std::string observedSessionRef;
         std::string errorMessage;     // English diagnostic, free of credentials
         std::uint32_t exitCode{ 0 };
@@ -116,8 +178,16 @@ namespace mayasaba::adapters
         std::string& errorOut,
         OperationProfile profile = OperationProfile::ChatReadOnly);
 
+    // What this CLI's invoked output protocol can expose about native web
+    // tools, and the precise reason when it exposes none. It is the single
+    // source of that statement: ParseCliOutput attaches the same observation to
+    // every outcome, and the research engine reads it rather than restating the
+    // protocol in a second place.
+    NativeWebToolObservation ObserveNativeWebToolProtocol(gateway::Cli cli);
+
     // Parses one CLI's native JSON / JSONL stdout + stderr into structured text,
-    // session ID, and exact failure diagnostics. Pure helper for unit testing.
+    // session ID, exact failure diagnostics, and any bounded native web-tool
+    // events the protocol exposes. Pure helper for unit testing.
     InvocationOutcome ParseCliOutput(
         gateway::Cli cli,
         std::string const& stdoutBytes,

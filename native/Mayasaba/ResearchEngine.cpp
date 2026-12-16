@@ -1,6 +1,7 @@
 #include "ResearchEngine.h"
 
 #include "CanonicalJson.h"
+#include "CliAdapters.h"
 #include "McfDispatcher.h"
 #include "ValidationRepairEngine.h"
 
@@ -203,11 +204,19 @@ namespace mayasaba::research
                 for (auto const& event : events)
                 {
                     if (event.kind != ResearchToolEventKind::FetchedPage) continue;
+                    // An observation belongs to the CLI that made it. Another
+                    // CLI fetching the same URL is not evidence for this
+                    // finding, and cross-agent agreement is never verification.
+                    if (event.cliKey != finding.producingCli) continue;
                     if (event.url.empty() || event.url != source.pathOrUrl) continue;
                     // Fetched content without a digest identity is not evidence
                     // of which bytes were retrieved.
                     if (!IsLowercaseSha256(event.contentSha256)) continue;
-                    if (!source.sha256.empty() && source.sha256 != event.contentSha256) continue;
+                    // Agreement requires both digests. A citation that recorded
+                    // none cannot be checked against the observed bytes, so it
+                    // fails closed rather than verifying on the URL alone.
+                    if (!IsLowercaseSha256(source.sha256) ||
+                        source.sha256 != event.contentSha256) continue;
                     source.verified = true;
                     ++verified;
                     break;
@@ -220,21 +229,35 @@ namespace mayasaba::research
     ResearchNativeWebToolObservation ObserveNativeWebToolProtocol()
     {
         ResearchNativeWebToolObservation observation;
-        // The adapter protocol is the only place a native tool event could be
-        // observed. InvocationOutcome (CliAdapters.h) reports response text, a
-        // session reference, exit code, confinement fields and process
-        // metrics; it carries no search/fetch event, native tool-result
-        // identifier or fetched-content digest. Until it does, a snippet cannot
-        // be distinguished from a page by the controller and no fetch can be
-        // observed.
-        observation.searchEventsExposed = false;
-        observation.fetchEventsExposed = false;
-        observation.reasonEn =
-            "The adapter invocation outcome exposes response text, a session reference, exit code, "
-            "confinement fields and process metrics only; it reports no native web-search or "
-            "web-fetch event, no native tool-result identifier and no fetched-content digest. "
-            "Search snippets therefore cannot be distinguished from fetched page content by the "
-            "controller, no fetch can be controller-observed, and no citation can earn VERIFIED.";
+        // The adapter is the only place a native tool event can be observed, so
+        // its per-CLI statement is the source of this one. Nothing is restated
+        // here that could drift from what ParseCliOutput actually reads.
+        bool allExposeSearch = true;
+        bool allExposeFetch = true;
+        for (std::size_t i = 0; i < kResearchCliKeys.size(); ++i)
+        {
+            auto const cli = static_cast<gateway::Cli>(i);
+            adapters::NativeWebToolObservation const adapter =
+                adapters::ObserveNativeWebToolProtocol(cli);
+            auto& entry = observation.clis[i];
+            entry.cliKey = kResearchCliKeys[i];
+            entry.searchEventsExposed = adapter.searchEventsExposed;
+            entry.fetchEventsExposed = adapter.fetchEventsExposed;
+            entry.reasonEn = adapter.reasonEn;
+            allExposeSearch = allExposeSearch && adapter.searchEventsExposed;
+            allExposeFetch = allExposeFetch && adapter.fetchEventsExposed;
+        }
+        // All three are required for a three-agent research result, so a partial
+        // exposure is reported per CLI and never rounded up here.
+        observation.searchEventsExposed = allExposeSearch;
+        observation.fetchEventsExposed = allExposeFetch;
+        observation.reasonEn = "Native web-tool event exposure is reported per CLI. ";
+        for (auto const& entry : observation.clis)
+            observation.reasonEn += entry.cliKey + ": " + entry.reasonEn + " ";
+        observation.reasonEn +=
+            "The aggregate flags are true only when all three CLIs expose the event, because "
+            "research requires all three. A citation is verified only by a controller-observed "
+            "fetch of the CLI that produced its finding.";
         return observation;
     }
 
@@ -363,8 +386,10 @@ namespace mayasaba::research
                                       std::to_string(kMaxAccessedAtBytes) + " bytes.");
                     citation.accessedAtUtc = fields[4];
                 }
-                // No fetch was observed by this slice, so no citation is
-                // verified. A reported hash is attribution only.
+                // This parser sees no fetch observation, so no citation is
+                // verified here. A reported hash is attribution only;
+                // ConductResearch may set verified from a controller-observed
+                // fetched page of the same CLI.
                 citation.verified = false;
                 parsedSources.push_back(std::move(citation));
                 continue;
@@ -634,6 +659,7 @@ namespace mayasaba::research
             recorded.delivered = delivery.delivered;
             recorded.duplicate = delivery.duplicate;
             recorded.deadLettered = delivery.deadLettered;
+            recorded.observedToolEvents = dispatched.observedToolEvents.size();
             recorded.dispositionEn = delivery.delivered
                 ? "delivered"
                 : (delivery.duplicate
@@ -711,9 +737,16 @@ namespace mayasaba::research
             finding.createdAtUtc = UtcTimestampNow();
             finding.updatedAtUtc = finding.createdAtUtc;
             // Only a controller-observed fetched page can verify a citation; a
-            // CLI's own prose about searching or fetching cannot.
+            // CLI's own prose about searching or fetching cannot. The events
+            // considered are this CLI's: its own dispatch record plus any
+            // controller-supplied observation attributed to the same CLI.
+            std::vector<ResearchToolEvent> observedEvents;
+            for (auto const& event : request.observedToolEvents)
+                if (event.cliKey == cliKey) observedEvents.push_back(event);
+            for (auto const& event : dispatched.observedToolEvents)
+                observedEvents.push_back(event);
             std::size_t const verified =
-                ApplyObservedToolEvents(finding, request.observedToolEvents);
+                ApplyObservedToolEvents(finding, observedEvents);
             outcome.verifiedSources += verified;
             finding.verificationState =
                 (!finding.sources.empty() && verified == finding.sources.size())

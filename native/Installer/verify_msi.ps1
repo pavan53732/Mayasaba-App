@@ -8,8 +8,11 @@
     rejection, clean administrative extraction (msiexec /a), and standalone WinUI launch of
     Mayasaba.exe from the extracted directory with an isolated MAYASABA_STORE_PATH.
 
-    Never installs into Program Files, never modifies host HKLM registry, and never touches
-    %LOCALAPPDATA%\Mayasaba\mayasaba.db.
+    The negative msiexec /i step is lifecycle-class, not inherently non-destructive: it is
+    expected to be refused before InstallInitialize by the product's own LaunchConditions,
+    so a broken condition would install the product on this host. The script itself writes
+    no registry value, and it hashes %LOCALAPPDATA%\Mayasaba\mayasaba.db before and after to
+    prove the run did not touch it.
 #>
 [CmdletBinding()]
 param(
@@ -53,9 +56,9 @@ if (Test-Path $WixExe) {
     if ($LASTEXITCODE -ne 0) {
         throw "wix msi validate failed with exit code $LASTEXITCODE"
     }
-    Write-Host "  PASS: wix msi validate exited 0 (0 ICE errors)"
+    Write-Host "  PASS: wix msi validate exited 0 (no ICE errors; warnings, if any, are printed above)"
 } else {
-    Write-Warning "wix.exe not found at $WixExe; skipping ICE validation."
+    Write-Warning "wix.exe not found at $WixExe; skipping ICE validation. V1 is NOT_RUN for this run, not passed."
 }
 
 # 2. Inspect MSI database tables via WindowsInstaller.Installer COM
@@ -361,10 +364,13 @@ try {
 finally {
     $prodHashAfter = if (Test-Path $prodDb) { (Get-FileHash $prodDb -Algorithm SHA256).Hash } else { "ABSENT" }
     Write-Host "`nProd DB After  : $prodHashAfter"
+    # $stageRoot holds every raw msiexec/WiX log this run produced. Deleting it here means
+    # a PASS printed above cannot be re-checked afterwards: copy the logs out before the
+    # run ends if they are evidence that must be retained.
     Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
     if ($prodHashBefore -ne $prodHashAfter) {
         throw "CRITICAL: Production database SHA-256 changed ($prodHashBefore -> $prodHashAfter)!"
     }
 }
 
-Write-Host "`nALL NON-DESTRUCTIVE MSI VERIFICATION CHECKS PASSED."
+Write-Host "`nALL MSI VERIFICATION CHECKS PASSED (negative msiexec /i refusal, msiexec /a extraction, isolated launch)."

@@ -276,7 +276,13 @@ def run_suite(ctx):
         idle_count = conn.execute("SELECT COUNT(*) FROM agent_sessions WHERE project_id = ? AND state = 'IDLE';", (BETA_PROJECT_ID,)).fetchone()[0]
         reply_count = conn.execute("SELECT COUNT(*) FROM consolidated_chat_replies WHERE project_id = ?;", (BETA_PROJECT_ID,)).fetchone()[0]
         conn.close()
-        assert idle_count != 3 or reply_count == 0
+        # C08: IDLE is recorded only after an observed native reply, never by
+        # admission alone (TurnOrchestrator.cpp records IDLE at the reply, and
+        # Start records STARTING). Start was refused here and no turn ran, so no
+        # session may be IDLE. The previous assertion (`idle_count != 3 or
+        # reply_count == 0`) was satisfied by reply_count == 0 no matter what the
+        # session rows said, so it could not detect a launch claimed without one.
+        assert idle_count == 0, f"No session may be IDLE without an observed reply, got {idle_count}"
         assert reply_count == 0, "No consolidated reply may exist when live Start fails"
 
         s3 = P4A.capture_screenshot(win2, "03_live_cli_start_blocked_d11.png", "Live Start truthfully refused without D-11 Claude pin or 1/2-agent fallback", ctx=ctx)
@@ -299,11 +305,13 @@ def run_suite(ctx):
     shutil.copyfile(MOCK_CLI_EXE, c_exe)
 
     store3, _, env3 = ctx.prepare_clean_store("store_turn_e2e.db")
-    # First boot Mayasaba.exe briefly so production Storage performs the v4 -> v5 migration cleanly
+    # First boot Mayasaba.exe briefly so production Storage migrates the copied
+    # store to the current schema cleanly (the version is Storage::SchemaVersion(),
+    # not a fixed number this harness should restate)
     proc_mig = subprocess.Popen([EXE_PATH], cwd=BIN_DIR, env=env3)
     try:
         win_mig = wait_for_window(proc_mig)
-        assert H.observe_by_name(win_mig, "Open project beta", retries=12).is_found, "v5 migration init failed on Screen 2"
+        assert H.observe_by_name(win_mig, "Open project beta", retries=12).is_found, "schema migration init failed on Screen 2"
     finally:
         kill_proc(proc_mig)
         time.sleep(0.8)
