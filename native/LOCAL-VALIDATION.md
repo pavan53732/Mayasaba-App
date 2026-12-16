@@ -8274,3 +8274,12 @@ C:\Python314\python.exe native\tests\test_full_ui_acceptance.py --exe <Release>\
 Result: exit 0. **21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN.** The INCONCLUSIVE criteria are 11 and 12 (native OLE desktop drag-and-drop and mixed-batch drop rejection), the established environment limit of §24.4. Criterion 20 (reduced motion) PASSED in this run; it was INCONCLUSIVE in §55. Criteria 21 (CLI readiness projection and non-gating), 22 (bounded history paging) and 23 (reading anchor across older prepend) passed against this build.
 
 This is harness evidence for the UI slice it observes, not a product certification (AGENTS.md §13): it says nothing about the thirteen layers as a whole, containment effectiveness, live three-CLI behavior or the MSI. The ~22k-line harness log is retained beside the run outside the repository.
+
+## 59. MSI rebuilt and verified (2026-12-17)
+
+Payload: the Release build at `ccd9773` (`Mayasaba.exe` `d0cd85d4...bb8bd`).
+
+- `build_msi.ps1`: exit 0. `Mayasaba-x64.msi`, 47,144,960 bytes, SHA-256 `8795B2F0E08701B5E9D237C24D81EA678408B403524183C4F33FF8931572404D`. It is generated output and is not committed. Two `WIX1076` ICE03 File.Language overflow warnings remain, as documented.
+- `verify_msi.ps1`: exit 0 after one retry (the first invocation was refused by the auto-mode classifier, which reported a transient classification error). All 124 payload files extracted; the extracted `Mayasaba.exe` SHA-256 `D0CD85D4...BB8BD` equals the current build; the negative `msiexec /i` gate refused; the standalone launch from the extracted layout responded (`HWND` observed, UI Automation reported the welcome surface); the production database hash was unchanged (`23E3ED87...4272`).
+
+Not covered: actual install, repair, upgrade and uninstall lifecycle (requires elevation and a disposable VM), signed-update activation (no code-signing certificate), and the multi-user/platform-rejection matrix.
