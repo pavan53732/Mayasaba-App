@@ -8323,3 +8323,15 @@ Result: exit 0, three groups PASS:
 - `controlled_cli_e2e_conversation_stop_restart`: Start, two turns with the expected writer rotation and Show details, a Stop that cancelled in 0.20 s, and restart reconciliation.
 
 The CLI runs here are the controlled mock CLI, not live agents.
+
+## 64. End-to-end WinUI workflow (2026-12-17)
+
+Same artifact as §58-§63 (`ccd9773`), serialized, controlled mock CLIs.
+
+The first run failed in Test B: right after launch the harness looked up `Open project beta` (12 retries) and `StartButton` (8 retries), about 2 s total, and both returned None. This is the same cold-start sampling defect corrected in §62; no product fault was demonstrated. After raising those to a cold-start poll budget:
+
+Result (second run): exit 0, **ALL E2E WINUI WORKFLOW TESTS PASSED**.
+- Test A, request to delivery: requirements and plan approval, synchronization barrier, confined task, validation, publication journal `PUBLISHED`, delivery summary `PUBLISHED`, passing verdict, completed task, and the published deliverable present on the canonical root.
+- Test B, mid-work interruption: interrupted while a task was `RUNNING`, relaunched, reconciled, resumed and delivered.
+
+Run mode: controlled mock CLIs (`mock_cli.exe`), not live agents. Screenshots are retained in the run directory.

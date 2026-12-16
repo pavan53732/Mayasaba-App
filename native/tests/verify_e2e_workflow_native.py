@@ -224,10 +224,12 @@ def run_e2e():
     try:
         win_b1 = VT.wait_for_window(proc_b1)
         hwnd_b1 = win_b1.handle
-        P4A.invoke_control(H.observe_by_name(win_b1, "Open project beta", retries=12).element)
+        # The window appears before the recent-projects list and the Chat surface
+        # are realized, so poll with a cold-start budget instead of sampling once.
+        P4A.invoke_control(H.observe_by_name(win_b1, "Open project beta", retries=120).element)
         time.sleep(2.5)
 
-        P4A.invoke_control(H.observe_by_aid(win_b1, "StartButton", retries=8).element)
+        P4A.invoke_control(H.observe_by_aid(win_b1, "StartButton", retries=120).element)
         sat_b1, _, _ = H.wait_for_notice(
             win_b1,
             lambda t: any("start admitted: all three project-scoped cli sessions" in s.lower() for s in t),
