@@ -8283,3 +8283,11 @@ Payload: the Release build at `ccd9773` (`Mayasaba.exe` `d0cd85d4...bb8bd`).
 - `verify_msi.ps1`: exit 0 after one retry (the first invocation was refused by the auto-mode classifier, which reported a transient classification error). All 124 payload files extracted; the extracted `Mayasaba.exe` SHA-256 `D0CD85D4...BB8BD` equals the current build; the negative `msiexec /i` gate refused; the standalone launch from the extracted layout responded (`HWND` observed, UI Automation reported the welcome surface); the production database hash was unchanged (`23E3ED87...4272`).
 
 Not covered: actual install, repair, upgrade and uninstall lifecycle (requires elevation and a disposable VM), signed-update activation (no code-signing certificate), and the multi-user/platform-rejection matrix.
+
+## 60. Accessibility acceptance (2026-12-17)
+
+Same artifact as §58 (`ccd9773`; `Mayasaba.exe` `d0cd85d4...bb8bd`, `MainWindow.xbf` `4fd24b99...a295a`), isolated copy of the seeded fixture, serialized run.
+
+`C:\Python314\python.exe native\tests\test_accessibility_native.py --exe <Release>\Mayasaba.exe --store <fixture backup> --evidence-dir <run>`
+
+Result: exit 0. **18 PASS, 2 INCONCLUSIVE, 0 FAIL.** The INCONCLUSIVE checks are C6 (the Windows reduced-motion setting did not read back as disabled after the pointer-form `SPI_SETCLIENTAREAANIMATION`) and C7 (the display is at 120 DPI; 100 % layout reachability is not measurable without changing the display scale). Everything else passed, including accessible names and keyboard traversal on all three screens, live theme change with draft preservation, high contrast, and the command palette, diff inspector, evidence timeline, recovery inspector, research findings and council comparison sheets.
