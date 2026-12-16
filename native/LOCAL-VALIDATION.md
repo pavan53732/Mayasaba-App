@@ -8291,3 +8291,11 @@ Same artifact as §58 (`ccd9773`; `Mayasaba.exe` `d0cd85d4...bb8bd`, `MainWindow
 `C:\Python314\python.exe native\tests\test_accessibility_native.py --exe <Release>\Mayasaba.exe --store <fixture backup> --evidence-dir <run>`
 
 Result: exit 0. **18 PASS, 2 INCONCLUSIVE, 0 FAIL.** The INCONCLUSIVE checks are C6 (the Windows reduced-motion setting did not read back as disabled after the pointer-form `SPI_SETCLIENTAREAANIMATION`) and C7 (the display is at 120 DPI; 100 % layout reachability is not measurable without changing the display scale). Everything else passed, including accessible names and keyboard traversal on all three screens, live theme change with draft preservation, high contrast, and the command palette, diff inspector, evidence timeline, recovery inspector, research findings and council comparison sheets.
+
+## 61. Phase 2/3 native verification (2026-12-17)
+
+Same artifact as §58 and §60 (`ccd9773`; `Mayasaba.exe` `d0cd85d4...`, `MainWindow.xbf` `4fd24b99...`), evidence directory `C:\Users\pavan\PROJECTS\_ui-verify\runs\2026-12-17-phase23`, serialized.
+
+`MAYASABA_EVIDENCE_DIR=<run> C:\Python314\python.exe native\tests\verify_phase23_native.py`
+
+Result: exit 0, **11/11 PASS**: first-run Welcome -> folder -> Escape to Welcome -> Skip journey with mandatory binding preserved; a subsequent launch starts on the folder screen; selector action styles and filter paging/clear; project binding into Chat; search overlay dismissal; File -> Switch Project -> Escape preserving the exact draft; closed project read-only with Reopen; and 520x640 / 640x480 layout reachability including the problem-card actions with usable bounds and keyboard focus.
