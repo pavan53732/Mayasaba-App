@@ -8255,3 +8255,22 @@ Base `f4eaf4d`. Ten agents ran in the main checkout with partitioned ownership a
 - No live three-CLI turn or research; no per-profile containment certification (I3).
 - A known liveness limit remains: if the staging tree's file count is an exact multiple of the 500-object batch bound, the blob pass can be starved on every pass, so a blob grace may never start. It fails toward retention (no deletion), not removal.
 - Per-hunk review of every added line was not performed.
+
+## 58. Serialized GUI acceptance run (2026-12-17)
+
+Artifact identity, from the run's own `artifact-identity.json`:
+
+- source commit `ccd9773`
+- `Mayasaba.exe` SHA-256 `d0cd85d4674d03c6552c2c132cfa1f1f8e9caf8ca390ad0035401f4e590bb8bd`
+- `MainWindow.xbf` SHA-256 `4fd24b99aae5a7cb1b2ee3c62af4715e0b6aa17eabbdc2826d4cfd6f7f1a295a`
+- store: `C:\Users\pavan\PROJECTS\_ui-verify\runs\2026-12-17-r2\store.db`, an isolated copy of the seeded fixture backup (the fixture itself was not mutated); perf log beside it.
+
+Command (PowerShell; serialized, no other GUI run active):
+
+```
+C:\Python314\python.exe native\tests\test_full_ui_acceptance.py --exe <Release>\Mayasaba.exe --store <run>\store.db --perf-log <run>\perf.json --evidence-dir <run>
+```
+
+Result: exit 0. **21 PASS, 2 INCONCLUSIVE, 0 FAIL, 0 NOT_RUN.** The INCONCLUSIVE criteria are 11 and 12 (native OLE desktop drag-and-drop and mixed-batch drop rejection), the established environment limit of §24.4. Criterion 20 (reduced motion) PASSED in this run; it was INCONCLUSIVE in §55. Criteria 21 (CLI readiness projection and non-gating), 22 (bounded history paging) and 23 (reading anchor across older prepend) passed against this build.
+
+This is harness evidence for the UI slice it observes, not a product certification (AGENTS.md §13): it says nothing about the thirteen layers as a whole, containment effectiveness, live three-CLI behavior or the MSI. The ~22k-line harness log is retained beside the run outside the repository.
