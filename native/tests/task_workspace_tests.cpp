@@ -19,6 +19,7 @@
 #include "../Mayasaba/PolicyEngine.h"
 #include "../Mayasaba/Sha256Hex.h"
 #include "../Mayasaba/TaskDagEngine.h"
+#include "../Mayasaba/WorkflowCoordinator.h"
 #include "../Mayasaba/WorkspaceManager.h"
 
 #include <windows.h>
@@ -132,19 +133,33 @@ namespace
     policy::OperationProfile MakeValidProfile(
         std::wstring const& canonicalRoot,
         std::wstring const& stagingRoot,
-        std::wstring const& writeScopeRoot)
+        std::wstring const& writeScopeRoot,
+        std::string const& projectId = "proj-1")
     {
         policy::OperationProfile profile;
         profile.profileId = "profile-task-exec-v1";
-        profile.confinementMode = policy::ConfinementMode::JobObjectPlusStagingWithPathMediation;
-        profile.confinementProven = true;
+        profile.confinementMode = policy::ConfinementMode::RestrictedLowIntegrity;
+        // A recorded observation, not an assertion: the proof names the mode,
+        // the observation that established it, the durable evidence identity
+        // and the project it belongs to. PolicyEngine re-checks all of them.
+        policy::ConfinementProof proof;
+        proof.mode = profile.confinementMode;
+        proof.observation = policy::ConfinementObservation::KernelTokenTelemetry;
+        proof.evidenceId = "test-kernel-launch:" + projectId;
+        proof.projectId = projectId;
+        proof.effectiveIntegrityRid = policy::kLowMandatoryIntegrityRid;
+        proof.isRestrictedToken = true;
+        proof.isAppContainer = false;
+        profile.confinementProof = proof;
         profile.allowedActions = {
             policy::MaterialAction::ReadWorkspace,
             policy::MaterialAction::WriteWorkspace,
             policy::MaterialAction::ExecuteCommand,
             policy::MaterialAction::PublishToRoot
         };
-        profile.networkPolicy = policy::NetworkPolicy::Denied;
+        // RestrictedLowIntegrity cannot enforce OS network denial, and this
+        // profile's tests are not about network policy.
+        profile.networkPolicy = policy::NetworkPolicy::ApprovedWebToolsOnly;
         profile.allowedCapabilities = { "shell.build", "tool.edit" };
         profile.allowedReadRoots = { canonicalRoot, stagingRoot };
         profile.allowedWriteRoots = { writeScopeRoot };
@@ -466,11 +481,13 @@ namespace
         auto runasDec = policy::PolicyEngine::Evaluate(runasReq, state);
         EXPECT(!runasDec.allowed && runasDec.errorCode == policy::ErrorCode::PolicyDenied);
 
-        // Unproven confinement denied
+        // Unproven confinement denied: removing the recorded observation is the
+        // only way to become unproven, and it must refuse.
         auto unprovenState = state;
-        unprovenState.operationProfile->confinementProven = false;
+        unprovenState.operationProfile->confinementProof.reset();
         auto unprovenDec = policy::PolicyEngine::Evaluate(req, unprovenState);
         EXPECT(!unprovenDec.allowed && unprovenDec.errorCode == policy::ErrorCode::ConfinementUnproven);
+        EXPECT(unprovenDec.reasonCode == "CONFINEMENT_UNPROVEN");
 
         // Stop hold denied
         auto stoppedState = state;
@@ -588,7 +605,7 @@ namespace
         ps.startPermissionActive = true;
         ps.canonicalProjectRoot = L"C:\\Fake\\proj";
         ps.stagingRoot = L"C:\\Fake\\staging";
-        ps.operationProfile = MakeValidProfile(ps.canonicalProjectRoot, ps.stagingRoot, ps.stagingRoot);
+        ps.operationProfile = MakeValidProfile(ps.canonicalProjectRoot, ps.stagingRoot, ps.stagingRoot, ps.projectId);
         ps.activeLease = dag.BuildPolicyLeaseSnapshot(lease2.leaseId);
 
         policy::ActionRequest ar;
@@ -981,6 +998,55 @@ namespace
         EXPECT(expiredRes.record->holdActive);
         EXPECT(dag.HasSchedulingHold("proj-h", policy::CliId::KiloCode));
     }
+
+    // -------------------------------------------------------------------------
+    // (f) Lease admission derives context/barrier/confinement, never assumes
+    // -------------------------------------------------------------------------
+    void TestLeaseAdmissionRefusesUnprovenInputs()
+    {
+        policy::PolicyDecision confinementAllowed;
+        confinementAllowed.allowed = true;
+        confinementAllowed.errorCode = policy::ErrorCode::None;
+        confinementAllowed.reasonCode = "AUTHORIZED";
+        confinementAllowed.messageEn = "Action authorized under current policy, epoch, lease fence, and profile.";
+
+        policy::PolicyDecision confinementDenied;
+        confinementDenied.allowed = false;
+        confinementDenied.errorCode = policy::ErrorCode::ConfinementUnproven;
+        confinementDenied.reasonCode = "CONFINEMENT_UNPROVEN";
+        confinementDenied.messageEn =
+            "No recorded confinement proof is attached to the OperationProfile; failing closed.";
+
+        // Every fact established by an owning record -> admissible.
+        auto const ok = orchestrator::DeriveTaskLeaseAdmission(true, true, "", confinementAllowed);
+        EXPECT(ok.admissible && ok.contextApplied && ok.barrierSatisfied && ok.confinementProven);
+
+        // A PARTIAL or malformed context snapshot: the owning service does not
+        // report readiness, so nothing is assumed and its reason is preserved.
+        auto const partial = orchestrator::DeriveTaskLeaseAdmission(
+            false, false, "BARRIER_NOT_SATISFIED: owning context barrier is PARTIAL.", confinementAllowed);
+        EXPECT(!partial.admissible);
+        EXPECT(!partial.contextApplied);
+        EXPECT(!partial.barrierSatisfied);
+        EXPECT(!partial.confinementProven);
+        EXPECT(partial.refusalEn.find("PARTIAL") != std::string::npos);
+
+        // Readiness reported, but the barrier projection is not satisfied.
+        auto const barrierNotSatisfied =
+            orchestrator::DeriveTaskLeaseAdmission(true, false, "", confinementAllowed);
+        EXPECT(!barrierNotSatisfied.admissible);
+        EXPECT(!barrierNotSatisfied.barrierSatisfied);
+
+        // Barrier satisfied but no confinement observation -> refuse, naming it.
+        auto const noConfinement = orchestrator::DeriveTaskLeaseAdmission(true, true, "", confinementDenied);
+        EXPECT(!noConfinement.admissible);
+        EXPECT(!noConfinement.confinementProven);
+        EXPECT(noConfinement.refusalEn.find("Confinement") != std::string::npos);
+
+        // A default-constructed fact set establishes nothing.
+        orchestrator::TaskLeaseAdmissionFacts const empty{};
+        EXPECT(!empty.admissible && !empty.contextApplied && !empty.barrierSatisfied && !empty.confinementProven);
+    }
 }
 
 int main()
@@ -991,6 +1057,7 @@ int main()
     RunTest("M4-C", "Stale fencingVersion, lease expiry, and revoked lease result rejection", TestStaleFencingAndLeaseRevocation);
     RunTest("M4-D", "DAG cycle rejection, dependency promotion & writeScope concurrency serialization", TestDagCyclesAndWriteScopeSerialization);
     RunTest("M4-E", "Handoff #9 lease fencing, kernel cessation, barrier proof & timeout hold", TestHandoffMachineNine);
+    RunTest("M4-F", "Lease admission derives context/barrier/confinement and refuses unproven inputs", TestLeaseAdmissionRefusesUnprovenInputs);
 
     std::cout << "Summary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& f : gFailures)

@@ -1341,6 +1341,14 @@ namespace mayasaba::orchestrator
                 adapters::OperationProfile::ChatReadOnly, false,
                 prompt.str(), perInvocationBudget);
 
+            // Record the confinement observation only when the kernel verified
+            // the launched child's token. No launch means no proof, and the
+            // task-lease gate below then refuses rather than assuming.
+            if (inv.confinementProof.has_value())
+            {
+                confinementProof_ = inv.confinementProof;
+            }
+
             // Parse strictly: absent, duplicated, malformed, non-JSON or ambiguous
             // sentinels all mean ACK-only and are never resolved by guessing.
             auto const sentinel = adapters::ParsePlanApplicationSentinel(inv.responseText);
@@ -1706,8 +1714,62 @@ namespace mayasaba::orchestrator
             // Lease admission through the Task/DAG Engine: this is the
             // authority check that turns eligibility into a grant, and it is
             // what keeps a not-yet-ready task from running.
+            //
+            // Every fact handed to it is derived from an owning record here.
+            // None is defaulted: an unknown readiness, barrier state, Start/
+            // Pause state or confinement observation refuses the lease.
             auto const sessionIds = ResolveSessionIds(storage_, project.id);
             gateway::Cli const assignedCli = CliFromKey(row->assignedCli);
+
+            bool const startPermissionActive = orchestrator_.IsProjectStarted(project.id);
+            bool const projectPaused = orchestrator_.IsProjectPaused(project.id);
+            if (!startPermissionActive)
+            {
+                return block("Task " + nextTaskId + " was not leased: Start permission is not active for this "
+                    "project in this application run (a Stop hold or no explicit Start).");
+            }
+            if (projectPaused)
+            {
+                return block("Task " + nextTaskId + " was not leased: the project is paused; Resume is required.");
+            }
+
+            // PlanSync re-evaluates its barrier projection AND the owning
+            // Context Synchronizer barrier from durable records. A PARTIAL or
+            // malformed snapshot therefore arrives here as not-ready, never as
+            // an assumed true.
+            auto const leaseReadiness = planSyncService_.EvaluateReadinessForTaskLeases(req.requestId);
+            bool const barrierStateSatisfied =
+                leaseReadiness.barrierState == plansync::BarrierState::Satisfied ||
+                leaseReadiness.barrierState == plansync::BarrierState::Released;
+
+            policy::OperationProfile leaseConfinementProfile;
+            leaseConfinementProfile.profileId = "task-execution";
+            leaseConfinementProfile.confinementMode = policy::ConfinementMode::RestrictedLowIntegrity;
+            leaseConfinementProfile.networkPolicy = policy::NetworkPolicy::ApprovedWebToolsOnly;
+            leaseConfinementProfile.allowedActions = {
+                policy::MaterialAction::ReadWorkspace,
+                policy::MaterialAction::ExecuteCommand
+            };
+            // A lease authorizes a launch; it is decided before any process exists,
+            // so it can only validate the requested confinement (mode registered,
+            // OS-compatible, action in profile). The applied-mode proof is observed
+            // after the launch and attached to that invocation's outcome - requiring
+            // it here would deadlock the first task, which must launch to produce it.
+            auto const leaseConfinement = policy::PolicyEngine::ValidateConfinementRequest(
+                leaseConfinementProfile,
+                policy::ActorKind::Agent,
+                policy::MaterialAction::ExecuteCommand);
+
+            auto const leaseFacts = DeriveTaskLeaseAdmission(
+                leaseReadiness.readyForTaskLeases,
+                barrierStateSatisfied,
+                leaseReadiness.reasonEn,
+                leaseConfinement);
+            if (!leaseFacts.admissible)
+            {
+                return block("Task " + nextTaskId + " was not leased: " + leaseFacts.refusalEn);
+            }
+
             tasks::LeaseAdmissionContext leaseContext;
             leaseContext.projectId = project.id;
             leaseContext.currentApprovedEpoch = project.approvedEpoch;
@@ -1715,12 +1777,12 @@ namespace mayasaba::orchestrator
             leaseContext.currentSnapshotDigest = row->snapshotDigest;
             leaseContext.sessionId = sessionIds[static_cast<std::size_t>(assignedCli)];
             leaseContext.projectOpen = !project.closed;
-            leaseContext.startPermissionActive = true;
-            leaseContext.stopHold = false;
-            leaseContext.paused = false;
-            leaseContext.contextApplied = true;
-            leaseContext.barrierSatisfied = true;
-            leaseContext.confinementProven = true;
+            leaseContext.startPermissionActive = startPermissionActive;
+            leaseContext.stopHold = !startPermissionActive;
+            leaseContext.paused = projectPaused;
+            leaseContext.contextApplied = leaseFacts.contextApplied;
+            leaseContext.barrierSatisfied = leaseFacts.barrierSatisfied;
+            leaseContext.confinementProven = leaseFacts.confinementProven;
             leaseContext.nowActiveMs = NowActiveMs();
             leaseContext.leaseDurationMs = 3600000ULL;
 
@@ -1956,6 +2018,10 @@ namespace mayasaba::orchestrator
         {
             return failTaskBlocked(execInv.errorMessage);
         }
+        if (execInv.confinementProof.has_value())
+        {
+            confinementProof_ = execInv.confinementProof;
+        }
 
         // Reject stale fencingVersion fail-closed before accepting any results.
         std::string fenceErr;
@@ -2065,36 +2131,85 @@ namespace mayasaba::orchestrator
             return out;
         }
 
-        // PolicyEngine PublishToRoot check.
+        // The policy snapshot below must read the lease as it is now, not the
+        // copy this attempt created before the CLI ran: a handoff, expiry or
+        // revocation may have superseded it in the meantime. A missing row is
+        // a refusal, never a reason to fall back to the stale copy.
+        auto const currentLease = storage_.GetLease(leaseRow.leaseId);
+        if (!currentLease.has_value())
+        {
+            out.errorEn = "The task lease authorizing publication no longer exists; publication refused.";
+            return out;
+        }
+        leaseRow = *currentLease;
+        auto const currentTask = storage_.GetTask(taskRow.taskId);
+        if (!currentTask.has_value())
+        {
+            out.errorEn = "The task authorizing publication no longer exists; publication refused.";
+            return out;
+        }
+        taskRow = *currentTask;
+
+        // PolicyEngine PublishToRoot check. Every input is read from an owning
+        // record (project, orchestrator, lease row, workspace, validation
+        // matrix); none is defaulted to the favourable value.
+        auto const leasePolicyStatus = [](std::string const& state) -> policy::LeasePolicyStatus
+        {
+            if (state == "REQUESTED") return policy::LeasePolicyStatus::Requested;
+            if (state == "ACTIVE") return policy::LeasePolicyStatus::Active;
+            if (state == "EXPIRING") return policy::LeasePolicyStatus::Expiring;
+            if (state == "EXPIRED") return policy::LeasePolicyStatus::Expired;
+            if (state == "REVOKING") return policy::LeasePolicyStatus::Revoking;
+            if (state == "REVOKED") return policy::LeasePolicyStatus::Revoked;
+            if (state == "RELEASED") return policy::LeasePolicyStatus::Released;
+            if (state == "BLOCKED") return policy::LeasePolicyStatus::Blocked;
+            return policy::LeasePolicyStatus::Unknown;
+        };
+
         policy::PolicyStateSnapshot pState;
         pState.projectId = project.id;
         pState.approvedEpoch = project.approvedEpoch;
-        pState.projectClosure = policy::ProjectClosureStatus::Open;
+        pState.projectClosure = project.closed
+            ? policy::ProjectClosureStatus::Closed
+            : policy::ProjectClosureStatus::Open;
         pState.startPermissionActive = orchestrator_.IsProjectStarted(project.id);
+        pState.paused = orchestrator_.IsProjectPaused(project.id);
+        pState.stopHold = !pState.startPermissionActive;
         pState.canonicalProjectRoot = canonicalRootW;
         pState.stagingRoot = wsRecord.stagingRoot;
-        pState.taskWriteScope = { L"." };
-        pState.forbiddenPaths = { L".git" };
+        pState.taskWriteScope = { wsRecord.stagingRoot };
+        // Absolute, because a relative ".git" is rejected as unsafe path syntax
+        // by IsPathWithinPrefix and would silently match nothing.
+        pState.forbiddenPaths = { canonicalRootW + L"\\.git" };
 
         policy::OperationProfile opProf;
         opProf.profileId = "controller-publish";
         opProf.confinementMode = policy::ConfinementMode::JobObjectPlusStagingWithPathMediation;
-        opProf.confinementProven = true;
+        // The controller's own publication is mediated by the staging workspace
+        // and the durable B6 publication journal. That is a recorded mechanism
+        // for this exact operation, and it is not agent containment.
+        policy::ConfinementProof publishProof;
+        publishProof.mode = opProf.confinementMode;
+        publishProof.observation = policy::ConfinementObservation::ControllerStagingJournal;
+        publishProof.evidenceId = "workspace:" + wsRecord.workspaceId + ":task:" + taskRow.taskId +
+            ":attempt:" + attemptId + ":lease:" + leaseRow.leaseId;
+        publishProof.projectId = project.id;
+        opProf.confinementProof = publishProof;
         opProf.allowedActions = { policy::MaterialAction::PublishToRoot };
         opProf.allowedWriteRoots = { canonicalRootW };
         pState.operationProfile = opProf;
 
         policy::LeasePolicySnapshot lp;
         lp.leaseId = leaseRow.leaseId;
-        lp.taskId = taskRow.taskId;
-        lp.attemptId = attemptId;
-        lp.projectId = project.id;
-        lp.approvedEpoch = project.approvedEpoch;
+        lp.taskId = leaseRow.taskId;
+        lp.attemptId = leaseRow.attemptId;
+        lp.projectId = leaseRow.projectId;
+        lp.approvedEpoch = leaseRow.approvedEpoch;
         lp.assignedCli = ToPolicyCli(assignedCli);
-        lp.status = policy::LeasePolicyStatus::Active;
+        lp.status = leasePolicyStatus(leaseRow.state);
         lp.fencingVersion = leaseRow.fencingVersion;
         lp.minimumAcceptedFencingVersion = taskRow.minimumValidFencingVersion;
-        lp.fenced = false;
+        lp.fenced = leaseRow.fenced;
         lp.expiresAtActiveMs = leaseRow.expiresAtActiveMs;
         pState.activeLease = lp;
 
@@ -2109,7 +2224,7 @@ namespace mayasaba::orchestrator
         pubPolicyReq.leaseId = leaseRow.leaseId;
         pubPolicyReq.fencingVersion = leaseRow.fencingVersion;
         pubPolicyReq.targetPath = canonicalRootW;
-        pubPolicyReq.validationPassed = true;
+        pubPolicyReq.validationPassed = matrix.allBlockingPassed();
         pubPolicyReq.nowActiveMs = NowActiveMs();
         pubPolicyReq.nowUtcMs = NowUtcMs();
 
@@ -2344,6 +2459,12 @@ namespace mayasaba::orchestrator
             return out;
         }
 
+        // The assignment identity covers everything that makes it a distinct
+        // authorization. A retry at the same epoch and context resolves to the
+        // same record; a new epoch or context authorizes afresh instead of
+        // colliding with the earlier key and blocking research forever.
+        std::string const assignmentIdentity = project.id + ":" + questionDigest + ":" +
+            std::to_string(project.approvedEpoch) + ":" + effectiveContext;
         auto const authorized = decisionService_.AuthorizeResearchAssignment(
             project.id,
             project.approvedEpoch,
@@ -2352,8 +2473,8 @@ namespace mayasaba::orchestrator
             std::string(kResearchScopeEn),
             std::string(kResearchEvidenceRequirementsEn),
             std::string(kResearchBudgetRequirementsEn),
-            "research.run:" + project.id + ":" + questionDigest,
-            project.id + ":" + questionDigest);
+            "research.run:" + assignmentIdentity,
+            assignmentIdentity);
 
         if (!authorized.ok || !authorized.value)
         {

@@ -1793,6 +1793,21 @@ namespace mayasaba::decisions
             res.messageEn = "The research scope failed the fail-closed English prose gate; nothing was recorded.";
             return res;
         }
+        // The requirement prose is Mayasaba-owned English text too, and it is
+        // persisted, so it passes the same gate rather than only the constants
+        // happening to be English today.
+        if (!evidenceRequirements.empty() && !mayasaba::IsEnglishAgentProse(evidenceRequirements))
+        {
+            res.errorCode = "LANGUAGE_ADMISSION_BLOCKED";
+            res.messageEn = "The research evidence requirements failed the fail-closed English prose gate; nothing was recorded.";
+            return res;
+        }
+        if (!budgetRequirements.empty() && !mayasaba::IsEnglishAgentProse(budgetRequirements))
+        {
+            res.errorCode = "LANGUAGE_ADMISSION_BLOCKED";
+            res.messageEn = "The research budget requirements failed the fail-closed English prose gate; nothing was recorded.";
+            return res;
+        }
 
         // authorizedScopeDigest is the lowercase SHA-256 hex of the JCS form of
         // exactly what this assignment authorizes: project, question and epoch.
@@ -1844,6 +1859,16 @@ namespace mayasaba::decisions
                     res.messageEn = "The recorded research assignment for this idempotency key is missing.";
                     return res;
                 }
+                // A duplicate retry may only reuse an assignment that is still
+                // active. Returning a CONSUMED, REVOKED or STALE record as
+                // authority would let an already-spent authorization run again.
+                if (existing->state != "AUTHORIZED")
+                {
+                    res.errorCode = "ASSIGNMENT_NOT_ACTIVE";
+                    res.messageEn = "The recorded research assignment for this idempotency key is not active (state: " +
+                        existing->state + "); it cannot authorize another run.";
+                    return res;
+                }
                 res.ok = true;
                 res.duplicate = true;
                 res.value = std::move(existing);
@@ -1878,7 +1903,19 @@ namespace mayasaba::decisions
         }
         if (!idempotencyKey.empty())
         {
-            repo_.SaveIdempotency("research_assign:" + idempotencyKey, *payloadDigest, rec.assignmentId, err);
+            // Never report success when the idempotency identity was not
+            // recorded: a later retry would create a second authority record.
+            std::string idemErr;
+            if (!repo_.SaveIdempotency("research_assign:" + idempotencyKey,
+                                       *payloadDigest, rec.assignmentId, idemErr))
+            {
+                res.errorCode = "INTERNAL_ERROR";
+                res.messageEn = "The research assignment " + rec.assignmentId +
+                    " was recorded, but its idempotency identity could not be saved (" +
+                    (idemErr.empty() ? std::string("no reason reported") : idemErr) +
+                    "). Do not retry blindly; reconcile the recorded assignment first.";
+                return res;
+            }
         }
 
         res.ok = true;

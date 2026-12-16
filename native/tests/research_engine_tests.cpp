@@ -9,6 +9,8 @@
 // Everything recorded here is UNVERIFIED by construction: the engine observed
 // no fetch, so no citation is ever marked verified.
 
+#include "../Mayasaba/CanonicalJson.h"
+#include "../Mayasaba/McfDispatcher.h"
 #include "../Mayasaba/ResearchEngine.h"
 #include "../Mayasaba/ResearchCliDispatcher.h"
 #include "../Mayasaba/ResearchViewerProjection.h"
@@ -20,6 +22,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -67,7 +70,10 @@ namespace
     using mayasaba::Storage;
     using namespace mayasaba::research;
 
-    constexpr char const* kProject = "project-research-engine";
+    // A canonical project UUID: the durable MCF prompt record is identified by
+    // the project's canonical domain id, so a readable legacy key cannot stand
+    // in for it.
+    constexpr char const* kProject = "11111111-1111-4111-8111-111111111111";
     constexpr char const* kQuestion = "Which retention policy applies to completed operation logs?";
 
     // ------------------------------------------------------------------
@@ -113,11 +119,34 @@ namespace
         std::map<std::string, std::string> outputs;
         std::vector<std::pair<std::string, std::string>> calls; // (cliKey, prompt)
 
+        // Optional durability probe. When requireDurableReceipt is set, each
+        // call checks that the prompt's MCF operation receipt is already
+        // COMMITTED, which can only be true if the engine persisted the prompt
+        // before invoking this transport.
+        Storage* store{ nullptr };
+        std::string projectId;
+        std::string sessionId;
+        bool requireDurableReceipt{ false };
+        bool receiptObservedBeforeEveryCall{ true };
+        std::vector<std::string> operationIds;
+
         ResearchDispatcher Fn()
         {
             return [this](std::string const& cliKey, std::string const& prompt)
             {
                 calls.emplace_back(cliKey, prompt);
+                if (requireDurableReceipt)
+                {
+                    std::string const operationKey = ResearchPromptOperationKey(sessionId, cliKey);
+                    std::string const operationId =
+                        mayasaba::mcf::StableOperationUuid(projectId, operationKey);
+                    operationIds.push_back(operationId);
+                    std::optional<mayasaba::delivery::CommandReceipt> receipt;
+                    if (store) receipt = store->ReceiptForOperation(operationId);
+                    if (!receipt ||
+                        receipt->resultKind != mayasaba::delivery::ResultKind::Committed)
+                        receiptObservedBeforeEveryCall = false;
+                }
                 ResearchDispatch dispatch;
                 auto const it = outputs.find(cliKey);
                 if (it == outputs.end())
@@ -132,6 +161,44 @@ namespace
             };
         }
     };
+
+    std::size_t CallCount(FakeDispatcher const& fake, std::string const& cliKey)
+    {
+        std::size_t count = 0;
+        for (auto const& call : fake.calls)
+            if (call.first == cliKey) ++count;
+        return count;
+    }
+
+    std::string SourceLineWithHash(std::string const& origin, std::string const& title,
+                                   std::string const& path, std::string const& sha,
+                                   std::string const& accessed)
+    {
+        return origin + " | " + title + " | " + path + " | " + sha + " | " + accessed;
+    }
+
+    ResearchToolEvent FetchEvent(std::string const& url, std::string const& sha)
+    {
+        ResearchToolEvent event;
+        event.kind = ResearchToolEventKind::FetchedPage;
+        event.cliKey = "hermes";
+        event.url = url;
+        event.contentSha256 = sha;
+        event.nativeToolResultId = "native-tool-result-1";
+        event.observedAtUtc = "2026-12-16T00:00:00Z";
+        return event;
+    }
+
+    ResearchToolEvent SnippetEvent(std::string const& url, std::string const& query)
+    {
+        ResearchToolEvent event;
+        event.kind = ResearchToolEventKind::SearchSnippet;
+        event.cliKey = "hermes";
+        event.url = url;
+        event.query = query;
+        event.observedAtUtc = "2026-12-16T00:00:00Z";
+        return event;
+    }
 
     std::filesystem::path FreshFolder(std::string const& name)
     {
@@ -646,6 +713,473 @@ namespace
         std::error_code ec;
         std::filesystem::remove_all(folder, ec);
     }
+
+    // ------------------------------------------------------------------
+    // 7. Durable prompt path: every CLI is invoked only after its MCF
+    // operation receipt is committed, and the reply is admitted before the
+    // outbox is acknowledged.
+    // ------------------------------------------------------------------
+    void DurablePromptReceiptBeforeDispatch()
+    {
+        auto const folder = FreshFolder("research-engine-durable");
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            std::string const sessionId = "session-durable";
+            FakeDispatcher fake;
+            fake.store = &store;
+            fake.projectId = kProject;
+            fake.sessionId = sessionId;
+            fake.requireDurableReceipt = true;
+            fake.outputs["hermes"] = Block("The answer is in the document.", {});
+            fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+            fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+            auto const outcome = ConductResearch(store, fake.Fn(), Request(sessionId));
+            Expect(outcome.state == "COMPLETE", "the durable run is complete");
+            Expect(fake.receiptObservedBeforeEveryCall,
+                   "every CLI was invoked only after its prompt receipt was committed");
+            Expect(outcome.dispatches.size() == 3, "three durable dispatches are reported");
+            for (auto const& recorded : outcome.dispatches)
+            {
+                Expect(recorded.delivered, recorded.cliKey + ": the dispatch is delivered");
+                Expect(!recorded.deadLettered, recorded.cliKey + ": the dispatch is not dead-lettered");
+
+                auto const outbox = store.LoadMcfOutboxEnvelope(recorded.envelopeId);
+                Expect(outbox.has_value(), recorded.cliKey + ": the outbox envelope exists");
+                if (outbox)
+                {
+                    Expect(outbox->ackState == "ACKNOWLEDGED",
+                           recorded.cliKey + ": the outbox envelope is acknowledged");
+                    Expect(outbox->envelope.payloadType == "ResearchPrompt",
+                           recorded.cliKey + ": the outbox record is typed as a research prompt");
+                    Expect(outbox->envelope.payload.find(kQuestion) != std::string::npos,
+                           recorded.cliKey + ": the durable payload carries the exact question");
+                    Expect(outbox->sessionId == sessionId,
+                           recorded.cliKey + ": the outbox record names the session");
+                }
+
+                Expect(!recorded.responseEnvelopeId.empty(),
+                       recorded.cliKey + ": the admitted reply has an identity");
+                auto const inbox = store.LoadMcfInboxReceipt(recorded.responseEnvelopeId);
+                Expect(inbox.has_value(), recorded.cliKey + ": the reply is admitted to the inbox");
+
+                auto const receipt = store.ReceiptForOperation(recorded.operationId);
+                Expect(receipt.has_value() &&
+                           receipt->resultKind == mayasaba::delivery::ResultKind::Committed,
+                       recorded.cliKey + ": the operation receipt is COMMITTED");
+                auto const attempts = store.LoadMcfOutboxAttempts(recorded.envelopeId);
+                Expect(attempts.size() == 1,
+                       recorded.cliKey + ": exactly one attempt was recorded, not an automatic retry");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 8. A failed CLI invocation is recorded once and dead-lettered, never
+    // retried automatically.
+    // ------------------------------------------------------------------
+    void FailedDispatchDeadLettersOnce()
+    {
+        auto const folder = FreshFolder("research-engine-failed-dispatch");
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            std::string const sessionId = "session-failed";
+            FakeDispatcher fake;
+            // kilo-code is absent: the fake reports a failed dispatch.
+            fake.outputs["hermes"] = Block("The answer is in the document.", {});
+            fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+            auto const outcome = ConductResearch(store, fake.Fn(), Request(sessionId));
+            Expect(outcome.state == "PARTIAL", "two findings make the session PARTIAL");
+            Expect(outcome.failedClis.size() == 1 && outcome.failedClis[0] == "kilo-code",
+                   "the failed CLI is named");
+            Expect(CallCount(fake, "kilo-code") == 1,
+                   "a failed CLI invocation is not retried automatically");
+
+            bool recorded = false;
+            for (auto const& dispatchRecord : outcome.dispatches)
+            {
+                if (dispatchRecord.cliKey != "kilo-code") continue;
+                recorded = true;
+                Expect(dispatchRecord.deadLettered, "the failed prompt is dead-lettered");
+                auto const outbox = store.LoadMcfOutboxEnvelope(dispatchRecord.envelopeId);
+                Expect(outbox.has_value() && outbox->ackState == "DEAD_LETTERED",
+                       "the durable outbox row records the dead letter");
+            }
+            Expect(recorded, "the failed CLI has a dispatch record");
+            Expect(store.LoadMcfDeadLetters(kProject).size() == 1,
+                   "exactly one dead letter records the failed prompt");
+            Expect(store.LoadResearchFindings(kProject, sessionId).size() == 2,
+                   "only the two usable findings are persisted");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 9. An unavailable CLI is named unavailable, not failed, and its usable
+    // answer is delivered rather than dead-lettered.
+    // ------------------------------------------------------------------
+    void UnavailableLeavesDeadLetter()
+    {
+        auto const folder = FreshFolder("research-engine-unavailable-dispatch");
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            FakeDispatcher fake;
+            fake.outputs["hermes"] = Block("The answer is in the document.", {});
+            fake.outputs["kilo-code"] = Unavailable("The question is not in the document.");
+            fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+            auto const outcome = ConductResearch(store, fake.Fn(), Request("session-unavailable"));
+            Expect(outcome.state == "PARTIAL", "two findings make the session PARTIAL");
+            Expect(outcome.unavailableClis.size() == 1 && outcome.unavailableClis[0] == "kilo-code",
+                   "the unavailable CLI is named");
+            Expect(outcome.failedClis.empty(), "an unavailable answer is not a failed CLI");
+            bool reasonRecorded = false;
+            for (auto const& reason : outcome.failureReasonsEn)
+                if (reason.find("unavailable") != std::string::npos) reasonRecorded = true;
+            Expect(reasonRecorded, "the unavailability reason is recorded");
+
+            // An unavailable answer is a usable reply: it is delivered and
+            // acknowledged, and recorded as unavailable rather than failed.
+            bool delivered = false;
+            for (auto const& dispatchRecord : outcome.dispatches)
+                if (dispatchRecord.cliKey == "kilo-code") delivered = dispatchRecord.delivered;
+            Expect(delivered, "the unavailable answer's prompt is delivered, not dead-lettered");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 10. A project identity that is not a canonical UUID is refused before
+    // anything is written or dispatched.
+    // ------------------------------------------------------------------
+    void NonUuidProjectRefused()
+    {
+        auto const folder = FreshFolder("research-engine-non-uuid");
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            FakeDispatcher fake;
+            for (char const* key : kResearchCliKeys)
+                fake.outputs[key] = Block("The answer is in the document.", {});
+
+            ResearchRequest request = Request("session-non-uuid");
+            request.projectId = "project-research-engine";
+            auto const outcome = ConductResearch(store, fake.Fn(), request);
+            Expect(!outcome.ok, "a non-UUID project identity is refused");
+            Expect(outcome.errorEn.find("UUID") != std::string::npos,
+                   "the refusal names the required identity");
+            Expect(fake.calls.empty(), "nothing is dispatched without a durable MCF identity");
+            Expect(store.LoadResearchSessions(kProject).empty(),
+                   "no research session is recorded for the refusal");
+            Expect(store.LoadResearchFindings(kProject).empty(),
+                   "no research finding is recorded for the refusal");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 11. A repeated session identity is refused and does not downgrade the
+    // completed record.
+    // ------------------------------------------------------------------
+    void RepeatedSessionRefused()
+    {
+        auto const folder = FreshFolder("research-engine-repeated");
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            FakeDispatcher first;
+            for (char const* key : kResearchCliKeys)
+                first.outputs[key] = Block("The answer is in the document.", {});
+            auto const completed = ConductResearch(store, first.Fn(), Request("session-repeated"));
+            Expect(completed.state == "COMPLETE", "the first run is complete");
+
+            FakeDispatcher second;
+            for (char const* key : kResearchCliKeys)
+                second.outputs[key] = Block("The answer is in the document.", {});
+            auto const repeated = ConductResearch(store, second.Fn(), Request("session-repeated"));
+            Expect(!repeated.ok, "a repeated session is refused");
+            Expect(repeated.errorEn.find("already recorded") != std::string::npos,
+                   "the refusal says the session is already recorded");
+            Expect(second.calls.empty(), "a repeated session dispatches nothing");
+
+            auto const sessions = store.LoadResearchSessions(kProject);
+            Expect(sessions.size() == 1 && sessions[0].state == "COMPLETE",
+                   "the completed session record is not downgraded");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 12. A CLI that says it fetched a page earns no verification by itself.
+    // ------------------------------------------------------------------
+    void CliReportedFetchStaysUnverified()
+    {
+        auto const folder = FreshFolder("research-engine-cli-fetch");
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            FakeDispatcher fake;
+            fake.outputs["hermes"] = Block(
+                "The page states the retention period.",
+                { SourceLineWithHash("web-fetched-page", "Retention page",
+                                     "https://example.test/retention", std::string(64, 'a'),
+                                     "2026-12-16T01:00:00Z") });
+            fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+            fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+            auto const outcome = ConductResearch(store, fake.Fn(), Request("session-cli-fetch"));
+            Expect(outcome.verifiedSources == 0,
+                   "a CLI's own fetched-page claim verifies no citation");
+            auto const findings = store.LoadResearchFindings(kProject, "session-cli-fetch");
+            for (auto const& finding : findings)
+            {
+                Expect(finding.verificationState == "UNVERIFIED",
+                       "no finding is VERIFIED without controller-observed fetch evidence");
+                for (auto const& source : finding.sources)
+                    Expect(!source.verified, "a CLI-reported URL or hash stays unverified");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 13. Only a matching controller-observed fetched page verifies, and a
+    // finding is VERIFIED only when all of its sources are.
+    // ------------------------------------------------------------------
+    void ControllerObservedFetchVerifies()
+    {
+        auto const folder = FreshFolder("research-engine-observed-fetch");
+        std::string const sha = std::string(64, 'a');
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            // (a) One of two citations matches the observation: that citation
+            // is verified but the finding is not.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page",
+                                         "https://example.test/retention", sha,
+                                         "2026-12-16T01:00:00Z"),
+                      SourceLineWithHash("web-fetched-page", "Other page",
+                                         "https://example.test/other", std::string(64, 'b'), "-") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+                ResearchRequest request = Request("session-observed-partial");
+                request.observedToolEvents.push_back(FetchEvent("https://example.test/retention", sha));
+                auto const outcome = ConductResearch(store, fake.Fn(), request);
+                Expect(outcome.verifiedSources == 1,
+                       "only the citation with matching observed fetch evidence is verified");
+                auto const findings = store.LoadResearchFindings(kProject, "session-observed-partial");
+                bool sawHermes = false;
+                for (auto const& finding : findings)
+                {
+                    if (finding.producingCli != "hermes") continue;
+                    sawHermes = true;
+                    Expect(finding.verificationState == "UNVERIFIED",
+                           "a partly verified finding stays UNVERIFIED");
+                    std::size_t verified = 0;
+                    for (auto const& source : finding.sources)
+                        if (source.verified) ++verified;
+                    Expect(verified == 1, "exactly one citation is verified");
+                }
+                Expect(sawHermes, "the hermes finding is recorded");
+            }
+
+            // (b) Every source of the finding matches: it is VERIFIED.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page",
+                                         "https://example.test/retention", sha,
+                                         "2026-12-16T01:00:00Z") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+                ResearchRequest request = Request("session-observed-complete");
+                request.observedToolEvents.push_back(FetchEvent("https://example.test/retention", sha));
+                auto const outcome = ConductResearch(store, fake.Fn(), request);
+                Expect(outcome.verifiedSources == 1, "the observed fetch verifies one citation");
+                auto const findings = store.LoadResearchFindings(kProject, "session-observed-complete");
+                bool sawHermes = false;
+                for (auto const& finding : findings)
+                    if (finding.producingCli == "hermes")
+                    {
+                        sawHermes = true;
+                        Expect(finding.verificationState == "VERIFIED",
+                               "a finding whose every source is observed is VERIFIED");
+                    }
+                Expect(sawHermes, "the hermes finding is recorded");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 14. A search snippet is never upgraded, even when the same URL was
+    // fetched, and a mismatched digest does not verify.
+    // ------------------------------------------------------------------
+    void SnippetAndDigestRules()
+    {
+        auto const folder = FreshFolder("research-engine-snippet");
+        std::string const sha = std::string(64, 'a');
+        {
+            Storage store(folder / "research.db");
+            store.BindProject(kProject, "Research", "C:/Projects/Research");
+
+            // A snippet citation whose URL was fetched: still not verified,
+            // because the snippet is not the page.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The search result suggests the retention period.",
+                    { SourceLineWithHash("web-search-snippet", "Search result",
+                                         "https://example.test/retention", "-", "-") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+                ResearchRequest request = Request("session-snippet");
+                request.observedToolEvents.push_back(FetchEvent("https://example.test/retention", sha));
+                auto const outcome = ConductResearch(store, fake.Fn(), request);
+                Expect(outcome.verifiedSources == 0,
+                       "a fetched URL does not upgrade a search snippet citation");
+            }
+
+            // A fetched-page citation whose recorded digest disagrees with the
+            // observed content: not verified.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page",
+                                         "https://example.test/retention", sha, "-") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+                ResearchRequest request = Request("session-digest-mismatch");
+                request.observedToolEvents.push_back(
+                    FetchEvent("https://example.test/retention", std::string(64, 'b')));
+                auto const outcome = ConductResearch(store, fake.Fn(), request);
+                Expect(outcome.verifiedSources == 0,
+                       "a mismatched content digest verifies nothing");
+            }
+
+            // A snippet event never verifies, even for a fetched-page origin.
+            {
+                FakeDispatcher fake;
+                fake.outputs["hermes"] = Block(
+                    "The page states the retention period.",
+                    { SourceLineWithHash("web-fetched-page", "Retention page",
+                                         "https://example.test/retention", sha, "-") });
+                fake.outputs["kilo-code"] = Block("The value is recorded in the file.", {});
+                fake.outputs["claude-code"] = Block("The question is answered in the table.", {});
+
+                ResearchRequest request = Request("session-snippet-event");
+                request.observedToolEvents.push_back(
+                    SnippetEvent("https://example.test/retention", "retention policy"));
+                auto const outcome = ConductResearch(store, fake.Fn(), request);
+                Expect(outcome.verifiedSources == 0,
+                       "a search snippet event is not fetch evidence");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
+
+    // ------------------------------------------------------------------
+    // 15. The capability observation and the origin classification state the
+    // protocol gap rather than implying web-tool coverage.
+    // ------------------------------------------------------------------
+    void CapabilityObservationAndOriginClassification()
+    {
+        auto const observation = ObserveNativeWebToolProtocol();
+        Expect(!observation.searchEventsExposed,
+               "no native search events are exposed by the adapter protocol today");
+        Expect(!observation.fetchEventsExposed,
+               "no native fetch events are exposed by the adapter protocol today");
+        Expect(observation.reasonEn.find("no native web-search or web-fetch event") !=
+                   std::string::npos,
+               "the missing observation is named precisely");
+        Expect(observation.reasonEn.find("VERIFIED") != std::string::npos,
+               "the consequence for verification is stated");
+
+        using mayasaba::research::ClassifyResearchSourceOrigin;
+        using mayasaba::research::ResearchSourceRetrieval;
+        Expect(ClassifyResearchSourceOrigin("web-search-snippet") ==
+                   ResearchSourceRetrieval::SearchSnippet,
+               "a snippet origin is classified as a snippet");
+        Expect(ClassifyResearchSourceOrigin("Web-Fetched-Page") ==
+                   ResearchSourceRetrieval::FetchedPage,
+               "classification is case-insensitive");
+        Expect(ClassifyResearchSourceOrigin("web") == ResearchSourceRetrieval::Unspecified,
+               "the older generic web origin names no retrieval kind");
+        Expect(ClassifyResearchSourceOrigin("repository") == ResearchSourceRetrieval::Unspecified,
+               "a local origin names no web retrieval kind");
+    }
+
+    // ------------------------------------------------------------------
+    // 16. A legacy storage key resolves through the project record to the
+    // canonical domain UUID for MCF identity; the legacy key is never the
+    // transport identity, while the research record keeps the caller's key.
+    // ------------------------------------------------------------------
+    void LegacyProjectKeyResolvesDomainIdentity()
+    {
+        auto const folder = FreshFolder("research-engine-legacy-domain");
+        {
+            Storage store(folder / "research.db");
+            std::string const legacyKey = "legacy-project-key";
+            store.BindProject(legacyKey, "Research", "C:/Projects/Research");
+            auto const project = store.Project(legacyKey);
+            Expect(project.has_value(), "the legacy project record is readable");
+            std::string const domainId = project ? project->domainId : std::string{};
+            Expect(mayasaba::canonical::IsCanonicalUuid(domainId),
+                   "the project record carries a canonical domain identity");
+            Expect(domainId != legacyKey, "the domain identity is not the legacy key");
+
+            FakeDispatcher fake;
+            for (char const* key : kResearchCliKeys)
+                fake.outputs[key] = Block("The answer is in the document.", {});
+
+            ResearchRequest request = Request("session-legacy-domain");
+            request.projectId = legacyKey;
+            auto const outcome = ConductResearch(store, fake.Fn(), request);
+            Expect(outcome.state == "COMPLETE", "research conducts for a legacy-keyed project");
+            for (auto const& recorded : outcome.dispatches)
+            {
+                auto const outbox = store.LoadMcfOutboxEnvelope(recorded.envelopeId);
+                Expect(outbox.has_value(), "the outbox record exists");
+                if (outbox)
+                    Expect(outbox->envelope.projectId == domainId,
+                           "MCF names the project's domain UUID, never the legacy key");
+            }
+            Expect(store.LoadResearchSessions(legacyKey).size() == 1,
+                   "the research record keeps the caller's project identity");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
 }
 
 int main()
@@ -661,6 +1195,17 @@ int main()
     Run("3a prompt isolation", &PromptIsolation);
     Run("5 unauthorized refusal", &UnauthorizedRefused);
     Run("6 round-trip and projection", &RoundTripProjection);
+    Run("7 durable receipt before dispatch", &DurablePromptReceiptBeforeDispatch);
+    Run("8 failed dispatch dead-letters once", &FailedDispatchDeadLettersOnce);
+    Run("9 unavailable leaves a dead letter", &UnavailableLeavesDeadLetter);
+    Run("10 non-UUID project refused", &NonUuidProjectRefused);
+    Run("11 repeated session refused", &RepeatedSessionRefused);
+    Run("12 CLI-reported fetch stays unverified", &CliReportedFetchStaysUnverified);
+    Run("13 controller-observed fetch verifies", &ControllerObservedFetchVerifies);
+    Run("14 snippet and digest rules", &SnippetAndDigestRules);
+    Run("15 capability observation and origin classification",
+        &CapabilityObservationAndOriginClassification);
+    Run("16 legacy key resolves domain identity", &LegacyProjectKeyResolvesDomainIdentity);
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_cases << " groups executed, "
               << g_checks << " checks, " << g_failures << " failure(s)\n";

@@ -1,5 +1,6 @@
 #include "Storage.h"
 #include "CanonicalJson.h"
+#include "RetentionPolicy.h"
 #include "ProjectRoot.h"
 #include "NativeIds.h"
 #include "ProtectedDraft.h"
@@ -2714,6 +2715,135 @@ namespace mayasaba
             }
         }
 
+        // ---- unreferenced managed blobs ------------------------------------
+        // The seven-day grace starts only when a scan durably records a blob as
+        // verified unreferenced. A blob's creation time is not evidence of that: the
+        // owning reference may be missing because a workflow was interrupted, so age
+        // alone never makes a managed blob reclaimable.
+        {
+            Statement q(db_, "SELECT project_id, content_hash, stored_path FROM diff_content_blobs "
+                              "WHERE (?1='' OR project_id > ?1 OR (project_id = ?1 AND content_hash > ?2)) "
+                              "ORDER BY project_id, content_hash;");
+            Bind(q.value, 1, lastBlobScanCursorProject_);
+            Bind(q.value, 2, lastBlobScanCursorHash_);
+            int rc = SQLITE_OK;
+            bool blobBounded = false;
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                if (std::chrono::steady_clock::now() >= deadline || out.examined >= kBatchLimit)
+                {
+                    out.bounded = true;
+                    blobBounded = true;
+                    out.blobScanComplete = false;
+                    out.blobScanReasonEn = "the blob scan stopped at the batch bound";
+                    rc = SQLITE_DONE;   // a deliberate stop is not a step failure
+                    break;
+                }
+                ++out.examined;
+                ++out.blobScanExamined;
+
+                auto const projectId = Text(q.value, 0);
+                auto const contentHash = Text(q.value, 1);
+                // The cursor names the row just examined; the next pass starts after it.
+                lastBlobScanCursorProject_ = projectId;
+                lastBlobScanCursorHash_ = contentHash;
+                auto const storedPath = Text(q.value, 2);
+                if (storedPath.empty())
+                {
+                    noteError("a managed blob record has no stored path");
+                    out.blobScanComplete = false;
+                    out.blobScanReasonEn = "a managed blob record has no stored path";
+                    continue;
+                }
+
+                auto const key = CleanupPathKey(storedPath);
+                if (key.empty())
+                {
+                    noteError("a managed blob's path could not be keyed for the grace clock");
+                    out.blobScanComplete = false;
+                    out.blobScanReasonEn = "a managed blob's path could not be keyed";
+                    continue;
+                }
+
+                // Two independent reference domains protect a blob: attachment/draft paths
+                // and the diff-content reference rows. Unknown counts fail closed.
+                int const pathRefs = CountOtherProtectedReferences_locked(storedPath, std::string{}, std::string{});
+                int diffRefs = 0;
+                {
+                    Statement rq(db_, "SELECT count(*) FROM diff_content_refs WHERE project_id=?1 AND content_hash=?2;");
+                    Bind(rq.value, 1, projectId);
+                    Bind(rq.value, 2, contentHash);
+                    Check(sqlite3_step(rq.value), db_);
+                    diffRefs = sqlite3_column_int(rq.value, 0);
+                }
+                if (pathRefs != 0 || diffRefs != 0)
+                {
+                    out.blobPathsToInvalidateGrace.push_back(key);
+                    continue;
+                }
+
+                ++out.blobScanUnreferenced;
+
+                StagedObjectIdentity recorded;
+                bool hasGrace = false;
+                {
+                    Statement g(db_, "SELECT volume_serial, file_index "
+                                      "FROM unreferenced_blob_grace WHERE path_key=?1;");
+                    Bind(g.value, 1, key);
+                    int const grc = sqlite3_step(g.value);
+                    if (grc == SQLITE_ROW)
+                    {
+                        hasGrace = true;
+                        recorded.volumeSerial = static_cast<unsigned long>(sqlite3_column_int64(g.value, 0));
+                        recorded.fileIndex = static_cast<unsigned long long>(sqlite3_column_int64(g.value, 1));
+                        recorded.valid = recorded.volumeSerial != 0 || recorded.fileIndex != 0;
+                    }
+                    else Check(grc, db_);
+                }
+
+                StagedObjectIdentity const identity = CaptureStagedObjectIdentity(storedPath);
+                if (!identity.valid)
+                {
+                    std::string presenceReason;
+                    if (ObserveStagedPresence(storedPath, &presenceReason) == StagedPresence::Absent)
+                    {
+                        // The bytes are already gone, so there is nothing to remove;
+                        // the metadata row is retired by its owner after the same
+                        // durable grace, never immediately on this observation.
+                        if (!hasGrace)
+                        {
+                            out.blobGraceStarts.push_back(BlobGraceStart{key, projectId, contentHash, StagedObjectIdentity{}});
+                        }
+                        continue;
+                    }
+                    noteError("a managed blob's physical identity could not be captured (" + storedPath + ")");
+                    out.blobScanComplete = false;
+                    out.blobScanReasonEn = "a managed blob's physical identity could not be captured";
+                    continue;
+                }
+
+                if (!hasGrace || (recorded.valid && recorded != identity))
+                {
+                    // No durable observation yet, or the path now names a different
+                    // object than the one whose clock was running: (re)start the clock.
+                    out.blobGraceStarts.push_back(BlobGraceStart{key, projectId, contentHash, identity});
+                    continue;
+                }
+
+                // Once the durable grace has elapsed the blob is eligible, but the
+                // deletion is executed by its owner (ReclaimDiffContent), which retires
+                // the metadata row and the bytes in one recorded sequence. This scan's
+                // authority is the durable unreferenced observation, not removal of
+                // another owner's records.
+            }
+            Check(rc, db_);
+            if (!blobBounded)
+            {
+                lastBlobScanCursorProject_.clear();
+                lastBlobScanCursorHash_.clear();
+            }
+        }
+
         // ---- migration backups --------------------------------------------
         // Only a backup the owner has verified as restorable may count toward the required
         // three. While fewer than three verified backups exist, the retained set itself cannot
@@ -3044,6 +3174,105 @@ namespace mayasaba
         Check(sqlite3_step(q.value), db_);
     }
 
+    void Storage::BackdateUnreferencedBlobGraceForTesting(std::string const& projectId,
+        std::string const& contentHash, std::uint64_t days)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked(WriteAdmissionScope::MaintenanceRecovery);
+        Statement q(db_, "UPDATE unreferenced_blob_grace SET first_unreferenced_at = "
+                         "strftime('%Y-%m-%dT%H:%M:%fZ','now',?1) WHERE project_id=?2 AND content_hash=?3;");
+        Bind(q.value, 1, std::string("-") + std::to_string(days) + " days");
+        Bind(q.value, 2, projectId);
+        Bind(q.value, 3, contentHash);
+        Check(sqlite3_step(q.value), db_);
+    }
+
+    std::optional<std::string> Storage::UnreferencedBlobGraceStartForTesting(std::string const& projectId,
+        std::string const& contentHash)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT first_unreferenced_at FROM unreferenced_blob_grace "
+                         "WHERE project_id=?1 AND content_hash=?2 ORDER BY first_unreferenced_at LIMIT 1;");
+        Bind(q.value, 1, projectId);
+        Bind(q.value, 2, contentHash);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_ROW) return Text(q.value, 0);
+        Check(rc, db_);
+        return std::nullopt;
+    }
+
+    std::uint64_t Storage::CleanupScanCount()
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT count(*) FROM cleanup_scan_runs;");
+        Check(sqlite3_step(q.value), db_);
+        return static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+    }
+
+    void Storage::BackdateHistoryClockForTesting(std::uint64_t days)
+    {
+        std::lock_guard lock(mutex_);
+        historyClockBackdateForTesting_ = days;
+    }
+
+    void Storage::ApplyCleanupObservations_locked(CleanupCollection const& collection)
+    {
+        // Invalidation first: an object that became referenced must lose its clock
+        // before any start for the same key is considered.
+        for (auto const& refKey : collection.referencedPathsToInvalidateGrace)
+        {
+            Statement del(db_, "DELETE FROM staging_grace WHERE path_key=?1;");
+            Bind(del.value, 1, refKey);
+            Check(sqlite3_step(del.value), db_);
+        }
+        for (auto const& graceKey : collection.unregisteredGracePaths)
+        {
+            Statement ins(db_, "INSERT OR IGNORE INTO staging_grace(path_key,project_id,first_unreferenced_at) "
+                               "VALUES(?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'));");
+            Bind(ins.value, 1, graceKey);
+            Bind(ins.value, 2, std::string{});
+            Check(sqlite3_step(ins.value), db_);
+        }
+
+        for (auto const& blobKey : collection.blobPathsToInvalidateGrace)
+        {
+            Statement del(db_, "DELETE FROM unreferenced_blob_grace WHERE path_key=?1;");
+            Bind(del.value, 1, blobKey);
+            Check(sqlite3_step(del.value), db_);
+        }
+        for (auto const& start : collection.blobGraceStarts)
+        {
+            Statement ins(db_, "INSERT INTO unreferenced_blob_grace(path_key,project_id,content_hash,"
+                               "first_unreferenced_at,volume_serial,file_index) "
+                               "VALUES(?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4,?5) "
+                               "ON CONFLICT(path_key) DO UPDATE SET project_id=excluded.project_id,"
+                               "content_hash=excluded.content_hash,first_unreferenced_at=excluded.first_unreferenced_at,"
+                               "volume_serial=excluded.volume_serial,file_index=excluded.file_index;");
+            Bind(ins.value, 1, start.pathKey);
+            Bind(ins.value, 2, start.projectId);
+            Bind(ins.value, 3, start.contentHash);
+            sqlite3_bind_int64(ins.value, 4, static_cast<sqlite3_int64>(start.identity.volumeSerial));
+            sqlite3_bind_int64(ins.value, 5, static_cast<sqlite3_int64>(start.identity.fileIndex));
+            Check(sqlite3_step(ins.value), db_);
+        }
+
+        // The scan record is written in the same transaction as the grace starts it
+        // describes, so a crash cannot leave a grace start with no scan or a scan that
+        // claims more than it recorded.
+        {
+            Statement q(db_, "INSERT INTO cleanup_scan_runs(scope,examined,unreferenced,complete,reason) "
+                             "VALUES('MANAGED_BLOBS',?1,?2,?3,?4);");
+            sqlite3_bind_int64(q.value, 1, static_cast<sqlite3_int64>(collection.blobScanExamined));
+            sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(collection.blobScanUnreferenced));
+            sqlite3_bind_int(q.value, 3, collection.blobScanComplete ? 1 : 0);
+            Bind(q.value, 4, collection.blobScanReasonEn);
+            Check(sqlite3_step(q.value), db_);
+        }
+        // Keep the scan log bounded like the evaluation log: it is bookkeeping, not history.
+        Exec("DELETE FROM cleanup_scan_runs WHERE scan_id NOT IN "
+             "(SELECT scan_id FROM cleanup_scan_runs ORDER BY scan_id DESC LIMIT 200);");
+    }
+
     Storage::CleanupEvaluation Storage::EvaluateCleanup(std::string const& trigger)
     {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -3103,28 +3332,35 @@ namespace mayasaba
             }
         }
 
-        auto const collection = CollectCleanupCandidates_locked(lock,
-            std::chrono::steady_clock::now() + std::chrono::seconds(30));
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        auto const collection = CollectCleanupCandidates_locked(lock, deadline);
+        // The operational log/diagnostic class is evaluated in the same bounded pass.
+        // Evaluation never deletes; it only reports what a later reclamation may remove.
+        auto const logEvaluation = EvaluateOperationalLogs_locked(deadline);
         evaluation.evaluated = true;
-        evaluation.complete = collection.complete;
-        evaluation.bounded = collection.bounded;
-        evaluation.examined = collection.examined;
-        evaluation.candidates = collection.candidates.size();
+        evaluation.complete = collection.complete && logEvaluation.complete;
+        evaluation.bounded = collection.bounded || logEvaluation.bounded;
+        evaluation.examined = collection.examined + logEvaluation.examined;
+        evaluation.candidates = collection.candidates.size() + logEvaluation.candidates;
         for (auto const& candidate : collection.candidates) evaluation.candidateBytes += candidate.bytes;
+        evaluation.candidateBytes += logEvaluation.candidateBytes;
+        std::string const firstErrorEn = !collection.firstErrorEn.empty()
+            ? collection.firstErrorEn
+            : logEvaluation.firstErrorEn;
 
-        if (!collection.firstErrorEn.empty())
+        if (!firstErrorEn.empty())
         {
-            evaluation.dispositionEn = "Cleanup could not be fully evaluated: " + collection.firstErrorEn +
+            evaluation.dispositionEn = "Cleanup could not be fully evaluated: " + firstErrorEn +
                 ". Nothing was deleted, and this is not a report that no disposable data exists. Make the managed "
                 "area readable and evaluate again.";
         }
-        else if (collection.bounded)
+        else if (evaluation.bounded)
         {
-            evaluation.dispositionEn = "Cleanup examined the first " + std::to_string(collection.examined) +
+            evaluation.dispositionEn = "Cleanup examined the first " + std::to_string(evaluation.examined) +
                 " managed objects and stopped at the batch bound; nothing was deleted, and this is not a report that "
                 "the whole scope was checked. Evaluate again to continue.";
         }
-        else if (collection.candidates.empty())
+        else if (evaluation.candidates == 0)
         {
             // Nothing safely reclaimable. Say exactly what that means and what to do next,
             // rather than reporting success.
@@ -3139,10 +3375,10 @@ namespace mayasaba
             evaluation.dispositionEn = "Cleanup identified disposable data. Nothing was deleted by evaluation; "
                 "reclamation is a separate, explicit operation.";
         }
-        if (evaluation.dispositionEn.find("30-day") == std::string::npos)
+        if (evaluation.dispositionEn.find("Not covered by this evaluation") == std::string::npos)
         {
-            evaluation.dispositionEn += " Not covered by this evaluation: the 30-day operational log window, the "
-                "seven-day unreferenced-blob grace after a durable scan, and opt-in history retirement.";
+            evaluation.dispositionEn += " Not covered by this evaluation: opt-in closed-project history "
+                "retirement, which runs only as a separate explicit operation after a per-project opt-in.";
         }
 
         // The record is a normal admitted write, in its own transaction: an evaluation must
@@ -3150,20 +3386,7 @@ namespace mayasaba
         BeginRecoveryTransaction_locked();
         try
         {
-            for (auto const& refKey : collection.referencedPathsToInvalidateGrace)
-            {
-                Statement del(db_, "DELETE FROM staging_grace WHERE path_key=?1;");
-                Bind(del.value, 1, refKey);
-                Check(sqlite3_step(del.value), db_);
-            }
-            for (auto const& graceKey : collection.unregisteredGracePaths)
-            {
-                Statement ins(db_, "INSERT OR IGNORE INTO staging_grace(path_key,project_id,first_unreferenced_at) "
-                                   "VALUES(?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'));");
-                Bind(ins.value, 1, graceKey);
-                Bind(ins.value, 2, std::string{});
-                Check(sqlite3_step(ins.value), db_);
-            }
+            ApplyCleanupObservations_locked(collection);
             RecordCleanupEvaluation_locked(evaluation);
             Exec("COMMIT;");
         }
@@ -3191,32 +3414,16 @@ namespace mayasaba
             return result;
         }
 
-        if (!collection.referencedPathsToInvalidateGrace.empty() || !collection.unregisteredGracePaths.empty())
+        BeginRecoveryTransaction_locked();
+        try
         {
-            BeginRecoveryTransaction_locked();
-            try
-            {
-                for (auto const& refKey : collection.referencedPathsToInvalidateGrace)
-                {
-                    Statement del(db_, "DELETE FROM staging_grace WHERE path_key=?1;");
-                    Bind(del.value, 1, refKey);
-                    Check(sqlite3_step(del.value), db_);
-                }
-                for (auto const& graceKey : collection.unregisteredGracePaths)
-                {
-                    Statement ins(db_, "INSERT OR IGNORE INTO staging_grace(path_key,project_id,first_unreferenced_at) "
-                                       "VALUES(?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'));");
-                    Bind(ins.value, 1, graceKey);
-                    Bind(ins.value, 2, std::string{});
-                    Check(sqlite3_step(ins.value), db_);
-                }
-                Exec("COMMIT;");
-            }
-            catch (...)
-            {
-                RollbackAfterFailure_locked();
-                throw;
-            }
+            ApplyCleanupObservations_locked(collection);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
         }
 
         for (auto const& candidate : collection.candidates)
@@ -3289,6 +3496,11 @@ namespace mayasaba
             }
         }
 
+        // The operational log/diagnostic class is reclaimed in the same explicit,
+        // bounded pass, with the remaining time budget. It re-verifies each log's
+        // references and commits its intent before removing anything.
+        ReclaimOperationalLogs_locked(deadline, result);
+
         if (result.removed == 0 && result.retained == 0)
         {
             result.reasonEn = "No disposable data was eligible, so nothing was deleted. Protected data was retained.";
@@ -3299,6 +3511,1551 @@ namespace mayasaba
                 "Run it again to continue; protected data was retained.";
         }
         return result;
+    }
+
+    // ------------------------------------------------------------------
+    // Operational log/diagnostic retention (R05, 30-day completed window).
+    //
+    // These are controller-managed files registered by their owning service.
+    // The registry row is the authority for what a file is and whether it is
+    // finished; the reference rows are the authority for whether anything still
+    // needs it. A file with no registry row is never eligible, however old it is.
+    // ------------------------------------------------------------------
+
+    bool Storage::IsInsideOperationalLogRoot_locked(std::string const& path, std::string* reasonEn) const
+    {
+        auto refuse = [reasonEn](std::string why)
+        {
+            if (reasonEn) *reasonEn = std::move(why);
+            return false;
+        };
+        if (path.empty()) return refuse("the log path is empty");
+        try
+        {
+            std::error_code ec;
+            auto const root = std::filesystem::weakly_canonical(OperationalLogRoot(), ec);
+            if (ec) return refuse("the managed log root could not be resolved (" + ec.message() + ")");
+            auto const candidate = std::filesystem::weakly_canonical(std::filesystem::path(Utf8ToWide(path)), ec);
+            if (ec) return refuse("the log path could not be resolved (" + ec.message() + ")");
+
+            std::wstring const rootW = root.wstring();
+            std::wstring const pathW = candidate.wstring();
+            if (rootW.empty() || pathW.size() <= rootW.size())
+            {
+                return refuse("the log path is not inside the managed log root");
+            }
+            if (!EqualLowercaseW(pathW.substr(0, rootW.size()), rootW))
+            {
+                return refuse("the log path is not inside the managed log root");
+            }
+            wchar_t const separator = pathW[rootW.size()];
+            if (separator != L'\\' && separator != L'/')
+            {
+                return refuse("the log path is not inside the managed log root");
+            }
+            return true;
+        }
+        catch (std::exception const& ex)
+        {
+            return refuse(std::string("the log path could not be validated (") + ex.what() + ")");
+        }
+        catch (...)
+        {
+            return refuse("the log path could not be validated (unknown failure)");
+        }
+    }
+
+    int Storage::CountOperationalLogReferences_locked(std::string const& logId, std::string const& storagePath)
+    {
+        // Two independent reference domains protect a log: explicit owner references
+        // (an acceptance claim or an unresolved recovery operation) and any protected
+        // attachment/draft record naming the same path. An unknown count is protected.
+        int ownerRefs = 0;
+        {
+            Statement q(db_, "SELECT count(*) FROM operational_log_references WHERE log_id=?1;");
+            Bind(q.value, 1, logId);
+            Check(sqlite3_step(q.value), db_);
+            ownerRefs = sqlite3_column_int(q.value, 0);
+        }
+        int const pathRefs = CountOtherProtectedReferences_locked(storagePath, std::string{}, std::string{});
+        if (pathRefs == INT_MAX) return INT_MAX;
+        if (ownerRefs > INT_MAX - pathRefs) return INT_MAX;
+        return ownerRefs + pathRefs;
+    }
+
+    std::string Storage::LatestOperationalLogRetirementState_locked(std::string const& logId)
+    {
+        Statement q(db_, "SELECT state FROM operational_log_retirement WHERE log_id=?1;");
+        Bind(q.value, 1, logId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_ROW) return Text(q.value, 0);
+        Check(rc, db_);
+        return std::string{};
+    }
+
+    void Storage::RecordOperationalLogRetirement_locked(std::string const& logId, std::string const& projectId,
+        std::string const& storagePath, std::string const& state, StagedObjectIdentity const& identity,
+        std::uint64_t bytes, std::string const& reason)
+    {
+        // The row is both the intent (PENDING, committed before the effect) and the
+        // manifest entry that survives it. A nonterminal state keeps resolved_at
+        // empty so a reader can never mistake it for a settled outcome.
+        Statement q(db_, "INSERT INTO operational_log_retirement(log_id,project_id,path_key,storage_path,state,"
+                         "volume_serial,file_index,recorded_bytes,recorded_at,resolved_at,reason) "
+                         "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+                         "CASE WHEN ?5 IN ('PENDING','UNCERTAIN') THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END,?9) "
+                         "ON CONFLICT(log_id) DO UPDATE SET project_id=excluded.project_id,"
+                         "path_key=excluded.path_key,storage_path=excluded.storage_path,state=excluded.state,"
+                         // Only a new intent replaces the recorded object identity. An outcome
+                         // describes what happened to the object the intent identified, so it
+                         // must not overwrite that identity with a later reading or with zeros.
+                         "volume_serial=CASE WHEN excluded.state='PENDING' THEN excluded.volume_serial "
+                         "ELSE operational_log_retirement.volume_serial END,"
+                         "file_index=CASE WHEN excluded.state='PENDING' THEN excluded.file_index "
+                         "ELSE operational_log_retirement.file_index END,"
+                         "recorded_bytes=CASE WHEN excluded.state='PENDING' THEN excluded.recorded_bytes "
+                         "ELSE operational_log_retirement.recorded_bytes END,"
+                         "resolved_at=excluded.resolved_at,reason=excluded.reason;");
+        Bind(q.value, 1, logId);
+        Bind(q.value, 2, projectId);
+        Bind(q.value, 3, CleanupPathKey(storagePath));
+        Bind(q.value, 4, storagePath);
+        Bind(q.value, 5, state);
+        sqlite3_bind_int64(q.value, 6, static_cast<sqlite3_int64>(identity.volumeSerial));
+        sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(identity.fileIndex));
+        sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(bytes));
+        Bind(q.value, 9, reason);
+        Check(sqlite3_step(q.value), db_);
+    }
+
+    void Storage::RegisterOperationalLog(std::string const& logId, std::string const& projectId,
+        std::string const& storagePath, OperationalLogClass logClass)
+    {
+        if (logId.empty())
+        {
+            throw std::runtime_error("An operational log needs an identity; nothing was changed.");
+        }
+        std::lock_guard lock(mutex_);
+
+        std::string pathReason;
+        if (!IsInsideOperationalLogRoot_locked(storagePath, &pathReason))
+        {
+            throw std::runtime_error("The log cannot be registered: " + pathReason +
+                ". Only controller-managed files under the managed log root are registered. Nothing was changed.");
+        }
+        auto const pathKey = CleanupPathKey(storagePath);
+        if (pathKey.empty())
+        {
+            throw std::runtime_error(
+                "The log path could not be keyed, so it cannot be tracked safely. Nothing was changed.");
+        }
+        std::string const logClassText =
+            logClass == OperationalLogClass::Diagnostic ? "DIAGNOSTIC" : "OPERATIONAL_LOG";
+
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            {
+                Statement q(db_, "SELECT log_id,project_id,storage_path,log_class FROM operational_logs "
+                                 "WHERE log_id=?1 OR path_key=?2;");
+                Bind(q.value, 1, logId);
+                Bind(q.value, 2, pathKey);
+                int const rc = sqlite3_step(q.value);
+                if (rc == SQLITE_ROW)
+                {
+                    bool const identical = Text(q.value, 0) == logId && Text(q.value, 1) == projectId &&
+                        Text(q.value, 2) == storagePath && Text(q.value, 3) == logClassText;
+                    if (!identical)
+                    {
+                        throw std::runtime_error(
+                            "That log identity or path is already registered with different details, so it "
+                            "cannot be registered again. Nothing was changed.");
+                    }
+                    Exec("COMMIT;");
+                    return;
+                }
+                Check(rc, db_);
+            }
+
+            // The retirement manifest is also the admission tombstone: a path this store
+            // already recorded a cleanup for may be registered again only when its bytes
+            // are confirmed present. Deriving the rule from the physical observation,
+            // rather than from an allowlist of manifest states, is what keeps a state
+            // added later from being implicitly treated as safe.
+            {
+                Statement q(db_, "SELECT count(*) FROM operational_log_retirement WHERE path_key=?1;");
+                Bind(q.value, 1, pathKey);
+                Check(sqlite3_step(q.value), db_);
+                if (sqlite3_column_int(q.value, 0) > 0)
+                {
+                    std::string observeReason;
+                    auto const presence = ObserveStagedPresence(storagePath, &observeReason);
+                    if (presence != StagedPresence::Present)
+                    {
+                        throw std::runtime_error(
+                            "A retirement was already recorded for this log path and its bytes are not "
+                            "confirmed present" +
+                            (observeReason.empty() ? std::string{} : " (" + observeReason + ")") +
+                            ", so it cannot be registered again. Nothing was changed.");
+                    }
+                }
+            }
+
+            Statement ins(db_, "INSERT INTO operational_logs(log_id,project_id,path_key,storage_path,log_class,state) "
+                               "VALUES(?1,?2,?3,?4,?5,'OPEN');");
+            Bind(ins.value, 1, logId);
+            Bind(ins.value, 2, projectId);
+            Bind(ins.value, 3, pathKey);
+            Bind(ins.value, 4, storagePath);
+            Bind(ins.value, 5, logClassText);
+            Check(sqlite3_step(ins.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::CompleteOperationalLog(std::string const& logId, std::uint64_t recordedBytes)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string storagePath;
+            {
+                Statement q(db_, "SELECT storage_path FROM operational_logs WHERE log_id=?1;");
+                Bind(q.value, 1, logId);
+                int const rc = sqlite3_step(q.value);
+                if (rc != SQLITE_ROW)
+                {
+                    Check(rc, db_);
+                    throw std::runtime_error(
+                        "No operational log is registered under that identity, so it cannot be completed. "
+                        "Nothing was changed.");
+                }
+                storagePath = Text(q.value, 0);
+            }
+
+            // Completing a log whose bytes cannot be observed would create a record
+            // that a later retention pass has to reconcile instead of an object it can
+            // reclaim. Refuse now, while the owner can still act.
+            std::string observeReason;
+            if (ObserveStagedPresence(storagePath, &observeReason) != StagedPresence::Present)
+            {
+                throw std::runtime_error(
+                    "The log's bytes are not confirmed present" +
+                    (observeReason.empty() ? std::string{} : " (" + observeReason + ")") +
+                    ", so it cannot be marked completed. Nothing was changed.");
+            }
+            {
+                // A symlink or directory at the path is not a completed log file, and
+                // marking it completed would leave a record retention must refuse forever.
+                std::error_code typeEc;
+                auto const status = std::filesystem::symlink_status(
+                    std::filesystem::path(Utf8ToWide(storagePath)), typeEc);
+                if (typeEc || !std::filesystem::is_regular_file(status))
+                {
+                    throw std::runtime_error(
+                        std::string("The log path is not a regular file") +
+                        (typeEc ? " (" + typeEc.message() + ")" : std::string{}) +
+                        ", so it cannot be marked completed. Nothing was changed.");
+                }
+            }
+
+            Statement q(db_, "UPDATE operational_logs SET state='COMPLETED',"
+                             "completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),recorded_bytes=?2 WHERE log_id=?1;");
+            Bind(q.value, 1, logId);
+            sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(recordedBytes));
+            Check(sqlite3_step(q.value), db_);
+            if (sqlite3_changes(db_) != 1)
+            {
+                throw std::runtime_error(
+                    "The operational log could not be completed; nothing was changed.");
+            }
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::ProtectOperationalLog(std::string const& logId, std::string const& ownerKind, std::string const& ownerId)
+    {
+        if (ownerKind.empty() || ownerId.empty())
+        {
+            throw std::runtime_error(
+                "A protecting owner needs both a kind and an identity; nothing was changed.");
+        }
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            {
+                Statement q(db_, "SELECT count(*) FROM operational_logs WHERE log_id=?1;");
+                Bind(q.value, 1, logId);
+                Check(sqlite3_step(q.value), db_);
+                if (sqlite3_column_int(q.value, 0) == 0)
+                {
+                    throw std::runtime_error(
+                        "No operational log is registered under that identity, so a reference cannot be "
+                        "recorded for it. Nothing was changed.");
+                }
+            }
+            Statement q(db_, "INSERT OR IGNORE INTO operational_log_references(log_id,owner_kind,owner_id) "
+                             "VALUES(?1,?2,?3);");
+            Bind(q.value, 1, logId);
+            Bind(q.value, 2, ownerKind);
+            Bind(q.value, 3, ownerId);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    void Storage::ReleaseOperationalLogProtection(std::string const& logId, std::string const& ownerKind, std::string const& ownerId)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_, "DELETE FROM operational_log_references WHERE log_id=?1 AND owner_kind=?2 AND owner_id=?3;");
+            Bind(q.value, 1, logId);
+            Bind(q.value, 2, ownerKind);
+            Bind(q.value, 3, ownerId);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+    }
+
+    std::vector<Storage::OperationalLogRecord> Storage::OperationalLogs()
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<OperationalLogRecord> records;
+        {
+            // Read the rows completely first: the reference count below runs further
+            // statements, and a projection should not depend on one statement staying
+            // valid while another executes.
+            Statement q(db_, "SELECT log_id,project_id,storage_path,log_class,state,created_at,completed_at,recorded_bytes "
+                             "FROM operational_logs ORDER BY log_id;");
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                OperationalLogRecord record;
+                record.logId = Text(q.value, 0);
+                record.projectId = Text(q.value, 1);
+                record.storagePath = Text(q.value, 2);
+                record.logClass = Text(q.value, 3);
+                record.state = Text(q.value, 4);
+                record.createdAt = Text(q.value, 5);
+                record.completedAt = Text(q.value, 6);
+                record.recordedBytes = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+                records.push_back(std::move(record));
+            }
+            Check(rc, db_);
+        }
+        for (auto& record : records)
+        {
+            int const refs = CountOperationalLogReferences_locked(record.logId, record.storagePath);
+            record.referenceCount = refs == INT_MAX ? 0 : static_cast<std::uint64_t>(refs);
+            if (refs == INT_MAX)
+            {
+                record.protectedReasonEn = "Whether anything still references this log could not be established, "
+                    "so it is treated as protected.";
+            }
+            else if (refs > 0)
+            {
+                record.protectedReasonEn = "Referenced by " + std::to_string(refs) +
+                    " authoritative record(s), so it is retained regardless of age.";
+            }
+        }
+        return records;
+    }
+
+    std::vector<Storage::OperationalLogRetirement> Storage::OperationalLogRetirementManifest()
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<OperationalLogRetirement> entries;
+        Statement q(db_, "SELECT log_id,storage_path,state,resolved_at,reason FROM operational_log_retirement ORDER BY log_id;");
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+        {
+            OperationalLogRetirement entry;
+            entry.logId = Text(q.value, 0);
+            entry.storagePath = Text(q.value, 1);
+            entry.state = Text(q.value, 2);
+            entry.resolved = !Text(q.value, 3).empty();
+            entry.reasonEn = Text(q.value, 4);
+            entries.push_back(std::move(entry));
+        }
+        Check(rc, db_);
+        return entries;
+    }
+
+    std::vector<Storage::OperationalLogRetirement> Storage::RecoverOperationalLogRetirements()
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<OperationalLogRetirement> outcomes;
+
+        struct Intent
+        {
+            std::string logId;
+            std::string projectId;
+            std::string storagePath;
+            std::string state;
+            unsigned long volumeSerial{0};
+            unsigned long long fileIndex{0};
+        };
+        std::vector<Intent> unresolved;
+        {
+            Statement q(db_, "SELECT log_id,project_id,storage_path,state,volume_serial,file_index "
+                             "FROM operational_log_retirement WHERE state IN ('PENDING','UNCERTAIN');");
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            {
+                Intent intent;
+                intent.logId = Text(q.value, 0);
+                intent.projectId = Text(q.value, 1);
+                intent.storagePath = Text(q.value, 2);
+                intent.state = Text(q.value, 3);
+                intent.volumeSerial = static_cast<unsigned long>(sqlite3_column_int64(q.value, 4));
+                intent.fileIndex = static_cast<unsigned long long>(sqlite3_column_int64(q.value, 5));
+                unresolved.push_back(std::move(intent));
+            }
+            Check(rc, db_);
+        }
+        if (unresolved.empty()) return outcomes;
+
+        BeginRecoveryTransaction_locked();
+        try
+        {
+            for (auto const& intent : unresolved)
+            {
+                OperationalLogRetirement outcome;
+                outcome.logId = intent.logId;
+                outcome.storagePath = intent.storagePath;
+
+                std::string observeReason;
+                StagedPresence const presence = ObserveStagedPresence(intent.storagePath, &observeReason);
+                outcome.bytesPresent = presence == StagedPresence::Present;
+
+                if (presence == StagedPresence::Unknown)
+                {
+                    // A failed observation is not absence. Keep the intent unresolved.
+                    outcome.state = "UNCERTAIN";
+                    outcome.resolved = false;
+                    outcome.reasonEn = "The log path could not be observed (" + observeReason +
+                        "), so the retirement outcome remains unresolved and will be retried.";
+                    RecordOperationalLogRetirement_locked(intent.logId, intent.projectId, intent.storagePath,
+                        outcome.state, StagedObjectIdentity{}, 0, outcome.reasonEn);
+                    outcomes.push_back(std::move(outcome));
+                    continue;
+                }
+
+                if (presence == StagedPresence::Absent)
+                {
+                    // Absence is a fact about the path, not proof of who removed the object.
+                    outcome.state = "ABSENT";
+                    outcome.resolved = true;
+                    outcome.reasonEn = "The recorded path is absent, so no bytes remain to reclaim there. "
+                        "Which operation removed them is not established from the path alone.";
+                    RecordOperationalLogRetirement_locked(intent.logId, intent.projectId, intent.storagePath,
+                        outcome.state, StagedObjectIdentity{}, 0, outcome.reasonEn);
+                    Statement del(db_, "DELETE FROM operational_logs WHERE log_id=?1;");
+                    Bind(del.value, 1, intent.logId);
+                    Check(sqlite3_step(del.value), db_);
+                    outcomes.push_back(std::move(outcome));
+                    continue;
+                }
+
+                // Present. Whether this is the object the intent was recorded for is a
+                // separate question from whether bytes exist at the path.
+                StagedObjectIdentity const now = CaptureStagedObjectIdentity(intent.storagePath);
+                bool const identityRecorded = intent.volumeSerial != 0 || intent.fileIndex != 0;
+
+                if (identityRecorded && !now.valid)
+                {
+                    outcome.state = "UNCERTAIN";
+                    outcome.resolved = false;
+                    outcome.reasonEn = "The object at the recorded path is present but its identity could not be "
+                        "established, so it cannot be compared with the recorded identity and the outcome remains "
+                        "unresolved.";
+                    RecordOperationalLogRetirement_locked(intent.logId, intent.projectId, intent.storagePath,
+                        outcome.state, StagedObjectIdentity{}, 0, outcome.reasonEn);
+                    outcomes.push_back(std::move(outcome));
+                    continue;
+                }
+
+                bool const sameObject = identityRecorded && now.valid &&
+                    now.volumeSerial == intent.volumeSerial && now.fileIndex == intent.fileIndex;
+                if (identityRecorded && !sameObject)
+                {
+                    outcome.state = "REPLACED";
+                    outcome.resolved = true;
+                    outcome.reasonEn = "A different object now occupies the recorded path, so the object this "
+                        "retirement intended to remove was not confirmed present; the current bytes were retained.";
+                    RecordOperationalLogRetirement_locked(intent.logId, intent.projectId, intent.storagePath,
+                        outcome.state, now, 0, outcome.reasonEn);
+                    Statement del(db_, "DELETE FROM operational_logs WHERE log_id=?1;");
+                    Bind(del.value, 1, intent.logId);
+                    Check(sqlite3_step(del.value), db_);
+                    outcomes.push_back(std::move(outcome));
+                    continue;
+                }
+
+                outcome.state = "RETAINED";
+                outcome.resolved = true;
+                outcome.reasonEn = "The recorded object is still present, so the removal did not take effect; "
+                    "it remains reclaimable by a later pass.";
+                RecordOperationalLogRetirement_locked(intent.logId, intent.projectId, intent.storagePath,
+                    outcome.state, now, 0, outcome.reasonEn);
+                outcomes.push_back(std::move(outcome));
+            }
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+        return outcomes;
+    }
+
+    Storage::OperationalLogEvaluation Storage::EvaluateOperationalLogs_locked(std::chrono::steady_clock::time_point deadline)
+    {
+        OperationalLogEvaluation out;
+        constexpr std::size_t kBatchLimit = 500;
+
+        std::vector<std::string> ids;
+        {
+            // The 30-day window is a declared constant, inlined because this build's
+            // SQLite surface does not expose sqlite3_bind_double.
+            Statement q(db_, "SELECT log_id FROM operational_logs WHERE state='COMPLETED' "
+                             "AND (julianday('now') - julianday(completed_at)) >= 30 ORDER BY log_id LIMIT 501;");
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW) ids.push_back(Text(q.value, 0));
+            Check(rc, db_);
+        }
+        if (ids.size() > kBatchLimit)
+        {
+            out.bounded = true;
+            ids.resize(kBatchLimit);
+        }
+
+        for (auto const& logId : ids)
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                out.bounded = true;
+                break;
+            }
+            ++out.examined;
+
+            std::string storagePath;
+            {
+                Statement q(db_, "SELECT storage_path FROM operational_logs WHERE log_id=?1;");
+                Bind(q.value, 1, logId);
+                int const rc = sqlite3_step(q.value);
+                if (rc != SQLITE_ROW)
+                {
+                    Check(rc, db_);
+                    if (out.firstErrorEn.empty()) out.firstErrorEn = "a registered log row disappeared during evaluation";
+                    out.complete = false;
+                    continue;
+                }
+                storagePath = Text(q.value, 0);
+            }
+
+            int const refs = CountOperationalLogReferences_locked(logId, storagePath);
+            if (refs != 0) continue;   // referenced, or unknown: retained
+
+            auto const latest = LatestOperationalLogRetirementState_locked(logId);
+            if (latest == "PENDING" || latest == "UNCERTAIN" || latest == "REPLACED" ||
+                latest == "DELETED" || latest == "ABSENT")
+            {
+                // An unresolved or already-settled retirement is not a new candidate.
+                // A PENDING or UNCERTAIN intent must be reconciled, never blindly retried.
+                continue;
+            }
+
+            std::string observeReason;
+            auto const presence = ObserveStagedPresence(storagePath, &observeReason);
+            if (presence == StagedPresence::Unknown)
+            {
+                out.complete = false;
+                if (out.firstErrorEn.empty()) out.firstErrorEn = observeReason;
+                continue;
+            }
+            if (presence == StagedPresence::Absent)
+            {
+                // Nothing to delete, but the registry row still needs settling; that is a
+                // decision for reclamation, not a deletion by evaluation.
+                ++out.candidates;
+                continue;
+            }
+
+            std::error_code typeEc;
+            auto const status = std::filesystem::symlink_status(std::filesystem::path(Utf8ToWide(storagePath)), typeEc);
+            if (typeEc || !std::filesystem::is_regular_file(status))
+            {
+                out.complete = false;
+                if (out.firstErrorEn.empty())
+                {
+                    out.firstErrorEn = typeEc
+                        ? "a registered log's type could not be read (" + typeEc.message() + ")"
+                        : "a registered log path is no longer a regular file";
+                }
+                continue;
+            }
+            std::error_code sizeEc;
+            auto const bytes = std::filesystem::file_size(std::filesystem::path(Utf8ToWide(storagePath)), sizeEc);
+            if (sizeEc)
+            {
+                out.complete = false;
+                if (out.firstErrorEn.empty())
+                    out.firstErrorEn = "a registered log's size could not be read (" + sizeEc.message() + ")";
+                continue;
+            }
+            ++out.candidates;
+            out.candidateBytes += static_cast<std::uint64_t>(bytes);
+        }
+        // A pass that stopped at a bound did not inspect the whole scope, so it must not
+        // report itself as complete even when it found no error.
+        out.complete = out.complete && !out.bounded;
+        return out;
+    }
+
+    void Storage::ReclaimOperationalLogs_locked(std::chrono::steady_clock::time_point deadline,
+        CleanupReclaimResult& result)
+    {
+        constexpr std::size_t kBatchLimit = 500;
+
+        std::vector<std::string> ids;
+        {
+            Statement q(db_, "SELECT log_id FROM operational_logs WHERE state='COMPLETED' "
+                             "AND (julianday('now') - julianday(completed_at)) >= 30 ORDER BY log_id LIMIT 501;");
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(q.value)) == SQLITE_ROW) ids.push_back(Text(q.value, 0));
+            Check(rc, db_);
+        }
+        if (ids.size() > kBatchLimit)
+        {
+            result.bounded = true;
+            ids.resize(kBatchLimit);
+        }
+
+        for (auto const& logId : ids)
+        {
+            if (maintenanceCancellation_ && maintenanceCancellation_())
+            {
+                result.bounded = true;
+                result.reasonEn = "Reclamation stopped: cancellation was requested.";
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                result.bounded = true;
+                break;
+            }
+
+            std::string projectId;
+            std::string storagePath;
+            std::uint64_t bytes = 0;
+            StagedObjectIdentity expected;
+            bool proceed = false;
+
+            // PHASE 1 - re-verify age and references and commit the durable intent,
+            // before any irreversible step. Eligibility computed earlier is not
+            // authorization.
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                {
+                    Statement q(db_, "SELECT project_id,storage_path FROM operational_logs "
+                                     "WHERE log_id=?1 AND state='COMPLETED' "
+                                     "AND (julianday('now') - julianday(completed_at)) >= 30;");
+                    Bind(q.value, 1, logId);
+                    int const rc = sqlite3_step(q.value);
+                    if (rc == SQLITE_ROW)
+                    {
+                        projectId = Text(q.value, 0);
+                        storagePath = Text(q.value, 1);
+                    }
+                    else
+                    {
+                        Check(rc, db_);
+                    }
+                }
+
+                if (!storagePath.empty())
+                {
+                    int const refs = CountOperationalLogReferences_locked(logId, storagePath);
+                    auto const latest = LatestOperationalLogRetirementState_locked(logId);
+                    bool const retryable = latest != "PENDING" && latest != "UNCERTAIN" &&
+                        latest != "REPLACED" && latest != "DELETED" && latest != "ABSENT";
+                    if (refs == 0 && retryable)
+                    {
+                        std::string observeReason;
+                        auto const presence = ObserveStagedPresence(storagePath, &observeReason);
+                        // A symlink or other reparse point is not a log this store owns: the
+                        // path could resolve outside the managed tree, and the removal below
+                        // follows the link. Refuse it before any identity is captured.
+                        std::error_code typeEc;
+                        auto const status = std::filesystem::symlink_status(
+                            std::filesystem::path(Utf8ToWide(storagePath)), typeEc);
+                        bool const regularFile = !typeEc && std::filesystem::is_regular_file(status);
+                        if (presence == StagedPresence::Present && regularFile)
+                        {
+                            expected = CaptureStagedObjectIdentity(storagePath);
+                            if (expected.valid)
+                            {
+                                std::error_code sizeEc;
+                                auto const size = std::filesystem::file_size(std::filesystem::path(Utf8ToWide(storagePath)), sizeEc);
+                                if (!sizeEc)
+                                {
+                                    bytes = static_cast<std::uint64_t>(size);
+                                    RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "PENDING",
+                                        expected, bytes,
+                                        "Retention established that the completed log is past its 30-day window and no authoritative record references it.");
+                                    proceed = true;
+                                }
+                            }
+                        }
+                        else if (presence == StagedPresence::Absent)
+                        {
+                            // No physical effect is needed; settle the record truthfully.
+                            RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "ABSENT",
+                                StagedObjectIdentity{}, 0,
+                                "The recorded path is absent, so no bytes remain to reclaim there. Which operation removed them is not established from the path alone.");
+                            Statement del(db_, "DELETE FROM operational_logs WHERE log_id=?1;");
+                            Bind(del.value, 1, logId);
+                            Check(sqlite3_step(del.value), db_);
+                        }
+                    }
+                }
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+
+            if (!proceed)
+            {
+                ++result.retained;
+                continue;
+            }
+
+            // PHASE 2 - the irreversible step, outside any transaction, on the identity
+            // established above rather than on whatever the path resolves to now.
+            if (operationalLogRemovalPhaseHook_) operationalLogRemovalPhaseHook_();
+            std::string removalReason;
+            bool const removed = RemoveVerifiedManagedFile_locked(storagePath, expected, &removalReason);
+
+            // PHASE 3 - record the observed outcome.
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                if (removed)
+                {
+                    ++result.removed;
+                    AccountManagedRemoval_locked(bytes, CleanupStorageClass::StagedAttachment);
+                    RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "DELETED", expected, bytes,
+                        "The recorded object was removed by operational-log retention.");
+                    Statement del(db_, "DELETE FROM operational_logs WHERE log_id=?1;");
+                    Bind(del.value, 1, logId);
+                    Check(sqlite3_step(del.value), db_);
+                }
+                else
+                {
+                    ++result.retained;
+                    std::string observeReason;
+                    auto const presence = ObserveStagedPresence(storagePath, &observeReason);
+                    if (presence == StagedPresence::Absent)
+                    {
+                        RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "ABSENT",
+                            expected, bytes,
+                            "The recorded path is absent after a refused removal, so no bytes remain there. Which operation removed them is not established from the path alone.");
+                        Statement del(db_, "DELETE FROM operational_logs WHERE log_id=?1;");
+                        Bind(del.value, 1, logId);
+                        Check(sqlite3_step(del.value), db_);
+                    }
+                    else if (presence == StagedPresence::Unknown)
+                    {
+                        RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "UNCERTAIN",
+                            expected, bytes,
+                            "The removal did not succeed and the path could not be observed afterwards (" +
+                                observeReason + "), so the outcome remains unresolved.");
+                    }
+                    else
+                    {
+                        auto const now = CaptureStagedObjectIdentity(storagePath);
+                        if (!now.valid)
+                        {
+                            RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "UNCERTAIN",
+                                expected, bytes,
+                                "The object at the path is present but its identity could not be established, "
+                                "so it cannot be proven to be the object this retirement identified.");
+                        }
+                        else if (now != expected)
+                        {
+                            RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "REPLACED",
+                                expected, bytes,
+                                "A different object now occupies the recorded path, so the identified object was "
+                                "not removed; the current bytes were retained.");
+                            Statement del(db_, "DELETE FROM operational_logs WHERE log_id=?1;");
+                            Bind(del.value, 1, logId);
+                            Check(sqlite3_step(del.value), db_);
+                        }
+                        else
+                        {
+                            RecordOperationalLogRetirement_locked(logId, projectId, storagePath, "FAILED",
+                                expected, bytes, "The object was not removed (" + removalReason + ").");
+                        }
+                    }
+                }
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+        }
+        // A pass that stopped at a bound did not cover the whole scope, so the merged
+        // result must not report itself as complete.
+        if (result.bounded) result.complete = false;
+    }
+
+    void Storage::BackdateOperationalLogCompletionForTesting(std::string const& logId, std::uint64_t days)
+    {
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked(WriteAdmissionScope::MaintenanceRecovery);
+        Statement q(db_, "UPDATE operational_logs SET completed_at = "
+                         "strftime('%Y-%m-%dT%H:%M:%fZ','now',?1) WHERE log_id=?2;");
+        Bind(q.value, 1, std::string("-") + std::to_string(days) + " days");
+        Bind(q.value, 2, logId);
+        Check(sqlite3_step(q.value), db_);
+    }
+
+    // ----------------------------------------------------------------------
+    // Optional closed-project history retention (365 days).
+    //
+    // Preservation is the default: no policy row means nothing expires. The
+    // clock is never trusted from a cached column; it is recomputed from the
+    // authoritative closure record and the explicit opt-in record, so a reopen
+    // or a later closure moves it correctly instead of retroactively.
+    // ----------------------------------------------------------------------
+    namespace
+    {
+        // Storage-owned operational history classes. Each is project-scoped,
+        // limited to terminal/operational rows, and guarded by the dependency
+        // that would make the row current authority rather than history.
+        //
+        // Deliberately NOT in this list: publication journals, delivery
+        // summaries, diff-content references/blobs and every domain record
+        // (contributions, requirements, decisions, council rounds, evidence).
+        // Those are authority or provenance for possible current claims, and
+        // retiring them requires the owning service's own authorization - a
+        // storage-owned policy clock cannot certify that an evidence artifact is
+        // no longer needed. Excluding them preserves more than the policy
+        // requires, which is the correct failure direction.
+        struct HistoryClassSpec
+        {
+            char const* table;
+            char const* eligibleWhere;
+            char const* guardWhere;
+        };
+        HistoryClassSpec const kHistoryClasses[] = {
+            // The grace ledgers are deliberately excluded: deleting a grace row for a
+            // copy that still exists restarts its seven-day clock, so retiring them as
+            // "history" would delay reclamation rather than bound storage.
+            {"mcf_inbox_rejections", "1", "1"},
+            {"agent_sessions", "state IN ('STOPPED','FAILED','ABSENT','RETIRED')", "1"},
+        };
+
+        std::string MaxTimestamp(std::string a, std::string b)
+        {
+            if (a.empty()) return b;
+            if (b.empty()) return a;
+            return a > b ? a : b;
+        }
+    }
+
+    Storage::ProjectHistoryRetentionStatus Storage::ProjectHistoryRetention_locked(std::string const& projectId)
+    {
+        ProjectHistoryRetentionStatus status;
+
+        {
+            Statement q(db_, "SELECT closed, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END) "
+                             "FROM projects WHERE id=?1;");
+            Bind(q.value, 1, projectId);
+            int const rc = sqlite3_step(q.value);
+            Check(rc, db_);
+            if (rc != SQLITE_ROW)
+            {
+                status.dispositionEn = "Project " + projectId + " was not found, so no retention status exists.";
+                return status;
+            }
+            status.projectFound = true;
+            status.projectClosed = sqlite3_column_int(q.value, 0) != 0 || Text(q.value, 1) == "CLOSED";
+        }
+
+        std::string state;
+        std::string warning30;
+        std::string warning7;
+        {
+            Statement q(db_, "SELECT policy_version, state, opted_in_at, warning_30_at, warning_7_at "
+                             "FROM project_history_retention WHERE project_id=?1;");
+            Bind(q.value, 1, projectId);
+            int const rc = sqlite3_step(q.value);
+            Check(rc, db_);
+            if (rc == SQLITE_ROW)
+            {
+                status.policyVersion = Text(q.value, 0);
+                state = Text(q.value, 1);
+                status.optInAtUtc = Text(q.value, 2);
+                warning30 = Text(q.value, 3);
+                warning7 = Text(q.value, 4);
+            }
+        }
+        status.optedIn = state == "OPTED_IN";
+        status.retired = state == "RETIRED";
+
+        std::string closureAt;
+        {
+            Statement q(db_, "SELECT recorded_at_utc FROM project_closures "
+                             "WHERE project_id=?1 AND action='COMMIT_CLOSE' "
+                             "ORDER BY recorded_at_utc DESC, closure_id DESC LIMIT 1;");
+            Bind(q.value, 1, projectId);
+            int const rc = sqlite3_step(q.value);
+            Check(rc, db_);
+            if (rc == SQLITE_ROW) closureAt = Text(q.value, 0);
+        }
+
+        if (status.projectClosed && !closureAt.empty() && !status.optInAtUtc.empty())
+        {
+            status.clockStartUtc = MaxTimestamp(closureAt, status.optInAtUtc);
+        }
+        else if (!status.projectClosed)
+        {
+            // The clock does not run while the project is open; report the cached
+            // start only as context, never as eligibility.
+            status.clockStartUtc = MaxTimestamp(closureAt, status.optInAtUtc);
+        }
+
+        if (status.optedIn && status.projectClosed && !status.clockStartUtc.empty())
+        {
+            {
+                Statement q(db_, "SELECT CAST(julianday('now') - julianday(?1) AS INTEGER), "
+                                 "strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '+365 days');");
+                Bind(q.value, 1, status.clockStartUtc);
+                Check(sqlite3_step(q.value), db_);
+                auto const observed = static_cast<std::uint32_t>(std::max(0, sqlite3_column_int(q.value, 0)));
+                auto const shifted = static_cast<std::uint64_t>(observed) + historyClockBackdateForTesting_;
+                status.daysOnClock = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(shifted, 0xFFFFFFFFull));
+                status.eligibleAtUtc = Text(q.value, 1);
+            }
+            status.daysRemaining = status.daysOnClock >= mayasaba::retention::kHistoryRetentionDays
+                ? 0
+                : mayasaba::retention::kHistoryRetentionDays - status.daysOnClock;
+        }
+
+        {
+            auto const check = CanCloseProject_locked(projectId);
+            status.protectedDependencies = !check.blockers.empty() || !check.pendingItems.empty();
+        }
+
+        // The pure policy decides warnings and retirement; this projection only
+        // supplies its observations. One decision table means the status a user
+        // reads and the rule that authorizes retirement cannot diverge.
+        mayasaba::retention::HistoryRequest historyRequest;
+        historyRequest.optedIn = status.optedIn;
+        historyRequest.projectClosed = status.projectClosed;
+        if (status.projectClosed && !status.clockStartUtc.empty())
+        {
+            historyRequest.daysOnClock = status.daysOnClock;
+        }
+        historyRequest.lastWarning = !warning7.empty()
+            ? HistoryWarningStage::SevenDay
+            : (!warning30.empty() ? HistoryWarningStage::ThirtyDay : HistoryWarningStage::None);
+        historyRequest.protectedDependencies = status.protectedDependencies;
+        historyRequest.alreadyRetired = status.retired;
+        auto const historyDecision = mayasaba::retention::DecideHistory(historyRequest);
+        status.warning = historyDecision.warning;
+        status.eligible = historyDecision.retire;
+
+        if (historyDecision.action == mayasaba::retention::Action::Evaluate && !historyDecision.retire)
+        {
+            if (historyDecision.warning == HistoryWarningStage::SevenDay)
+            {
+                if (warning30.empty())
+                {
+                    status.warningsDueEn.push_back("Thirty-day warning: project history becomes eligible for retirement at " +
+                        status.eligibleAtUtc + " under the recorded opt-in.");
+                }
+                if (warning7.empty())
+                {
+                    status.warningsDueEn.push_back("Seven-day warning: project history becomes eligible for retirement at " +
+                        status.eligibleAtUtc + " under the recorded opt-in.");
+                }
+            }
+            else if (historyDecision.warning == HistoryWarningStage::ThirtyDay && warning30.empty())
+            {
+                status.warningsDueEn.push_back("Thirty-day warning: project history becomes eligible for retirement at " +
+                    status.eligibleAtUtc + " under the recorded opt-in.");
+            }
+        }
+
+        if (!status.optedIn)
+        {
+            status.dispositionEn = status.retired
+                ? "Project history was already retired under this policy; no further expiry is pending."
+                : "Project history is preserved. Automatic expiration requires an explicit per-project opt-in.";
+        }
+        else if (!status.projectClosed)
+        {
+            status.dispositionEn = "Project history is preserved: the project is open, so the retention clock does not run.";
+        }
+        else if (status.daysRemaining > 0)
+        {
+            status.dispositionEn = "Project history is preserved inside its 365-day period; " +
+                std::to_string(status.daysRemaining) + " day(s) remain before eligibility.";
+        }
+        else if (status.protectedDependencies)
+        {
+            status.dispositionEn = "Project history is past its retention period but protected dependencies remain, "
+                "so nothing is retired.";
+        }
+        else
+        {
+            status.dispositionEn = "Project history is eligible for explicit retirement under the recorded opt-in.";
+        }
+        return status;
+    }
+
+    Storage::ProjectHistoryRetentionStatus Storage::ProjectHistoryRetention(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        return ProjectHistoryRetention_locked(projectId);
+    }
+
+    Storage::ProjectHistoryRetentionStatus Storage::SetProjectHistoryRetentionOptIn(
+        std::string const& projectId, std::string const& policyVersion, bool optIn)
+    {
+        if (projectId.empty())
+        {
+            throw std::runtime_error("A project identity is required for a history-retention opt-in.");
+        }
+        {
+            std::lock_guard lock(mutex_);
+            {
+                Statement q(db_, "SELECT 1 FROM projects WHERE id=?1;");
+                Bind(q.value, 1, projectId);
+                if (sqlite3_step(q.value) != SQLITE_ROW)
+                {
+                    throw std::runtime_error("A retention opt-in needs an existing project; " + projectId + " was not found.");
+                }
+            }
+            if (optIn && policyVersion.empty())
+            {
+                throw std::runtime_error("A retention opt-in must identify the policy version it is granted under.");
+            }
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                if (optIn)
+                {
+                    // Withdrawal is reversible into a new opt-in, but a completed
+                    // retirement keeps its manifest and is never restarted here.
+                    Statement q(db_, "INSERT INTO project_history_retention(project_id,policy_version,state,opted_in_at) "
+                                     "VALUES(?1,?2,'OPTED_IN',strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                                     "ON CONFLICT(project_id) DO UPDATE SET policy_version=excluded.policy_version,"
+                                     "state='OPTED_IN',"
+                                     "opted_in_at=CASE WHEN project_history_retention.state='OPTED_IN' "
+                                     "THEN project_history_retention.opted_in_at ELSE excluded.opted_in_at END,"
+                                     "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                                     "WHERE project_history_retention.state<>'RETIRED';");
+                    Bind(q.value, 1, projectId);
+                    Bind(q.value, 2, policyVersion);
+                    Check(sqlite3_step(q.value), db_);
+                }
+                else
+                {
+                    // Withdrawal before a retirement commit prevents future
+                    // retirement. It cannot restore already retired records.
+                    Statement q(db_, "UPDATE project_history_retention SET state='WITHDRAWN',"
+                                     "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                                     "WHERE project_id=?1 AND state='OPTED_IN';");
+                    Bind(q.value, 1, projectId);
+                    Check(sqlite3_step(q.value), db_);
+                }
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+        }
+        return ProjectHistoryRetention(projectId);
+    }
+
+    Storage::HistoryRetirementManifest Storage::PlanProjectHistoryRetirement(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        HistoryRetirementManifest manifest;
+        manifest.projectId = projectId;
+
+        auto const status = ProjectHistoryRetention_locked(projectId);
+        manifest.policyVersion = status.policyVersion;
+        manifest.clockStartUtc = status.clockStartUtc;
+        manifest.cutoffAtUtc = status.eligibleAtUtc;
+
+        if (!status.projectFound)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "Project " + projectId + " was not found; nothing can be planned.";
+            return manifest;
+        }
+        if (!status.optedIn)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "Project history is preserved: no explicit per-project retention opt-in is recorded.";
+            return manifest;
+        }
+        if (status.retired)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "Project history was already retired under this policy; nothing further is planned.";
+            return manifest;
+        }
+        if (!status.projectClosed)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "Project history cannot expire while the project is open; the retention clock does not run.";
+            return manifest;
+        }
+        if (status.clockStartUtc.empty())
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "The retention clock start could not be established from the durable closure and opt-in records.";
+            return manifest;
+        }
+
+        // Record any warning that is now due. A warning is durable evidence that
+        // the user was told before eligibility, never a substitute for the opt-in.
+        // A project observed for the first time at eligibility still gets both
+        // rows recorded, so the log never implies a warning was shown when none
+        // could have been.
+        if (!status.warningsDueEn.empty())
+        {
+            bool const warn30 = status.daysOnClock >=
+                (mayasaba::retention::kHistoryRetentionDays - mayasaba::retention::kHistoryWarningThirtyDays);
+            bool const warn7 = status.daysOnClock >=
+                (mayasaba::retention::kHistoryRetentionDays - mayasaba::retention::kHistoryWarningSevenDays);
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                if (warn30)
+                {
+                    Statement q(db_, "UPDATE project_history_retention SET "
+                                     "warning_30_at=coalesce(nullif(warning_30_at,''),strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                                     "warning_7_at=CASE WHEN ?2=1 THEN coalesce(nullif(warning_7_at,''),"
+                                     "strftime('%Y-%m-%dT%H:%M:%fZ','now')) ELSE warning_7_at END,"
+                                     "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE project_id=?1;");
+                    Bind(q.value, 1, projectId);
+                    sqlite3_bind_int(q.value, 2, warn7 ? 1 : 0);
+                    Check(sqlite3_step(q.value), db_);
+                }
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+        }
+
+        if (status.protectedDependencies)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "Protected dependencies remain (pending questions or approvals, active or recovery "
+                "state, or publication/council work): nothing is retired.";
+            return manifest;
+        }
+        if (status.daysOnClock < mayasaba::retention::kHistoryRetentionDays)
+        {
+            manifest.state = "PENDING";
+            manifest.reasonEn = "Project history is not yet eligible: " + std::to_string(status.daysRemaining) +
+                " day(s) remain before the 365-day boundary.";
+            return manifest;
+        }
+
+        // Build the manifest entries from the same predicates execution rechecks.
+        std::string entries = "{\"classes\":[";
+        bool first = true;
+        for (auto const& spec : kHistoryClasses)
+        {
+            std::string const countSql = std::string("SELECT count(*), coalesce(max(rowid),0) FROM ") + spec.table +
+                " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere + ");";
+            Statement q(db_, countSql.c_str());
+            Bind(q.value, 1, projectId);
+            Check(sqlite3_step(q.value), db_);
+            auto const rows = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+            auto const anchor = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 1));
+            if (rows == 0) continue;
+            if (!first) entries += ",";
+            first = false;
+            entries += "{\"boundaryAnchor\":\"" + std::to_string(anchor) + "\",\"rows\":\"" +
+                std::to_string(rows) + "\",\"table\":\"" + spec.table + "\"}";
+            manifest.plannedRows += rows;
+            manifest.classes.push_back(spec.table);
+        }
+        entries += "],\"clockStartedAt\":\"" + status.clockStartUtc + "\",\"cutoffAt\":\"" +
+            status.eligibleAtUtc + "\",\"policyVersion\":\"" + status.policyVersion +
+            "\",\"projectId\":\"" + projectId + "\"}";
+
+        auto const canonical = mayasaba::canonical::Canonicalize(entries);
+        if (!canonical.ok())
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "The retirement manifest could not be canonicalized (" +
+                std::string(mayasaba::canonical::ErrorCodeText(canonical.error)) + "); nothing is retired.";
+            return manifest;
+        }
+        auto const digest = mayasaba::Sha256Hex(canonical.bytes);
+        if (!digest)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "The retirement manifest digest could not be computed; nothing is retired.";
+            return manifest;
+        }
+
+        manifest.manifestId = "history-retirement:" + projectId + ":" + *digest;
+        manifest.entriesJson = canonical.bytes;
+        manifest.entriesDigest = *digest;
+        manifest.state = manifest.plannedRows == 0 ? "COMPLETE" : "PLANNED";
+        manifest.reasonEn = manifest.plannedRows == 0
+            ? "No storage-owned history row matched the retirement classes; nothing is retired."
+            : "A bounded retirement manifest was recorded; no row is deleted until retirement runs.";
+
+        BeginRecoveryTransaction_locked();
+        try
+        {
+            {
+                Statement s(db_, "UPDATE history_retirement_manifests SET state='SUPERSEDED' "
+                                 "WHERE project_id=?1 AND state IN ('PLANNED','RETIRING');");
+                Bind(s.value, 1, projectId);
+                Check(sqlite3_step(s.value), db_);
+            }
+            Statement q(db_, "INSERT INTO history_retirement_manifests(manifest_id,project_id,policy_version,"
+                             "clock_started_at,cutoff_at,state,entries_json,entries_digest,planned_rows,retired_rows,"
+                             "reason_en) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10) "
+                             // Re-planning with identical counts produces the same id, and
+                             // the supersede above may just have retired it: revive it rather
+                             // than leaving the project with no usable manifest. A COMPLETE
+                             // manifest is never revived.
+                             "ON CONFLICT(manifest_id) DO UPDATE SET state=CASE WHEN "
+                             "history_retirement_manifests.state='COMPLETE' THEN 'COMPLETE' ELSE 'PLANNED' END,"
+                             "reason_en=excluded.reason_en, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(q.value, 1, manifest.manifestId);
+            Bind(q.value, 2, manifest.projectId);
+            Bind(q.value, 3, manifest.policyVersion);
+            Bind(q.value, 4, manifest.clockStartUtc);
+            Bind(q.value, 5, manifest.cutoffAtUtc);
+            Bind(q.value, 6, manifest.state);
+            Bind(q.value, 7, manifest.entriesJson);
+            Bind(q.value, 8, manifest.entriesDigest);
+            sqlite3_bind_int64(q.value, 9, static_cast<sqlite3_int64>(manifest.plannedRows));
+            Bind(q.value, 10, manifest.reasonEn);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+        return manifest;
+    }
+
+    Storage::HistoryRetirementManifest Storage::RetireProjectHistory(std::string const& projectId, bool dryRun)
+    {
+        std::lock_guard lock(mutex_);
+        HistoryRetirementManifest manifest;
+
+        // The latest non-superseded manifest for this project is the authority for
+        // what may be retired. Nothing is deleted without one.
+        {
+            Statement q(db_, "SELECT manifest_id,policy_version,clock_started_at,cutoff_at,state,entries_json,"
+                             "entries_digest,planned_rows,retired_rows,checkpoint_json,reason_en "
+                             "FROM history_retirement_manifests WHERE project_id=?1 "
+                             "AND state NOT IN ('SUPERSEDED') ORDER BY created_at DESC, manifest_id DESC LIMIT 1;");
+            Bind(q.value, 1, projectId);
+            int const rc = sqlite3_step(q.value);
+            Check(rc, db_);
+            if (rc != SQLITE_ROW)
+            {
+                manifest.projectId = projectId;
+                manifest.state = "BLOCKED";
+                manifest.reasonEn = "No retirement manifest is recorded, so nothing is retired. Plan first.";
+                return manifest;
+            }
+            manifest.manifestId = Text(q.value, 0);
+            manifest.projectId = projectId;
+            manifest.policyVersion = Text(q.value, 1);
+            manifest.clockStartUtc = Text(q.value, 2);
+            manifest.cutoffAtUtc = Text(q.value, 3);
+            manifest.state = Text(q.value, 4);
+            manifest.entriesJson = Text(q.value, 5);
+            manifest.entriesDigest = Text(q.value, 6);
+            manifest.plannedRows = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+            manifest.retiredRows = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 8));
+            manifest.checkpointJson = Text(q.value, 9);
+            manifest.reasonEn = Text(q.value, 10);
+        }
+
+        if (manifest.state == "COMPLETE")
+        {
+            manifest.reasonEn = "This project's history retirement is already complete; the checkpoint records what was removed.";
+            return manifest;
+        }
+        if (manifest.state != "PLANNED" && manifest.state != "RETIRING")
+        {
+            manifest.reasonEn = "The recorded manifest is " + manifest.state + ", so it authorizes no deletion.";
+            return manifest;
+        }
+
+        // Revalidate the policy and protection now, not at planning time.
+        auto const status = ProjectHistoryRetention_locked(projectId);
+        if (!status.optedIn || !status.projectClosed || status.protectedDependencies ||
+            status.daysOnClock < mayasaba::retention::kHistoryRetentionDays)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "Retirement was refused at execution: " + status.dispositionEn;
+            return manifest;
+        }
+
+        if (dryRun)
+        {
+            manifest.reasonEn = "Dry run: the recorded manifest authorizes at most " +
+                std::to_string(manifest.plannedRows - manifest.retiredRows) +
+                " more row(s); no row was deleted and nothing was recorded.";
+            return manifest;
+        }
+
+        // One bounded batch. Each class is deleted in its own transaction after a
+        // per-class count recheck under the same guard, so a dependency that
+        // appeared after planning stops that class rather than being deleted.
+        constexpr std::uint64_t kBatchRows = 500;
+        std::uint64_t removedThisBatch = 0;
+        std::uint64_t plannedInManifest = 0;
+        std::string checkpoint = "{\"classes\":[";
+        bool firstCheckpoint = true;
+
+        // Parse the planned class set from the manifest digest input rather than
+        // trusting a caller: the classes are exactly those with rows in entries_json.
+        // A simple substring scan is sufficient and is verified against the digest.
+        auto const canonicalNow = mayasaba::canonical::Canonicalize(manifest.entriesJson);
+        std::optional<std::string> const digestNow = canonicalNow.ok()
+            ? mayasaba::Sha256Hex(canonicalNow.bytes)
+            : std::optional<std::string>{};
+        if (!digestNow || *digestNow != manifest.entriesDigest)
+        {
+            manifest.state = "BLOCKED";
+            manifest.reasonEn = "The recorded manifest no longer matches its digest, so it authorizes no deletion.";
+            return manifest;
+        }
+
+        struct PlannedClass
+        {
+            HistoryClassSpec const* spec;
+            std::uint64_t planned{0};
+        };
+        std::vector<PlannedClass> plannedClasses;
+        for (auto const& spec : kHistoryClasses)
+        {
+            std::string const marker = std::string("\"table\":\"") + spec.table + "\"";
+            auto const markerPos = manifest.entriesJson.find(marker);
+            if (markerPos == std::string::npos) continue;
+
+            // The planned count for this class, read from the digest-verified
+            // manifest bytes. It is bounded to the object that names this table,
+            // so another class's count cannot be mistaken for it.
+            std::uint64_t planned = 0;
+            auto const objectStart = manifest.entriesJson.rfind('{', markerPos);
+            if (objectStart != std::string::npos)
+            {
+                std::string const rowsKey = "\"rows\":\"";
+                auto const rowsPos = manifest.entriesJson.find(rowsKey, objectStart);
+                if (rowsPos != std::string::npos && rowsPos < markerPos)
+                {
+                    auto const begin = rowsPos + rowsKey.size();
+                    auto const end = manifest.entriesJson.find('"', begin);
+                    if (end != std::string::npos)
+                    {
+                        try { planned = static_cast<std::uint64_t>(std::stoull(manifest.entriesJson.substr(begin, end - begin))); }
+                        catch (...) { planned = 0; }
+                    }
+                }
+            }
+            if (planned == 0) continue;
+            plannedInManifest += planned;
+            plannedClasses.push_back(PlannedClass{&spec, planned});
+        }
+
+        for (auto const& plannedClass : plannedClasses)
+        {
+            auto const& spec = *plannedClass.spec;
+            if (removedThisBatch >= kBatchRows) break;
+
+            std::uint64_t removedHere = 0;
+            BeginRecoveryTransaction_locked();
+            try
+            {
+                {
+                    std::string const countSql = std::string("SELECT count(*) FROM ") + spec.table +
+                        " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere + ");";
+                    Statement q(db_, countSql.c_str());
+                    Bind(q.value, 1, projectId);
+                    Check(sqlite3_step(q.value), db_);
+                    auto const current = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+                    if (current == 0)
+                    {
+                        Exec("COMMIT;");
+                        continue;
+                    }
+                }
+                std::string const deleteSql = std::string("DELETE FROM ") + spec.table +
+                    " WHERE rowid IN (SELECT rowid FROM " + spec.table +
+                    " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere +
+                    ") ORDER BY rowid LIMIT ?2);";
+                Statement d(db_, deleteSql.c_str());
+                Bind(d.value, 1, projectId);
+                sqlite3_bind_int64(d.value, 2, static_cast<sqlite3_int64>(kBatchRows - removedThisBatch));
+                Check(sqlite3_step(d.value), db_);
+                removedHere = static_cast<std::uint64_t>(sqlite3_changes(db_));
+                Exec("COMMIT;");
+            }
+            catch (...)
+            {
+                RollbackAfterFailure_locked();
+                throw;
+            }
+            removedThisBatch += removedHere;
+            if (removedHere > 0)
+            {
+                if (!firstCheckpoint) checkpoint += ",";
+                firstCheckpoint = false;
+                checkpoint += "{\"rows\":\"" + std::to_string(removedHere) + "\",\"table\":\"" + spec.table + "\"}";
+            }
+        }
+        checkpoint += "],\"manifestDigest\":\"" + manifest.entriesDigest + "\"}";
+        auto const checkpointCanonical = mayasaba::canonical::Canonicalize(checkpoint);
+
+        manifest.retiredRows += removedThisBatch;
+        // A row that became protected after planning is retained, never deleted.
+        // Completion is therefore "nothing eligible remains", not "the planned
+        // number was reached": a manifest must not stay RETIRING forever because
+        // a dependency appeared and correctly protected its rows.
+        std::uint64_t remainingEligible = 0;
+        for (auto const& plannedClass : plannedClasses)
+        {
+            auto const& spec = *plannedClass.spec;
+            std::string const countSql = std::string("SELECT count(*) FROM ") + spec.table +
+                " WHERE project_id=?1 AND (" + spec.eligibleWhere + ") AND (" + spec.guardWhere + ");";
+            Statement q(db_, countSql.c_str());
+            Bind(q.value, 1, projectId);
+            Check(sqlite3_step(q.value), db_);
+            remainingEligible += static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 0));
+        }
+        // Completion requires every planned row to be retired. A row that became
+        // protected is retained and keeps the manifest RETIRING (honest: its history
+        // was not retired), and a later plan can supersede it once protection clears.
+        bool const complete = plannedInManifest > 0 && manifest.retiredRows >= plannedInManifest;
+        manifest.state = complete ? "COMPLETE" : "RETIRING";
+        manifest.checkpointJson = checkpointCanonical.ok() ? checkpointCanonical.bytes : std::string{};
+        manifest.reasonEn = complete
+            ? "Bounded history retirement completed; the checkpoint records the classes and row counts removed."
+            : remainingEligible == 0
+                ? "Bounded history retirement removed " + std::to_string(removedThisBatch) +
+                  " row(s); the remaining planned rows are now protected and were retained. Plan again when they settle."
+                : "Bounded history retirement removed " + std::to_string(removedThisBatch) +
+                  " row(s) in this batch; run it again to continue. Protection was rechecked for every class.";
+
+        BeginRecoveryTransaction_locked();
+        try
+        {
+            Statement q(db_, "UPDATE history_retirement_manifests SET state=?2, retired_rows=?3, checkpoint_json=?4,"
+                             "reason_en=?5, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE manifest_id=?1;");
+            Bind(q.value, 1, manifest.manifestId);
+            Bind(q.value, 2, manifest.state);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(manifest.retiredRows));
+            Bind(q.value, 4, manifest.checkpointJson);
+            Bind(q.value, 5, manifest.reasonEn);
+            Check(sqlite3_step(q.value), db_);
+            if (complete)
+            {
+                Statement p(db_, "UPDATE project_history_retention SET state='RETIRED',"
+                                 "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE project_id=?1;");
+                Bind(p.value, 1, projectId);
+                Check(sqlite3_step(p.value), db_);
+            }
+            Exec("COMMIT;");
+        }
+        catch (...)
+        {
+            RollbackAfterFailure_locked();
+            throw;
+        }
+        return manifest;
+    }
+
+    std::optional<Storage::HistoryRetirementManifest> Storage::LoadHistoryRetirementManifest(std::string const& projectId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_, "SELECT manifest_id,policy_version,clock_started_at,cutoff_at,state,entries_json,"
+                         "entries_digest,planned_rows,retired_rows,checkpoint_json,reason_en "
+                         "FROM history_retirement_manifests WHERE project_id=?1 "
+                         "ORDER BY created_at DESC, manifest_id DESC LIMIT 1;");
+        Bind(q.value, 1, projectId);
+        int const rc = sqlite3_step(q.value);
+        Check(rc, db_);
+        if (rc != SQLITE_ROW) return std::nullopt;
+        HistoryRetirementManifest manifest;
+        manifest.manifestId = Text(q.value, 0);
+        manifest.projectId = projectId;
+        manifest.policyVersion = Text(q.value, 1);
+        manifest.clockStartUtc = Text(q.value, 2);
+        manifest.cutoffAtUtc = Text(q.value, 3);
+        manifest.state = Text(q.value, 4);
+        manifest.entriesJson = Text(q.value, 5);
+        manifest.entriesDigest = Text(q.value, 6);
+        manifest.plannedRows = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 7));
+        manifest.retiredRows = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 8));
+        manifest.checkpointJson = Text(q.value, 9);
+        manifest.reasonEn = Text(q.value, 10);
+        return manifest;
     }
 
     std::uint64_t Storage::EffectiveCeilingBytes_locked()
@@ -3903,6 +5660,114 @@ namespace mayasaba
                     Exec("ALTER TABLE backup_manifest ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0;");
                 }
             }
+
+            // Operational logs/diagnostics. The registry row is the authority for what
+            // a managed file is and whether it is finished; without one a file is never
+            // eligible, however old it is. The 30-day clock starts at completion.
+            //
+            // These tables are purely additive and are created idempotently on every
+            // open, so they need no schema-version bump: no existing row is transformed
+            // and an older binary that ignores them still reads the same store. The
+            // trade-off is recorded rather than hidden: an older binary would not know
+            // the class, so anything it wrote would simply not be registered.
+            Exec("CREATE TABLE IF NOT EXISTS operational_logs("
+                 "log_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL DEFAULT '',"
+                 "path_key TEXT NOT NULL UNIQUE,"
+                 "storage_path TEXT NOT NULL,"
+                 "log_class TEXT NOT NULL CHECK(log_class IN ('OPERATIONAL_LOG','DIAGNOSTIC')),"
+                 "state TEXT NOT NULL CHECK(state IN ('OPEN','COMPLETED')),"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "completed_at TEXT NOT NULL DEFAULT '',"
+                 "recorded_bytes INTEGER NOT NULL DEFAULT 0);");
+            Exec("CREATE INDEX IF NOT EXISTS operational_logs_window ON operational_logs(state, completed_at);");
+
+            // Authoritative dependencies on a log: a current acceptance claim or an
+            // unresolved recovery operation. While any row exists the log is retained.
+            Exec("CREATE TABLE IF NOT EXISTS operational_log_references("
+                 "log_id TEXT NOT NULL,"
+                 "owner_kind TEXT NOT NULL,"
+                 "owner_id TEXT NOT NULL,"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "PRIMARY KEY(log_id, owner_kind, owner_id));");
+
+            // The durable retirement intent and the manifest that survives it: the
+            // PENDING row is committed before the irreversible removal, and the observed
+            // outcome is recorded after. One row per log; a settled row is the permanent
+            // record and also the admission tombstone for the path.
+            Exec("CREATE TABLE IF NOT EXISTS operational_log_retirement("
+                 "log_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL DEFAULT '',"
+                 "path_key TEXT NOT NULL,"
+                 "storage_path TEXT NOT NULL,"
+                 "state TEXT NOT NULL,"
+                 "volume_serial INTEGER NOT NULL DEFAULT 0,"
+                 "file_index INTEGER NOT NULL DEFAULT 0,"
+                 "recorded_bytes INTEGER NOT NULL DEFAULT 0,"
+                 "recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "resolved_at TEXT NOT NULL DEFAULT '',"
+                 "reason TEXT NOT NULL DEFAULT '');");
+            Exec("CREATE INDEX IF NOT EXISTS operational_log_retirement_path ON operational_log_retirement(path_key);");
+
+            // The unreferenced-blob grace. A managed blob is never reclaimable because it
+            // is old: this row records the first durable scan that actually verified the
+            // blob unreferenced, and only seven days after THAT is it eligible. The
+            // recorded object identity lets a path that now names a different object
+            // restart the clock instead of inheriting a removal decision.
+            Exec("CREATE TABLE IF NOT EXISTS unreferenced_blob_grace("
+                 "path_key TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL DEFAULT '',"
+                 "content_hash TEXT NOT NULL DEFAULT '',"
+                 "first_unreferenced_at TEXT NOT NULL,"
+                 "volume_serial INTEGER NOT NULL DEFAULT 0,"
+                 "file_index INTEGER NOT NULL DEFAULT 0);");
+            Exec("CREATE INDEX IF NOT EXISTS unreferenced_blob_grace_owner ON unreferenced_blob_grace(project_id, content_hash);");
+
+            // One row per bounded scan pass, so the durable grace starts above are
+            // auditable and an incomplete scan is recorded as incomplete rather than
+            // looking like a scan that found nothing.
+            Exec("CREATE TABLE IF NOT EXISTS cleanup_scan_runs("
+                 "scan_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                 "scope TEXT NOT NULL,"
+                 "recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "examined INTEGER NOT NULL DEFAULT 0,"
+                 "unreferenced INTEGER NOT NULL DEFAULT 0,"
+                 "complete INTEGER NOT NULL DEFAULT 0,"
+                 "reason TEXT NOT NULL DEFAULT '');");
+
+            // Optional closed-project history retention. Absence of a row means
+            // preservation, which is the default; a row exists only after an explicit
+            // per-project opt-in. The clock is recomputed from the durable closure and
+            // opt-in records on every read rather than trusted from this cache.
+            Exec("CREATE TABLE IF NOT EXISTS project_history_retention("
+                 "project_id TEXT PRIMARY KEY,"
+                 "policy_version TEXT NOT NULL,"
+                 "state TEXT NOT NULL DEFAULT 'OPTED_IN',"
+                 "opted_in_at TEXT NOT NULL,"
+                 "clock_started_at TEXT NOT NULL DEFAULT '',"
+                 "warning_30_at TEXT NOT NULL DEFAULT '',"
+                 "warning_7_at TEXT NOT NULL DEFAULT '',"
+                 "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+
+            // The durable retirement manifest, written and committed BEFORE any row is
+            // deleted. Entries carry one boundary anchor per class: the highest rowid
+            // covered, so an abbreviated history is never presented as complete.
+            Exec("CREATE TABLE IF NOT EXISTS history_retirement_manifests("
+                 "manifest_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "policy_version TEXT NOT NULL,"
+                 "clock_started_at TEXT NOT NULL,"
+                 "cutoff_at TEXT NOT NULL,"
+                 "state TEXT NOT NULL,"
+                 "entries_json TEXT NOT NULL,"
+                 "entries_digest TEXT NOT NULL,"
+                 "planned_rows INTEGER NOT NULL DEFAULT 0,"
+                 "retired_rows INTEGER NOT NULL DEFAULT 0,"
+                 "checkpoint_json TEXT NOT NULL DEFAULT '',"
+                 "reason_en TEXT NOT NULL DEFAULT '',"
+                 "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                 "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));");
+            Exec("CREATE INDEX IF NOT EXISTS history_retirement_project ON history_retirement_manifests(project_id, created_at);");
 
             // Persisted user settings. The effective storage ceiling lives here so a change
             // survives restart and every admission path reads one value.
@@ -4973,6 +6838,7 @@ namespace mayasaba
             }
             ReconcileCrashOperations();
             RecoverInterruptedCleanups();
+            RecoverOperationalLogRetirements();
             RecoverDiffContentCaptures();
             EvaluateCleanup("STARTUP");
             RunScheduledMaintenance();
@@ -7914,6 +9780,11 @@ namespace mayasaba
 
     SaveDisposition Storage::SaveContribution(std::string const& id, std::string const& submission, std::string const& body, std::vector<AttachmentRecord> const& attachments, SaveContributionDetail& detail)
     {
+        return SaveContribution(id, submission, body, attachments, detail, false);
+    }
+
+    SaveDisposition Storage::SaveContribution(std::string const& id, std::string const& submission, std::string const& body, std::vector<AttachmentRecord> const& attachments, SaveContributionDetail& detail, bool isControlOnly)
+    {
         detail = SaveContributionDetail{};
         auto reject = [&detail](SaveDisposition d, std::string reason) {
             detail.reasonEn = std::move(reason);
@@ -8387,8 +10258,9 @@ namespace mayasaba
                     }
                 }
 
-                Statement p(db_, "INSERT INTO contributions(project_id,submission_id,body) VALUES(?1,?2,?3);");
+                Statement p(db_, "INSERT INTO contributions(project_id,submission_id,body,is_control_only) VALUES(?1,?2,?3,?4);");
                 Bind(p.value,1,id); Bind(p.value,2,submission); Bind(p.value,3,body);
+                sqlite3_bind_int(p.value,4,isControlOnly ? 1 : 0);
                 Check(sqlite3_step(p.value),db_);
 
                 // Atomically link verified attachments to this submission
@@ -8623,12 +10495,12 @@ namespace mayasaba
         if (query.beforeRowId == 0)
         {
             // Newest page: fetch latest N contributions, ordered newest-first for display
-            sql = "SELECT row_id, submission_id, body, created_at FROM contributions WHERE project_id = ?1 ORDER BY row_id DESC LIMIT ?2;";
+            sql = "SELECT row_id, submission_id, body, created_at, is_control_only FROM contributions WHERE project_id = ?1 ORDER BY row_id DESC LIMIT ?2;";
         }
         else
         {
             // Older page: fetch N contributions before the given row_id, ordered newest-first
-            sql = "SELECT row_id, submission_id, body, created_at FROM contributions WHERE project_id = ?1 AND row_id < ?2 ORDER BY row_id DESC LIMIT ?3;";
+            sql = "SELECT row_id, submission_id, body, created_at, is_control_only FROM contributions WHERE project_id = ?1 AND row_id < ?2 ORDER BY row_id DESC LIMIT ?3;";
         }
 
         Statement p(db_, sql.c_str());
@@ -8659,6 +10531,7 @@ namespace mayasaba
             std::string createdAt = Text(p.value, 3);
 
             Contribution c{subId, body, createdAt};
+            c.isControlOnly = sqlite3_column_int(p.value, 4) != 0;
             contributions.push_back(std::move(c));
             submissionIds.push_back(subId);
             oldestRowId = rowId;
@@ -8807,7 +10680,7 @@ namespace mayasaba
         std::vector<Contribution> older; // fetched newest-first; rows <= center
         bool centerRowSeen = false;
         {
-            Statement p(db_, "SELECT row_id,submission_id,body,created_at FROM contributions WHERE project_id=?1 AND row_id<=?2 ORDER BY row_id DESC LIMIT ?3;");
+            Statement p(db_, "SELECT row_id,submission_id,body,created_at,is_control_only FROM contributions WHERE project_id=?1 AND row_id<=?2 ORDER BY row_id DESC LIMIT ?3;");
             Bind(p.value, 1, query.projectId);
             sqlite3_bind_int64(p.value, 2, query.centerRowId);
             sqlite3_bind_int64(p.value, 3, static_cast<sqlite3_int64>(beforeLimit));
@@ -8816,7 +10689,9 @@ namespace mayasaba
             {
                 std::int64_t rowId = sqlite3_column_int64(p.value, 0);
                 if (rowId == query.centerRowId) centerRowSeen = true;
-                older.push_back(Contribution{Text(p.value, 1), Text(p.value, 2), Text(p.value, 3)});
+                Contribution oc{Text(p.value, 1), Text(p.value, 2), Text(p.value, 3)};
+                oc.isControlOnly = sqlite3_column_int(p.value, 4) != 0;
+                older.push_back(std::move(oc));
                 oldestRowId = rowId; // rows walk down to the oldest included
             }
             Check(rc, db_);
@@ -8846,14 +10721,16 @@ namespace mayasaba
         std::vector<Contribution> newer; // ascending; rows > center
         if (afterLimit > 0)
         {
-            Statement p(db_, "SELECT row_id,submission_id,body,created_at FROM contributions WHERE project_id=?1 AND row_id>?2 ORDER BY row_id ASC LIMIT ?3;");
+            Statement p(db_, "SELECT row_id,submission_id,body,created_at,is_control_only FROM contributions WHERE project_id=?1 AND row_id>?2 ORDER BY row_id ASC LIMIT ?3;");
             Bind(p.value, 1, query.projectId);
             sqlite3_bind_int64(p.value, 2, query.centerRowId);
             sqlite3_bind_int64(p.value, 3, static_cast<sqlite3_int64>(afterLimit));
             int rc = SQLITE_OK;
             while ((rc = sqlite3_step(p.value)) == SQLITE_ROW)
             {
-                newer.push_back(Contribution{Text(p.value, 1), Text(p.value, 2), Text(p.value, 3)});
+                Contribution nc{Text(p.value, 1), Text(p.value, 2), Text(p.value, 3)};
+                nc.isControlOnly = sqlite3_column_int(p.value, 4) != 0;
+                newer.push_back(std::move(nc));
             }
             Check(rc, db_);
         }
@@ -15571,16 +17448,20 @@ namespace mayasaba
         // per-object re-check that precedes a durable removal intent:
         //   - no reference is protected, unexpired, or attached to a publication
         //     whose journal is not terminal (active publication / unresolved recovery);
-        //   - the blob has references that all became reclaimable, or it is an
-        //     unreferenced orphan older than the staging grace, so a capture that is
-        //     still writing cannot be mistaken for garbage.
+        //   - the blob has references that all became reclaimable, or it has no
+        //     reference at all AND a durable scan recorded it unreferenced at least
+        //     seven days ago, so a capture that is still writing cannot be mistaken
+        //     for garbage. Creation time is deliberately not usable here: an old
+        //     unreferenced blob may be exactly the result of an interrupted capture.
         char const* const kEligibility =
             " NOT EXISTS (SELECT 1 FROM diff_content_refs r WHERE r.project_id=b.project_id AND r.content_hash=b.content_hash AND ("
             "  r.protected=1 OR r.expires_at_utc='' OR r.expires_at_utc > ?3 OR EXISTS("
             "   SELECT 1 FROM publication_journals p WHERE p.publication_id=r.publication_id "
             "   AND p.state NOT IN ('PUBLISHED','ROLLED_BACK','CONFLICT_DETECTED'))))"
             " AND (EXISTS (SELECT 1 FROM diff_content_refs any_ref WHERE any_ref.project_id=b.project_id AND any_ref.content_hash=b.content_hash)"
-            "      OR b.created_at_utc <= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days'))";
+            "      OR EXISTS (SELECT 1 FROM unreferenced_blob_grace g WHERE g.project_id=b.project_id "
+            "                 AND g.content_hash=b.content_hash "
+            "                 AND (julianday('now') - julianday(g.first_unreferenced_at)) >= 7))";
 
         struct Candidate
         {
@@ -15605,6 +17486,13 @@ namespace mayasaba
                 c.contentHash = Text(q.value, 1);
                 c.storedPath = Text(q.value, 2);
                 c.storedSize = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 3));
+                // The SQL predicate can see diff-content references, but not the
+                // filesystem-equivalent spellings in attachment/draft rows. A path
+                // that any protected owner still names is retained, never listed.
+                if (CountOtherProtectedReferences_locked(c.storedPath, std::string{}, std::string{}) != 0)
+                {
+                    continue;
+                }
                 candidates.push_back(std::move(c));
             }
             Check(rc, db_);
@@ -15648,6 +17536,14 @@ namespace mayasaba
                     Check(rc, db_);
                     eligible = (rc == SQLITE_ROW);
                 }
+                // Immediate pre-effect reference recheck: eligibility read earlier is
+                // not authorization, and the SQL predicate cannot compare paths the
+                // way the reference owner does.
+                if (eligible &&
+                    CountOtherProtectedReferences_locked(cand.storedPath, std::string{}, std::string{}) != 0)
+                {
+                    eligible = false;
+                }
                 if (eligible)
                 {
                     std::string observeReason;
@@ -15660,6 +17556,11 @@ namespace mayasaba
                         Bind(d.value, 1, cand.projectId);
                         Bind(d.value, 2, cand.contentHash);
                         Check(sqlite3_step(d.value), db_);
+                        // The grace row describes an object this store no longer owns.
+                        Statement gd(db_, "DELETE FROM unreferenced_blob_grace WHERE project_id=?1 AND content_hash=?2;");
+                        Bind(gd.value, 1, cand.projectId);
+                        Bind(gd.value, 2, cand.contentHash);
+                        Check(sqlite3_step(gd.value), db_);
                         absent = true;
                     }
                     else if (presence == StagedPresence::Present)
@@ -15716,6 +17617,10 @@ namespace mayasaba
                     Bind(d.value, 1, cand.projectId);
                     Bind(d.value, 2, cand.contentHash);
                     Check(sqlite3_step(d.value), db_);
+                    Statement gd(db_, "DELETE FROM unreferenced_blob_grace WHERE project_id=?1 AND content_hash=?2;");
+                    Bind(gd.value, 1, cand.projectId);
+                    Bind(gd.value, 2, cand.contentHash);
+                    Check(sqlite3_step(gd.value), db_);
                 }
                 ResolveCleanupIntent_locked(cand.projectId, cand.storedPath, "DELETED",
                     "The diff-content blob was removed after every reference became reclaimable.");

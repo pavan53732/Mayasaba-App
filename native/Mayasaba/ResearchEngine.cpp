@@ -1,9 +1,13 @@
 #include "ResearchEngine.h"
 
+#include "CanonicalJson.h"
+#include "McfDispatcher.h"
 #include "ValidationRepairEngine.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <exception>
 #include <set>
@@ -22,8 +26,17 @@ namespace mayasaba::research
         constexpr std::string_view kCloseSentinel = "END_MAYASABA_RESEARCH_V1";
         constexpr std::string_view kClaimPrefix = "CLAIM:";
         constexpr std::string_view kSourcePrefix = "SOURCE:";
-        constexpr std::string_view kUnavailablePrefix = "MAYASABA_RESEARCH_UNAVAILABLE:";
+        constexpr std::string_view kUnavailablePrefix = "MAYASABA_RESEARCH_UNAVAILABLE: ";
         constexpr std::string_view kFieldSeparator = " | ";
+        // These mirror Storage's ValidateResearchFinding bounds. The parser is
+        // the admission contract for a CLI answer, so a field the store would
+        // refuse is refused here with a grammar diagnostic instead of turning a
+        // grammatical answer into a storage failure.
+        constexpr std::size_t kMaxSourceOriginBytes = 200;
+        constexpr std::size_t kMaxAccessedAtBytes = 40;
+        // Storage bounds every research identity to 256 bytes; a finding id is
+        // the CLI key, a colon and the session id.
+        constexpr std::size_t kMaxFindingIdBytes = 256;
 
         bool IsAsciiSpace(char c)
         {
@@ -115,6 +128,127 @@ namespace mayasaba::research
             result.diagnosticEn = std::move(diagnosticEn);
             return result;
         }
+
+        // A language refusal reports a fixed English reason. The gate's own
+        // diagnostic can quote the offending token, and that prose must not be
+        // repeated into a durable record or a user-facing message.
+        ResearchParseResult RejectLanguage()
+        {
+            ResearchParseResult result;
+            result.languageRejected = true;
+            result.diagnosticEn =
+                "The CLI reply is not English-only prose, so it was not recorded.";
+            return result;
+        }
+
+        // A JSON string literal for the MCF prompt payload. The payload is the
+        // durable record of what was sent, so the prompt is carried verbatim
+        // (only JSON-escaped), never summarized or truncated.
+        void AppendJsonString(std::string& out, std::string_view value)
+        {
+            out.push_back('"');
+            for (unsigned char const c : value)
+            {
+                switch (c)
+                {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20)
+                    {
+                        char buffer[8]{};
+                        std::snprintf(buffer, sizeof buffer, "\\u%04x", static_cast<unsigned>(c));
+                        out += buffer;
+                    }
+                    else
+                    {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+                }
+            }
+            out.push_back('"');
+        }
+
+        std::string AsciiLower(std::string_view value)
+        {
+            std::string lowered;
+            lowered.reserve(value.size());
+            for (char c : value)
+                lowered.push_back(static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(c))));
+            return lowered;
+        }
+
+        // Applies controller-observed fetched-page events to a parsed finding.
+        // A citation is verified only when an observed FetchedPage names the
+        // same URL and its observed content digest agrees with the citation's
+        // recorded digest (when the citation recorded one). A snippet origin is
+        // never upgraded: a search excerpt is not the page. Returns how many
+        // citations were verified.
+        std::size_t ApplyObservedToolEvents(ResearchFindingStorageRecord& finding,
+                                           std::vector<ResearchToolEvent> const& events)
+        {
+            std::size_t verified = 0;
+            for (auto& source : finding.sources)
+            {
+                if (ClassifyResearchSourceOrigin(source.origin) ==
+                    ResearchSourceRetrieval::SearchSnippet)
+                    continue;
+                for (auto const& event : events)
+                {
+                    if (event.kind != ResearchToolEventKind::FetchedPage) continue;
+                    if (event.url.empty() || event.url != source.pathOrUrl) continue;
+                    // Fetched content without a digest identity is not evidence
+                    // of which bytes were retrieved.
+                    if (!IsLowercaseSha256(event.contentSha256)) continue;
+                    if (!source.sha256.empty() && source.sha256 != event.contentSha256) continue;
+                    source.verified = true;
+                    ++verified;
+                    break;
+                }
+            }
+            return verified;
+        }
+    }
+
+    ResearchNativeWebToolObservation ObserveNativeWebToolProtocol()
+    {
+        ResearchNativeWebToolObservation observation;
+        // The adapter protocol is the only place a native tool event could be
+        // observed. InvocationOutcome (CliAdapters.h) reports response text, a
+        // session reference, exit code, confinement fields and process
+        // metrics; it carries no search/fetch event, native tool-result
+        // identifier or fetched-content digest. Until it does, a snippet cannot
+        // be distinguished from a page by the controller and no fetch can be
+        // observed.
+        observation.searchEventsExposed = false;
+        observation.fetchEventsExposed = false;
+        observation.reasonEn =
+            "The adapter invocation outcome exposes response text, a session reference, exit code, "
+            "confinement fields and process metrics only; it reports no native web-search or "
+            "web-fetch event, no native tool-result identifier and no fetched-content digest. "
+            "Search snippets therefore cannot be distinguished from fetched page content by the "
+            "controller, no fetch can be controller-observed, and no citation can earn VERIFIED.";
+        return observation;
+    }
+
+    ResearchSourceRetrieval ClassifyResearchSourceOrigin(std::string_view origin)
+    {
+        std::string const lowered = AsciiLower(origin);
+        if (lowered == "web-search-snippet") return ResearchSourceRetrieval::SearchSnippet;
+        if (lowered == "web-fetched-page") return ResearchSourceRetrieval::FetchedPage;
+        return ResearchSourceRetrieval::Unspecified;
+    }
+
+    std::string ResearchPromptOperationKey(std::string const& sessionId, std::string const& cliKey)
+    {
+        return "research:" + sessionId + ":" + cliKey;
     }
 
     ResearchParseResult ParseResearchOutput(std::string_view cliKey, std::string const& output)
@@ -138,9 +272,10 @@ namespace mayasaba::research
             std::string gateDiagnostic;
             if (!EnglishGate(reason, gateDiagnostic))
             {
-                ResearchParseResult result = Reject(gateDiagnostic);
+                // The rejected prose is never carried on the result: only the
+                // fixed English reason is returned.
+                ResearchParseResult result = RejectLanguage();
                 result.unavailable = true;
-                result.unavailableReasonEn = reason;
                 return result;
             }
             ResearchParseResult result;
@@ -197,6 +332,9 @@ namespace mayasaba::research
                 citation.title = fields[1];
                 citation.pathOrUrl = fields[2];
                 if (citation.origin.empty()) return Reject("A SOURCE origin is empty.");
+                if (citation.origin.size() > kMaxSourceOriginBytes)
+                    return Reject("A SOURCE origin exceeds " +
+                                  std::to_string(kMaxSourceOriginBytes) + " bytes.");
                 if (citation.title.empty()) return Reject("A SOURCE title is empty.");
                 if (citation.title.size() > kMaxResearchSourceTitleBytes)
                     return Reject("A SOURCE title exceeds " +
@@ -212,7 +350,19 @@ namespace mayasaba::research
                                       "hexadecimal characters.");
                     citation.sha256 = fields[3];
                 }
-                if (fields[4] != "-") citation.accessedAtUtc = fields[4];
+                if (fields[4] == "-")
+                {
+                    // Not supplied.
+                }
+                else
+                {
+                    if (fields[4].empty())
+                        return Reject("A SOURCE accessed-at field is empty; use '-' when no time was recorded.");
+                    if (fields[4].size() > kMaxAccessedAtBytes)
+                        return Reject("A SOURCE accessed-at value exceeds " +
+                                      std::to_string(kMaxAccessedAtBytes) + " bytes.");
+                    citation.accessedAtUtc = fields[4];
+                }
                 // No fetch was observed by this slice, so no citation is
                 // verified. A reported hash is attribution only.
                 citation.verified = false;
@@ -227,9 +377,9 @@ namespace mayasaba::research
         if (!haveClaim) return Reject("The research block contains no CLAIM line.");
 
         std::string gateDiagnostic;
-        if (!EnglishGate(claim, gateDiagnostic)) return Reject(gateDiagnostic);
+        if (!EnglishGate(claim, gateDiagnostic)) return RejectLanguage();
         for (auto const& source : parsedSources)
-            if (!EnglishGate(source.title, gateDiagnostic)) return Reject(gateDiagnostic);
+            if (!EnglishGate(source.title, gateDiagnostic)) return RejectLanguage();
 
         // Identical (pathOrUrl, sha256) sources are one recorded source.
         std::vector<ResearchSourceCitation> uniqueSources;
@@ -270,6 +420,10 @@ namespace mayasaba::research
         prompt += "CLAIM: <one line of English prose>\n";
         prompt += "SOURCE: <origin> | <title> | <path-or-url> | <sha256-or-dash> | <accessed-utc-or-dash>\n";
         prompt += "(zero to eight SOURCE lines)\n";
+        prompt += "For <origin> use \"repository\" or \"document\" for local sources, and for web "
+                  "sources use \"web-search-snippet\" for a search result you did not open or "
+                  "\"web-fetched-page\" for a page your own web-fetch tool actually retrieved. "
+                  "Do not call a snippet a fetched page.\n";
         prompt += "END_MAYASABA_RESEARCH_V1\n\n";
         prompt += "If you cannot research this question, reply with exactly one line instead:\n";
         prompt += "MAYASABA_RESEARCH_UNAVAILABLE: <one line of English reason>\n";
@@ -282,6 +436,7 @@ namespace mayasaba::research
     {
         ResearchOutcome outcome;
         outcome.sessionId = request.sessionId;
+        outcome.nativeWebTools = ObserveNativeWebToolProtocol();
 
         auto refuse = [&outcome](std::string reason)
         {
@@ -292,6 +447,21 @@ namespace mayasaba::research
 
         if (request.sessionId.empty()) return refuse("The research request has no session identity.");
         if (request.projectId.empty()) return refuse("The research request has no project identity.");
+        // MCF identity is the project's canonical domain UUID. A legacy storage
+        // key is never hashed into one: it is resolved through the project
+        // record to the domain id, and refused when no such identity exists.
+        std::string mcfProjectId = request.projectId;
+        if (!canonical::IsCanonicalUuid(mcfProjectId))
+        {
+            auto const project = storage.Project(request.projectId);
+            if (!project)
+                return refuse("The research project identity is not a canonical UUID and no project "
+                              "record resolves it to one, so no durable MCF record can identify the prompt.");
+            if (!canonical::IsCanonicalUuid(project->domainId))
+                return refuse("The project's recorded domain identity is not a canonical UUID, so no "
+                              "durable MCF record can identify the prompt.");
+            mcfProjectId = project->domainId;
+        }
         if (request.questionId.empty()) return refuse("The research request has no question identity.");
         if (request.questionEn.empty()) return refuse("The research request has no English question.");
         // The frozen question is a deliverable the CLIs will work from and the
@@ -309,6 +479,25 @@ namespace mayasaba::research
         if (!request.researchAuthorized)
             return refuse("Research is not authorized for this request.");
         if (!dispatch) return refuse("No research dispatcher is available.");
+        // Refuse before any write rather than save a session whose findings can
+        // never be stored: Storage bounds every identity to 256 bytes.
+        for (char const* key : kResearchCliKeys)
+        {
+            if (request.sessionId.size() + std::string_view(key).size() + 1 > kMaxFindingIdBytes)
+                return refuse("The research session identity is too long to form a bounded finding identity.");
+        }
+        // The MCF dispatcher bounds an ordering scope to 200 bytes because the
+        // reply scope appends a suffix. "research:" + session + ":" + cli is the
+        // longest scope written here.
+        if (request.sessionId.size() + 21 > 200)
+            return refuse("The research session identity is too long to form a bounded MCF ordering scope.");
+
+        // One session identity conducts one assignment. A repeat would re-save
+        // the same session and could downgrade a COMPLETE record because every
+        // prompt is now a duplicate, so it is refused before anything changes.
+        if (storage.GetResearchSession(request.projectId, request.sessionId).has_value())
+            return refuse("This research session is already recorded; a repeated run would duplicate "
+                          "its authority. Start a new session.");
 
         ResearchSessionStorageRecord session;
         session.sessionId = request.sessionId;
@@ -328,82 +517,208 @@ namespace mayasaba::research
         session.updatedAtUtc = UtcTimestampNow();
         storage.SaveResearchSession(session);
 
+        mcf::DispatcherPolicy policy;
+        // An agent invocation is not automatically repeatable: it consumes the
+        // user's provider usage and may have external effects. One attempt,
+        // then the envelope is dead-lettered for an explicit recovery decision.
+        policy.maxAttempts = 1;
+        mcf::McfDispatcher durable(storage, policy);
+
         std::size_t findingsRecorded = 0;
         for (char const* key : kResearchCliKeys)
         {
             std::string const cliKey(key);
             std::string const prompt = BuildResearchPrompt(request, cliKey);
 
-            ResearchDispatch dispatched;
-            bool dispatchThrew = false;
-            std::string dispatchError;
-            try
-            {
-                dispatched = dispatch(cliKey, prompt);
-            }
-            catch (std::exception const& ex)
-            {
-                dispatchThrew = true;
-                dispatchError = ex.what();
-            }
-            catch (...)
-            {
-                dispatchThrew = true;
-                dispatchError = "The CLI dispatch threw an unknown exception.";
-            }
+            mcf::DispatchRequest message;
+            message.projectId = mcfProjectId;
+            message.approvedEpoch = std::to_string(request.approvedEpoch);
+            message.sessionId = request.sessionId;
+            // Research is not a Chat turn, so there is no Chat contribution.
+            // The authorized question is the identity this prompt belongs to,
+            // and it is what the inbound reply is matched against.
+            message.contributionId = request.questionId;
+            message.contextDigest = request.contextDigest;
+            message.operationKey = ResearchPromptOperationKey(request.sessionId, cliKey);
+            message.orderingScope = "research:" + request.sessionId + ":" + cliKey;
+            message.recipient = cliKey;
+            message.payloadType = "ResearchPrompt";
+            message.payload = "{\"cli\":";
+            AppendJsonString(message.payload, cliKey);
+            message.payload += ",\"prompt\":";
+            AppendJsonString(message.payload, prompt);
+            message.payload += ",\"question_id\":";
+            AppendJsonString(message.payload, request.questionId);
+            message.payload += ",\"session_id\":";
+            AppendJsonString(message.payload, request.sessionId);
+            message.payload += "}";
 
-            if (dispatchThrew)
+            ResearchDispatch dispatched;
+            ResearchParseResult parsedReply;
+            bool transportInvoked = false;
+            auto deliver = [&](McfOutboxRecord const& record) -> mcf::DeliveryAttempt
             {
-                outcome.failedClis.push_back(cliKey);
-                outcome.failureReasonsEn.push_back(cliKey + ": " + dispatchError);
-                continue;
-            }
-            if (!dispatched.ok)
+                transportInvoked = true;
+                mcf::DeliveryAttempt attempt;
+                // What is invoked must be exactly what was persisted. The
+                // outbox payload is canonical, so the prompt's canonical form
+                // is compared byte-for-byte before the transport runs; a
+                // mismatch is dead-lettered rather than sent unrecorded.
+                auto const persisted = canonical::Canonicalize(message.payload);
+                if (!persisted.ok() || record.envelope.payload != persisted.bytes)
+                {
+                    attempt.errorMessage =
+                        "The durable prompt record does not match the prompt to send; nothing was invoked.";
+                    return attempt;
+                }
+                try
+                {
+                    dispatched = dispatch(cliKey, prompt);
+                }
+                catch (std::exception const& ex)
+                {
+                    attempt.errorMessage = std::string("The CLI dispatch threw: ") + ex.what();
+                    return attempt;
+                }
+                catch (...)
+                {
+                    attempt.errorMessage = "The CLI dispatch threw an unknown exception.";
+                    return attempt;
+                }
+
+                attempt.cancelled = dispatched.cancelled;
+                attempt.timedOut = dispatched.timedOut;
+                attempt.observedSessionRef = dispatched.observedSessionRef;
+                if (!dispatched.ok)
+                {
+                    attempt.errorMessage = dispatched.errorEn.empty()
+                        ? std::string("The CLI dispatch did not succeed.")
+                        : dispatched.errorEn;
+                    return attempt;
+                }
+                if (dispatched.output.empty())
+                {
+                    attempt.errorMessage = "The CLI returned no output.";
+                    return attempt;
+                }
+                // A reply is admitted to the inbox only when it is usable: an
+                // unavailable answer, or a block that passes the grammar. A
+                // rejected reply (including non-English prose) is never stored
+                // as admitted transport content.
+                parsedReply = ParseResearchOutput(cliKey, dispatched.output);
+                if (parsedReply.unavailable && parsedReply.diagnosticEn.empty())
+                {
+                    attempt.ok = true;
+                    attempt.responseText = dispatched.output;
+                    return attempt;
+                }
+                if (!parsedReply.ok)
+                {
+                    attempt.errorMessage = parsedReply.diagnosticEn.empty()
+                        ? std::string("The CLI output could not be parsed.")
+                        : parsedReply.diagnosticEn;
+                    return attempt;
+                }
+                attempt.ok = true;
+                attempt.responseText = dispatched.output;
+                return attempt;
+            };
+
+            mcf::DispatchOutcome const delivery = durable.Deliver(message, deliver);
+
+            ResearchCliDispatchRecord recorded;
+            recorded.cliKey = cliKey;
+            recorded.operationId = delivery.operationId;
+            recorded.envelopeId = delivery.envelopeId;
+            recorded.responseEnvelopeId = delivery.responseEnvelopeId;
+            recorded.delivered = delivery.delivered;
+            recorded.duplicate = delivery.duplicate;
+            recorded.deadLettered = delivery.deadLettered;
+            recorded.dispositionEn = delivery.delivered
+                ? "delivered"
+                : (delivery.duplicate
+                    ? "duplicate"
+                    : (delivery.deadLettered ? "dead-lettered" : "not delivered"));
+            outcome.dispatches.push_back(recorded);
+
+            if (!transportInvoked)
             {
+                // MCF refused or deduplicated before any CLI was invoked. That
+                // is a dispatch failure, never CLI unavailability.
                 outcome.failedClis.push_back(cliKey);
                 outcome.failureReasonsEn.push_back(
-                    cliKey + ": " + (dispatched.errorEn.empty()
-                                        ? "The CLI dispatch did not succeed."
-                                        : dispatched.errorEn));
+                    cliKey + ": " + (delivery.errorEn.empty()
+                        ? std::string("The prompt was not delivered from its durable MCF record.")
+                        : delivery.errorEn));
                 continue;
             }
-            if (dispatched.output.empty())
+            if (!delivery.delivered)
             {
-                outcome.failedClis.push_back(cliKey);
-                outcome.failureReasonsEn.push_back(cliKey + ": The CLI returned no output.");
-                continue;
-            }
-
-            ResearchParseResult const parsed = ParseResearchOutput(cliKey, dispatched.output);
-            if (parsed.unavailable)
-            {
-                if (!parsed.diagnosticEn.empty())
+                // An installation problem is not the same finding as a CLI that
+                // ran and failed. The dispatcher's `unavailable` verdict decides
+                // which list the reason belongs to.
+                if (dispatched.unavailable)
+                {
+                    outcome.unavailableClis.push_back(cliKey);
+                    outcome.failureReasonsEn.push_back(
+                        cliKey + ": unavailable: " +
+                        (dispatched.errorEn.empty() ? delivery.errorEn : dispatched.errorEn));
+                }
+                else
                 {
                     outcome.failedClis.push_back(cliKey);
-                    outcome.failureReasonsEn.push_back(cliKey + ": " + parsed.diagnosticEn);
-                    continue;
+                    outcome.failureReasonsEn.push_back(
+                        cliKey + ": " +
+                        (delivery.errorEn.empty()
+                            ? (dispatched.errorEn.empty()
+                                ? std::string("The CLI dispatch did not succeed.")
+                                : dispatched.errorEn)
+                            : delivery.errorEn));
                 }
-                outcome.unavailableClis.push_back(cliKey);
-                outcome.failureReasonsEn.push_back(
-                    cliKey + ": unavailable: " + parsed.unavailableReasonEn);
-                continue;
-            }
-            if (!parsed.ok)
-            {
-                outcome.failedClis.push_back(cliKey);
-                outcome.failureReasonsEn.push_back(
-                    cliKey + ": " +
-                    (parsed.diagnosticEn.empty() ? "The CLI output could not be parsed."
-                                                 : parsed.diagnosticEn));
                 continue;
             }
 
-            ResearchFindingStorageRecord finding = parsed.finding;
+            // The admitted reply is the one the inbox holds; it must be the
+            // exact text the CLI produced, or it is not used.
+            if (delivery.responseText != dispatched.output)
+            {
+                outcome.failedClis.push_back(cliKey);
+                outcome.failureReasonsEn.push_back(
+                    cliKey + ": The admitted reply differs from the observed CLI output, so it was not used.");
+                continue;
+            }
+            if (parsedReply.unavailable)
+            {
+                outcome.unavailableClis.push_back(cliKey);
+                outcome.failureReasonsEn.push_back(
+                    cliKey + ": unavailable: " + parsedReply.unavailableReasonEn);
+                continue;
+            }
+            if (!parsedReply.ok)
+            {
+                outcome.failedClis.push_back(cliKey);
+                outcome.failureReasonsEn.push_back(
+                    cliKey + ": " + (parsedReply.diagnosticEn.empty()
+                        ? std::string("The CLI output could not be parsed.")
+                        : parsedReply.diagnosticEn));
+                continue;
+            }
+
+            ResearchFindingStorageRecord finding = parsedReply.finding;
             finding.sessionId = request.sessionId;
             finding.projectId = request.projectId;
             finding.findingId = cliKey + ":" + request.sessionId;
             finding.createdAtUtc = UtcTimestampNow();
             finding.updatedAtUtc = finding.createdAtUtc;
+            // Only a controller-observed fetched page can verify a citation; a
+            // CLI's own prose about searching or fetching cannot.
+            std::size_t const verified =
+                ApplyObservedToolEvents(finding, request.observedToolEvents);
+            outcome.verifiedSources += verified;
+            finding.verificationState =
+                (!finding.sources.empty() && verified == finding.sources.size())
+                    ? "VERIFIED"
+                    : "UNVERIFIED";
             try
             {
                 storage.SaveResearchFinding(finding);

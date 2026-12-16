@@ -711,4 +711,12 @@ Report the SHA, the files changed, the executed results and the remaining unveri
 - **The parallel worktree shape failed again on this machine.** Nine of ten worktree-isolated agents stalled at the watchdog, and the one surviving worktree had branched from a stale base and re-did work already on `main`. This confirms §17.17: prefer the main checkout with strictly disjoint file ownership and no agent-performed builds, and always verify a worktree's base before trusting its diff.
 - **A concurrent agent's uncommitted edits can break the build for a reason unrelated to your change.** Check `git status` before and after building; when the failure is in a file you did not touch, record it as concurrent work and do not fix, format or revert it. Validate your own change through the test projects that link it.
 
+### 17.29 Durable rules from the ten-agent integration pass (2026-12-16)
+
+- **A launch gate may check the requested mechanism, never a proof the launch itself produces.** Lease admission originally required a post-launch confinement proof, which deadlocked the first task: the proof exists only after an invocation, and the invocation needs the lease. Pre-launch authority validates the request (registered mode, OS compatibility, action in profile); the applied-mode proof belongs to the invocation outcome.
+- **Every pass in a bounded scan needs its own cursor.** The unreferenced-blob pass shared the 500-object budget with the staging walk and had no resume point, so a large staging tree starved it forever. A keyset cursor cleared on completion restores forward progress without changing the shared bound.
+- **A bound is a contract; the exact split inside it is not.** Tests that assert `examined == 500` for one sub-scan over-specify the implementation. Assert the bound and the resumption, not the attribution.
+- **A known-defect check becomes a regression test only after the defect is fixed and the test is mutated.** D-1 flipped from expected-failure to a passing round-trip test in the same change that defined the missing overload and projected the column.
+- **A test's scenario must encode the contract's precondition.** The handoff resume test expected `SYNCHRONIZING` while reporting the barrier still applied; the specification resumes at the earliest unproved phase, so the scenario now reports the barrier proof lost. Fix the scenario, not the product, when the product follows the specification.
+
 

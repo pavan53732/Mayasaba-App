@@ -107,6 +107,48 @@ namespace mayasaba::policy
         JobObjectPlusStagingWithPathMediation
     };
 
+    // Windows SECURITY_MANDATORY_LOW_RID. Named here so the policy layer can
+    // compare an observed integrity level without including windows.h.
+    inline constexpr std::uint32_t kLowMandatoryIntegrityRid = 0x1000;
+
+    // How a confinement mode was established. Only the last two are evidence:
+    // a requested mode is not an observation, and the policy layer must never
+    // accept an intention as a proof.
+    enum class ConfinementObservation
+    {
+        Unobserved = 0,
+        // The caller asked for the mode. Establishes nothing.
+        RequestedOnly,
+        // The Local Execution Kernel read the launched child's token before it
+        // was resumed and found it matching the mode. This is what was actually
+        // applied; it is not proof that the boundary is effective (C10 gate I3).
+        KernelTokenTelemetry,
+        // The controller-owned staging workspace and its durable publication
+        // journal mediate the change. This is integration control for the
+        // controller's own publication, never filesystem containment for agents.
+        ControllerStagingJournal
+    };
+
+    char const* ConfinementObservationName(ConfinementObservation observation) noexcept;
+
+    // A recorded, checkable confinement observation. It is data attached to an
+    // OperationProfile; the profile's `confinementMode` is only the declared
+    // intent and is refused unless it equals `mode` here.
+    struct ConfinementProof
+    {
+        ConfinementMode mode{ ConfinementMode::Unproven };
+        ConfinementObservation observation{ ConfinementObservation::Unobserved };
+        // Durable record identity the observation is bound to. Empty means no
+        // record exists, and an unrecorded observation is refused.
+        std::string evidenceId;
+        // Project the observation belongs to. Cross-project reuse is refused.
+        std::string projectId;
+        // Token telemetry, meaningful only for KernelTokenTelemetry.
+        std::uint32_t effectiveIntegrityRid{ 0 };
+        bool isRestrictedToken{ false };
+        bool isAppContainer{ false };
+    };
+
     enum class NetworkPolicy
     {
         Denied = 0,
@@ -118,7 +160,9 @@ namespace mayasaba::policy
     {
         std::string profileId;
         ConfinementMode confinementMode{ ConfinementMode::Unproven };
-        bool confinementProven{ false };
+        // There is deliberately no bare "proven" boolean. A caller that has no
+        // observation leaves this empty, and the policy engine refuses.
+        std::optional<ConfinementProof> confinementProof;
         bool requireOsNetworkIsolation{ false };
         std::vector<MaterialAction> allowedActions;
         NetworkPolicy networkPolicy{ NetworkPolicy::Denied };
@@ -218,12 +262,25 @@ namespace mayasaba::policy
     public:
         static PolicyDecision Evaluate(ActionRequest const& request, PolicyStateSnapshot const& state);
 
-        // Validates OperationProfile confinement mode, proven status, and OS network
-        // isolation compatibility (shared by Evaluate and Layer 4 adapters).
-        static PolicyDecision ValidateConfinementPolicy(
+        // Pre-launch admissibility of the requested confinement mechanism: a
+        // registered non-`Unproven` mode, OS network isolation compatibility and
+        // the action's presence in the profile. It makes no claim that the mode
+        // has been applied or is effective, so it never reports a proof.
+        static PolicyDecision ValidateConfinementRequest(
             OperationProfile const& profile,
             ActorKind actor,
             MaterialAction action);
+
+        // Validates the request plus the attached recorded proof. Refuses with
+        // CONFINEMENT_UNPROVEN when the proof is absent, unrecorded, requested
+        // only, inconsistent with the declared mode, or not established by the
+        // observation it names. `expectedProjectId` (when non-empty) must equal
+        // the proof's project identity.
+        static PolicyDecision ValidateConfinementPolicy(
+            OperationProfile const& profile,
+            ActorKind actor,
+            MaterialAction action,
+            std::string const& expectedProjectId = {});
 
         // Lexical Windows path helpers exposed so WorkspaceManager and PolicyEngine
         // apply identical boundary-aware containment rules.

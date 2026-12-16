@@ -1334,6 +1334,334 @@ namespace
         seedBarrier("proj-cov-seeded", 3, "not json");
         // Well-formed, but it lists only the graph: coverage is PARTIAL, not COMPLETE.
         seedBarrier("proj-cov-seeded-2", 4, "[{\"id\":\"graph-cov\",\"kind\":\"graph\"}]");
+
+        auto recordThreeApplications = [](ContextSynchronizer& sync,
+                                          PlanContextSnapshot const& snapshot) {
+            for (char const* cli : { "hermes", "kilo-code", "claude-code" })
+            {
+                ContextApplicationRequest req;
+                req.barrierId = "barrier-" + snapshot.snapshotId;
+                req.snapshotId = snapshot.snapshotId;
+                req.projectId = snapshot.projectId;
+                req.approvedEpoch = snapshot.approvedEpoch;
+                req.contextDigest = snapshot.contextDigest;
+                req.cliKey = cli;
+                req.sessionId = std::string("sess-") + cli;
+                req.envelopeId = std::string("rcpt-") + cli;
+                req.observationMethod = "controller-verified test receipt";
+                req.appliedAtUtc = "2026-12-16T00:00:00.000Z";
+                EXPECT(sync.RecordApplication(req).ok);
+            }
+        };
+
+        // A storage reload carries the digest payload, the manifest and the
+        // label, but not the individual reference fields. Rebuilding that exact
+        // shape from a genuine registration is the only honest way to exercise
+        // the reloaded-row path: the payload is controller-produced, never
+        // hand-written, and the label is the untrusted claim under test.
+        auto reloadedProjection = [](PlanContextSnapshot const& registered,
+                                     std::string manifest) {
+            PlanContextSnapshot reloaded = registered;
+            reloaded.graphDigest.clear();
+            reloaded.requirementIds.clear();
+            reloaded.decisionIds.clear();
+            reloaded.taskContractDigests.clear();
+            reloaded.sourceManifestJson = std::move(manifest);
+            reloaded.coverageResult = "COMPLETE";
+            return reloaded;
+        };
+
+        // Each case asserts the pure derivation, the repository projection and
+        // the validated barrier. `manifest` empty means "the controller-derived
+        // manifest". Three APPLIED receipts are recorded so readiness depends
+        // only on coverage.
+        auto expectReloaded = [&](std::string const& proj, std::string manifest,
+                                  std::string const& expectedLabel, bool expectReady) {
+            InMemoryPlanSyncRepository originRepo;
+            ContextSynchronizer origin(originRepo);
+            auto const registered =
+                origin.RegisterSnapshot(baseSnapshot(proj, "snap-" + proj));
+            EXPECT(registered.ok);
+            PlanContextSnapshot reloaded = reloadedProjection(
+                *registered.value,
+                manifest.empty() ? registered.value->sourceManifestJson : manifest);
+
+            InMemoryPlanSyncRepository reloadRepo;
+            std::string err;
+            EXPECT(reloadRepo.CreateContextSnapshot(reloaded, err));
+            EXPECT(EvaluateSnapshotCoverage(reloaded).label == expectedLabel);
+
+            ContextSynchronizer reloadContext(reloadRepo);
+            recordThreeApplications(reloadContext, reloaded);
+
+            auto const projection =
+                reloadRepo.QueryContextBarrier(proj, 1, reloaded.contextDigest);
+            EXPECT(projection.snapshotFound);
+            EXPECT(projection.completeCoverage == expectReady);
+            EXPECT(projection.allApplied == expectReady);
+
+            auto const barrier =
+                reloadContext.EvaluateBarrier(proj, 1, reloaded.contextDigest);
+            EXPECT(barrier.completeCoverage == expectReady);
+            EXPECT(barrier.allApplied == expectReady);
+            EXPECT(reloadContext.AllThreeApplied(proj, 1, reloaded.contextDigest) == expectReady);
+        };
+
+        // Positive control: the payload recovers the identities, so a genuinely
+        // complete reloaded row still reads COMPLETE. A mutation that always
+        // returns UNKNOWN for reloaded rows fails here, which is what lets the
+        // negative cases below mean "bad evidence" instead of "no evidence".
+        expectReloaded("proj-cov-r-ok", "", "COMPLETE", true);
+
+        // Reordered but equivalent: the manifest is a set, so order is not
+        // identity. A mutation comparing raw manifest strings fails here.
+        expectReloaded("proj-cov-r-reordered",
+            "[{\"id\":\"tc-COV\",\"kind\":\"task-contract\"},"
+            "{\"id\":\"DEC-COV\",\"kind\":\"decision\"},"
+            "{\"id\":\"REQ-COV\",\"kind\":\"requirement\"},"
+            "{\"id\":\"graph-cov\",\"kind\":\"graph\"}]",
+            "COMPLETE", true);
+
+        // Valid JSON that is not a source list. a474a6c accepted any non-empty
+        // canonical JSON when the reference fields were absent; a mutation
+        // reverting to the bare `manifest != "[]"` check fails these.
+        expectReloaded("proj-cov-r-object", "{}", "PARTIAL", false);
+        expectReloaded("proj-cov-r-null", "null", "PARTIAL", false);
+        expectReloaded("proj-cov-r-scalar-array", "[1]", "PARTIAL", false);
+        expectReloaded("proj-cov-r-missing-id",
+            "[{\"kind\":\"graph\"},{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+            "PARTIAL", false);
+        expectReloaded("proj-cov-r-unknown-kind",
+            "[{\"id\":\"graph-cov\",\"kind\":\"mystery\"},"
+            "{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+            "PARTIAL", false);
+        expectReloaded("proj-cov-r-empty-id",
+            "[{\"id\":\"\",\"kind\":\"graph\"},"
+            "{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+            "PARTIAL", false);
+        expectReloaded("proj-cov-r-duplicate",
+            "[{\"id\":\"graph-cov\",\"kind\":\"graph\"},"
+            "{\"id\":\"graph-cov\",\"kind\":\"graph\"},"
+            "{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+            "PARTIAL", false);
+
+        // Graph only: a mutation dropping the task-contract requirement fails.
+        expectReloaded("proj-cov-r-graph-only",
+            "[{\"id\":\"graph-cov\",\"kind\":\"graph\"}]", "PARTIAL", false);
+
+        // Plausible and well-formed, but it does not match the references the
+        // committed payload carries. A mutation that trusts the manifest
+        // without comparing it to recovered identities fails here.
+        expectReloaded("proj-cov-r-mismatch",
+            "[{\"id\":\"graph-other\",\"kind\":\"graph\"},"
+            "{\"id\":\"REQ-COV\",\"kind\":\"requirement\"},"
+            "{\"id\":\"DEC-COV\",\"kind\":\"decision\"},"
+            "{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+            "PARTIAL", false);
+
+        // A payload that no longer hashes to the snapshot digest is not
+        // evidence. A mutation skipping the digest comparison fails here.
+        {
+            InMemoryPlanSyncRepository originRepo;
+            ContextSynchronizer origin(originRepo);
+            auto const registered = origin.RegisterSnapshot(
+                baseSnapshot("proj-cov-r-tamper", "snap-cov-r-tamper"));
+            EXPECT(registered.ok);
+            PlanContextSnapshot reloaded = reloadedProjection(
+                *registered.value, registered.value->sourceManifestJson);
+            auto const at = reloaded.canonicalPayload.find("graph-cov");
+            EXPECT(at != std::string::npos);
+            reloaded.canonicalPayload.replace(at, 9, "graph-XXX");
+            EXPECT(EvaluateSnapshotCoverage(reloaded).label == "UNKNOWN");
+        }
+
+        // No payload and no reference fields: nothing ties the manifest to this
+        // snapshot, so it is UNKNOWN rather than complete.
+        {
+            InMemoryPlanSyncRepository originRepo;
+            ContextSynchronizer origin(originRepo);
+            auto const registered = origin.RegisterSnapshot(
+                baseSnapshot("proj-cov-r-no-payload", "snap-cov-r-no-payload"));
+            EXPECT(registered.ok);
+            PlanContextSnapshot reloaded = reloadedProjection(
+                *registered.value, registered.value->sourceManifestJson);
+            reloaded.canonicalPayload.clear();
+            EXPECT(EvaluateSnapshotCoverage(reloaded).label == "UNKNOWN");
+        }
+
+        // An unreadable omitted-dependency record is UNKNOWN, never read as
+        // "nothing was omitted"; a recorded omission is PARTIAL.
+        {
+            InMemoryPlanSyncRepository originRepo;
+            ContextSynchronizer origin(originRepo);
+            auto const registered = origin.RegisterSnapshot(
+                baseSnapshot("proj-cov-r-omitted", "snap-cov-r-omitted"));
+            EXPECT(registered.ok);
+            PlanContextSnapshot reloaded = reloadedProjection(
+                *registered.value, registered.value->sourceManifestJson);
+            reloaded.omittedDependenciesJson = "{not json";
+            EXPECT(EvaluateSnapshotCoverage(reloaded).label == "UNKNOWN");
+            reloaded.omittedDependenciesJson = "[\"dep-1\"]";
+            EXPECT(EvaluateSnapshotCoverage(reloaded).label == "PARTIAL");
+        }
+
+        // A snapshot whose own references are defective is PARTIAL even though
+        // the manifest derived from them is well-formed.
+        {
+            auto s = baseSnapshot("proj-cov-g-dup", "snap-cov-g-dup");
+            s.requirementIds = { "REQ-COV", "REQ-COV" };
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "PARTIAL");
+        }
+        {
+            auto s = baseSnapshot("proj-cov-g-nograph", "snap-cov-g-nograph");
+            s.graphDigest.clear();
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "PARTIAL");
+        }
+        {
+            auto s = baseSnapshot("proj-cov-g-notask", "snap-cov-g-notask");
+            s.taskContractDigests.clear();
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "PARTIAL");
+        }
+        {
+            auto s = baseSnapshot("proj-cov-g-unknown", "snap-cov-g-unknown");
+            s.coverageResult = "UNKNOWN";
+            auto const reg = context.RegisterSnapshot(s);
+            EXPECT(reg.ok);
+            EXPECT(reg.value->coverageResult == "UNKNOWN");
+        }
+
+        // Coverage is stored state of an immutable record, so a re-registration
+        // that would change it is an explicit identity conflict rather than a
+        // silent merge. The stored record is untouched.
+        {
+            auto const first = context.RegisterSnapshot(
+                baseSnapshot("proj-cov-h-conflict", "snap-cov-h-conflict"));
+            EXPECT(first.ok);
+            auto narrower = baseSnapshot("proj-cov-h-conflict", "snap-cov-h-conflict");
+            narrower.coverageResult = "PARTIAL";
+            auto const second = context.RegisterSnapshot(narrower);
+            EXPECT(!second.ok);
+            EXPECT(second.errorCode == "CONTEXT_IDENTITY_CONFLICT");
+            auto const stored = context.LoadSnapshot(first.value->snapshotId);
+            EXPECT(stored.has_value());
+            EXPECT(stored->coverageResult == "COMPLETE");
+        }
+
+        // ------------------------------------------------------------------
+        // The SQLite projection is the shape production actually reloads.
+        // ------------------------------------------------------------------
+        {
+            auto tmp = MakeTempTestDir("m3-9");
+            TempDirCleanup cleanup{ tmp };
+            Storage storage(tmp / "coverage.db");
+            SqlitePlanSyncRepository sqliteRepo(storage);
+            ContextSynchronizer sqliteContext(sqliteRepo);
+
+            // Positive control through Storage: a genuine registration and all
+            // three receipts still read ready after a real reload.
+            std::string const goodProject = "proj-cov-sqlite-good";
+            storage.BindProject(goodProject, "Coverage SQLite Good", "C:/Projects/CoverageGood");
+            auto const good = sqliteContext.RegisterSnapshot(
+                baseSnapshot(goodProject, "snap-cov-sqlite-good"));
+            EXPECT(good.ok);
+            recordThreeApplications(sqliteContext, *good.value);
+            auto const goodBarrier =
+                sqliteContext.EvaluateBarrier(goodProject, 1, good.value->contextDigest);
+            EXPECT(goodBarrier.snapshotFound);
+            EXPECT(goodBarrier.completeCoverage);
+            EXPECT(goodBarrier.allApplied);
+            EXPECT(sqliteRepo.QueryContextBarrier(goodProject, 1, good.value->contextDigest).allApplied);
+
+            // Malformed evidence stored under a COMPLETE label is refused by
+            // both the validated barrier and the repository projection. Each
+            // case is a distinct project because a snapshot identity is
+            // per-project. A `manifest` left empty uses the controller-derived
+            // one, so the omitted-dependency case isolates its own cause.
+            struct BadEvidenceCase
+            {
+                char const* name;
+                char const* manifest;
+                char const* omitted;
+            };
+            BadEvidenceCase const badCases[] = {
+                { "object", "{}", "[]" },
+                { "duplicate",
+                  "[{\"id\":\"graph-cov\",\"kind\":\"graph\"},"
+                  "{\"id\":\"graph-cov\",\"kind\":\"graph\"},"
+                  "{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+                  "[]" },
+                { "empty-id",
+                  "[{\"id\":\"\",\"kind\":\"graph\"},"
+                  "{\"id\":\"tc-COV\",\"kind\":\"task-contract\"}]",
+                  "[]" },
+                { "omitted-invalid", "", "{not json" },
+            };
+            for (auto const& bad : badCases)
+            {
+                std::string const badName = bad.name;
+                std::string const badProject = "proj-cov-sqlite-bad-" + badName;
+                storage.BindProject(badProject, "Coverage SQLite Bad",
+                    "C:/Projects/CoverageBad-" + badName);
+                InMemoryPlanSyncRepository originRepo;
+                ContextSynchronizer origin(originRepo);
+                auto const registered = origin.RegisterSnapshot(
+                    baseSnapshot(badProject, "snap-cov-sqlite-bad-" + badName));
+                EXPECT(registered.ok);
+
+                ContextSnapshotRecord record;
+                record.snapshotId = registered.value->snapshotId;
+                record.projectId = badProject;
+                record.approvedEpoch = 1;
+                record.contextVersion = 1;
+                record.graphRevision = 1;
+                record.purpose = "TURN";
+                record.coverageResult = "COMPLETE";
+                record.state = "FROZEN";
+                record.canonicalPayload = registered.value->canonicalPayload;
+                record.contextDigest = registered.value->contextDigest;
+                record.sourceManifestJson = std::string(bad.manifest).empty()
+                    ? registered.value->sourceManifestJson
+                    : std::string(bad.manifest);
+                record.omittedDependenciesJson = bad.omitted;
+                record.createdAtUtc = "2026-12-16T00:00:00.000Z";
+                record.updatedAtUtc = record.createdAtUtc;
+                EXPECT(storage.CreateContextSnapshot(record).snapshotId == record.snapshotId);
+
+                for (char const* cli : { "hermes", "kilo-code", "claude-code" })
+                {
+                    ContextApplicationRecord application;
+                    application.applicationId = badProject + ":" + cli;
+                    application.snapshotId = record.snapshotId;
+                    application.projectId = badProject;
+                    application.approvedEpoch = 1;
+                    application.contextDigest = record.contextDigest;
+                    application.cliKey = cli;
+                    application.sessionId = std::string("sess-") + cli;
+                    application.state = "APPLIED";
+                    application.appliedAtUtc = "2026-12-16T00:00:00.000Z";
+                    application.updatedAtUtc = application.appliedAtUtc;
+                    EXPECT(storage.UpsertContextApplication(application).snapshotId ==
+                           record.snapshotId);
+                }
+
+                auto const badProjection =
+                    sqliteRepo.QueryContextBarrier(badProject, 1, record.contextDigest);
+                EXPECT(badProjection.snapshotFound);
+                EXPECT(!badProjection.completeCoverage);
+                EXPECT(!badProjection.allApplied);
+                auto const badBarrier =
+                    sqliteContext.EvaluateBarrier(badProject, 1, record.contextDigest);
+                EXPECT(!badBarrier.completeCoverage);
+                EXPECT(!badBarrier.allApplied);
+                EXPECT(!sqliteRepo.AllThreeContextApplied(badProject, 1, record.contextDigest));
+            }
+        }
     }
 
     // ------------------------------------------------------------------

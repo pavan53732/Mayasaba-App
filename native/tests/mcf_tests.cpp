@@ -1,11 +1,15 @@
-// Native tests for the MCF-v2 extended Storage API: durable outbox, retry,
-// acknowledgement, dead-letter, replay, inbox admission and sequence allocation.
+// Native tests for the MCF-v2 extended Storage API and its product-level
+// driving paths: durable outbox, retry, acknowledgement, dead-letter, explicit
+// replay, disposable expiry, supersession, inbox admission and sequence
+// allocation.
 //
 // Every test asserts a specific postcondition of its own store; none shares state
-// with another. The build is the same source link list as storage_tests.
+// with another. The build is the same source link list as storage_tests, plus the
+// header-only dispatcher.
 
 #include "../Mayasaba/Storage.h"
 #include "../Mayasaba/DeliveryContract.h"
+#include "../Mayasaba/McfDispatcher.h"
 #include "../Mayasaba/Sha256Hex.h"
 
 #include <cstdio>
@@ -14,6 +18,7 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -26,6 +31,7 @@ namespace fs = std::filesystem;
 using mayasaba::Storage;
 using namespace mayasaba;
 namespace delivery = mayasaba::delivery;
+namespace mcf = mayasaba::mcf;
 
 #define EXPECT(cond) \
     do { \
@@ -703,6 +709,303 @@ namespace
         // deliberate schema bump does not fail this test for the wrong reason.
         EXPECT(RawScalar(path, "PRAGMA user_version;") == Storage::SchemaVersion());
     }
+
+    // ------------------------------------------------------------------
+    // Product-level driving paths: explicit replay, disposable expiry,
+    // supersession. Storage APIs alone do not establish that the product
+    // invokes them within the registered C09 bounds.
+    // ------------------------------------------------------------------
+
+    void TestDispatcherRegisteredBounds(fs::path const& root)
+    {
+        (void)root;
+        // The driver's defaults are the registered C06 D9 / C09 B5 bounds, not
+        // arbitrary numbers that could drift from the contract.
+        mcf::DispatcherPolicy const policy;
+        EXPECT(policy.maxAttempts == 4); // initial attempt plus three redeliveries
+        EXPECT(policy.backoffMs[0] == std::chrono::milliseconds(2000));
+        EXPECT(policy.backoffMs[1] == std::chrono::milliseconds(5000));
+        EXPECT(policy.backoffMs[2] == std::chrono::milliseconds(15000));
+        EXPECT(policy.receiptBound == std::chrono::milliseconds(15000));
+        EXPECT(mcf::kDisposableHeartbeatExpiry == std::chrono::minutes(5));
+    }
+
+    void TestDispatcherReplayIsExplicitLinkedAndDurable(fs::path const& root)
+    {
+        fs::path const path = root / "dispatcher-replay.db";
+        std::string const project = Uuid("dispatcher.replay.project");
+        std::string const other = Uuid("dispatcher.replay.other");
+        std::string const scope = "project:" + project;
+        std::string const newId = Uuid("dispatcher.replay.new");
+        {
+            Storage store(path);
+            mcf::McfDispatcher dispatcher(store);
+
+            auto envelope = MakeEnvelope("dispatcher.replay.env", 1, project, scope);
+            envelope.approvedEpoch = "3";
+            Enqueue(store, envelope, "dispatcher.replay.op");
+            DeadLetter(store, envelope.envelopeId, "2026-12-09T09:00:00.000Z");
+
+            mcf::ReplayRequest request;
+            request.projectId = project;
+            request.currentApprovedEpoch = "3";
+            request.deadLetterEnvelopeId = envelope.envelopeId;
+            request.newEnvelopeId = newId;
+            request.authorizationRef = "recovery-action-1";
+
+            // Replay is never automatic: without an explicit authorization
+            // reference it is refused and nothing is created.
+            auto unauthorized = request;
+            unauthorized.authorizationRef.clear();
+            auto const refused = dispatcher.Replay(unauthorized);
+            EXPECT(!refused.replayed);
+            EXPECT(refused.errorEn.find("authorization") != std::string::npos);
+            EXPECT(!store.LoadMcfOutboxEnvelope(newId).has_value());
+
+            // Another project's authority cannot reach this dead letter by id.
+            auto crossProject = request;
+            crossProject.projectId = other;
+            auto const cross = dispatcher.Replay(crossProject);
+            EXPECT(!cross.replayed);
+            EXPECT(cross.errorEn.find("this project") != std::string::npos);
+
+            // A stale epoch is refused before the store is asked.
+            auto stale = request;
+            stale.currentApprovedEpoch = "4";
+            auto const staleOut = dispatcher.Replay(stale);
+            EXPECT(!staleOut.replayed);
+            EXPECT(staleOut.errorEn.find("stale") != std::string::npos);
+
+            auto const replayed = dispatcher.Replay(request);
+            EXPECT(replayed.replayed);
+            EXPECT(replayed.envelopeId == newId);
+
+            auto const successor = store.LoadMcfOutboxEnvelope(newId);
+            EXPECT(successor.has_value());
+            // The new envelope is linked to the original delivery/effect
+            // identity; replay is delivery, not a new material operation.
+            EXPECT(successor->envelope.originalEnvelopeId == envelope.envelopeId);
+            EXPECT(successor->envelope.effectId == envelope.effectId);
+            EXPECT(successor->envelope.operationId == envelope.operationId);
+            EXPECT(successor->envelope.payload == envelope.payload);
+            EXPECT(successor->envelope.approvedEpoch == "3");
+            EXPECT(successor->envelope.sequence > envelope.sequence);
+            EXPECT(successor->ackState == "QUEUED");
+            EXPECT(successor->retryCount == 0);
+
+            // Explicit: it queues, it does not deliver, and no reply exists.
+            EXPECT(!store.LoadMcfInboxReceipt(successor->envelope.envelopeId).has_value());
+
+            // A second replay would fork delivery into two successors.
+            auto const forked = dispatcher.Replay(request);
+            EXPECT(!forked.replayed);
+        }
+        {
+            // Restart recovery: both the dead letter's successor link and the
+            // queued successor are durable.
+            Storage reopened(path);
+            auto const dead = reopened.LoadMcfDeadLetters(project);
+            EXPECT(dead.size() == 1);
+            EXPECT(dead[0].replayedEnvelopeId == newId);
+            auto const successor = reopened.LoadMcfOutboxEnvelope(newId);
+            EXPECT(successor.has_value());
+            EXPECT(successor->ackState == "QUEUED");
+            EXPECT(reopened.LoadDueMcfOutbox(project, "2026-12-09T09:10:00.000Z").size() == 1);
+        }
+    }
+
+    void TestDispatcherDeliversReplaySuccessor(fs::path const& root)
+    {
+        Storage store(root / "dispatcher-replay-delivery.db");
+        std::string const project = Uuid("dispatcher.deliver.project");
+        std::string const scope = "project:" + project;
+        mcf::McfDispatcher dispatcher(store);
+
+        auto envelope = MakeEnvelope("dispatcher.deliver.env", 1, project, scope);
+        Enqueue(store, envelope, "dispatcher.deliver.op");
+        DeadLetter(store, envelope.envelopeId, "2026-12-09T09:00:00.000Z");
+
+        // Enqueued before the replay: the replay successor takes the next
+        // sequence in the ordering scope, so an explicit later sequence would
+        // collide with it.
+        auto const fresh = MakeEnvelope("dispatcher.deliver.fresh", 2, project, scope);
+        Enqueue(store, fresh, "dispatcher.deliver.fresh.op");
+
+        mcf::ReplayRequest request;
+        request.projectId = project;
+        request.currentApprovedEpoch = "1";
+        request.deadLetterEnvelopeId = envelope.envelopeId;
+        request.authorizationRef = "recovery-action-2";
+        auto const replayed = dispatcher.Replay(request);
+        EXPECT(replayed.replayed);
+
+        // Only a replay successor may use the replay delivery path; a fresh
+        // queued envelope belongs to the ordinary dispatch path.
+        auto const wrongTarget = dispatcher.DeliverReplay(fresh.envelopeId,
+            [](McfOutboxRecord const&) { mcf::DeliveryAttempt a; a.ok = true; return a; });
+        EXPECT(!wrongTarget.delivered);
+        EXPECT(wrongTarget.errorEn.find("replay successor") != std::string::npos);
+
+        int invocations = 0;
+        bool sawLinked = false;
+        bool sawDurableSending = false;
+        auto const out = dispatcher.DeliverReplay(replayed.envelopeId,
+            [&](McfOutboxRecord const& outbound) -> mcf::DeliveryAttempt
+            {
+                ++invocations;
+                // Observe only: an assertion thrown here would be caught by the
+                // dispatcher as a transport error and misreported.
+                sawLinked = outbound.envelope.originalEnvelopeId == envelope.envelopeId;
+                auto const durable = store.LoadMcfOutboxEnvelope(outbound.envelope.envelopeId);
+                sawDurableSending = durable.has_value() && durable->ackState == "SENDING";
+                mcf::DeliveryAttempt attempt;
+                attempt.ok = true;
+                attempt.responseText = "A replayed English reply.";
+                return attempt;
+            });
+        EXPECT(invocations == 1);
+        EXPECT(sawLinked);
+        EXPECT(sawDurableSending);
+        EXPECT(out.delivered);
+        EXPECT(out.responseText == "A replayed English reply.");
+        EXPECT(store.LoadMcfOutboxEnvelope(replayed.envelopeId)->ackState == "ACKNOWLEDGED");
+
+        auto const receipt = store.LoadMcfInboxReceipt(out.responseEnvelopeId);
+        EXPECT(receipt.has_value());
+        EXPECT(receipt->projectId == project);
+        EXPECT(receipt->ackState == "RECEIVED");
+        // Its own ordering scope: the original reply scope already holds the
+        // first reply's sequence 1, so reusing it would be a sequence conflict.
+        EXPECT(receipt->orderingScope.find("replay-reply:") == 0);
+
+        // An acknowledged successor is a duplicate, not a second delivery.
+        auto const again = dispatcher.DeliverReplay(replayed.envelopeId,
+            [](McfOutboxRecord const&) { mcf::DeliveryAttempt a; a.ok = true; return a; });
+        EXPECT(!again.delivered);
+        EXPECT(again.duplicate);
+    }
+
+    void TestDispatcherExpiryOnlyDisposableAfterFiveMinutes(fs::path const& root)
+    {
+        fs::path const path = root / "dispatcher-expiry.db";
+        std::string const project = Uuid("dispatcher.expire.project");
+        std::string const scope = "project:" + project;
+        {
+            Storage store(path);
+            mcf::McfDispatcher dispatcher(store);
+
+            auto const heartbeat = MakeEnvelope("dispatcher.expire.heartbeat", 1, project, scope,
+                                                "HEARTBEAT_DISPOSABLE");
+            Enqueue(store, heartbeat, "dispatcher.expire.op1");
+
+            // One millisecond short of five minutes: still refused.
+            auto const early = dispatcher.ExpireDisposable(heartbeat.envelopeId, "2026-12-09T09:04:59.999Z");
+            EXPECT(!early.expired);
+            EXPECT(early.errorEn.find("five minutes") != std::string::npos);
+            EXPECT(store.LoadMcfOutboxEnvelope(heartbeat.envelopeId)->ackState == "QUEUED");
+
+            // Before its creation the age is unprovable, so it refuses.
+            auto const backwards = dispatcher.ExpireDisposable(heartbeat.envelopeId, "2026-12-09T08:59:59.000Z");
+            EXPECT(!backwards.expired);
+            EXPECT(backwards.errorEn.find("unprovable") != std::string::npos);
+
+            // Exactly five minutes: permitted.
+            auto const atBound = dispatcher.ExpireDisposable(heartbeat.envelopeId, "2026-12-09T09:05:00.000Z");
+            EXPECT(atBound.expired);
+            EXPECT(store.LoadMcfOutboxEnvelope(heartbeat.envelopeId)->ackState == "EXPIRED_DISPOSABLE");
+
+            // Terminal: a second expiry changes nothing and says why.
+            auto const again = dispatcher.ExpireDisposable(heartbeat.envelopeId, "2026-12-09T09:06:00.000Z");
+            EXPECT(!again.expired);
+            EXPECT(again.errorEn.find("terminal") != std::string::npos);
+
+            // A material control message never expires, however old.
+            auto const control = MakeEnvelope("dispatcher.expire.control", 2, project, scope);
+            Enqueue(store, control, "dispatcher.expire.op2");
+            auto const refused = dispatcher.ExpireDisposable(control.envelopeId, "2026-12-10T09:00:00.000Z");
+            EXPECT(!refused.expired);
+            EXPECT(refused.errorEn.find("disposable heartbeat") != std::string::npos);
+            EXPECT(refused.errorEn.find(control.messageClass) != std::string::npos);
+            EXPECT(store.LoadMcfOutboxEnvelope(control.envelopeId)->ackState == "QUEUED");
+
+            // An unknown identity is refused, never treated as an empty envelope.
+            auto const missing = dispatcher.ExpireDisposable(Uuid("dispatcher.expire.missing"),
+                                                            "2026-12-10T09:00:00.000Z");
+            EXPECT(!missing.expired);
+        }
+        {
+            // Restart: the disposition is durable and the control traffic is
+            // still the only due envelope.
+            Storage reopened(path);
+            EXPECT(reopened.LoadMcfOutboxEnvelope(Uuid("dispatcher.expire.heartbeat"))->ackState ==
+                   "EXPIRED_DISPOSABLE");
+            auto const due = reopened.LoadDueMcfOutbox(project, "2026-12-10T09:00:00.000Z");
+            EXPECT(due.size() == 1);
+            EXPECT(due[0].envelope.messageClass == "TASK_CONTROL");
+        }
+    }
+
+    void TestDispatcherSupersedeMarksAndScopes(fs::path const& root)
+    {
+        fs::path const path = root / "dispatcher-supersede.db";
+        std::string const project = Uuid("dispatcher.supersede.project");
+        std::string const other = Uuid("dispatcher.supersede.other");
+        std::string const scope = "project:" + project;
+        {
+            Storage store(path);
+            mcf::McfDispatcher dispatcher(store);
+
+            auto const first = MakeEnvelope("dispatcher.supersede.env1", 1, project, scope);
+            auto const second = MakeEnvelope("dispatcher.supersede.env2", 2, project, scope);
+            auto const elsewhere = MakeEnvelope("dispatcher.supersede.env3", 1, other, "project:" + other);
+            auto const acknowledged = MakeEnvelope("dispatcher.supersede.env4", 3, project, scope);
+            Enqueue(store, first, "dispatcher.supersede.op1");
+            Enqueue(store, second, "dispatcher.supersede.op2");
+            Enqueue(store, elsewhere, "dispatcher.supersede.op3");
+            Enqueue(store, acknowledged, "dispatcher.supersede.op4");
+            EXPECT(store.BeginMcfOutboxAttempt(acknowledged.envelopeId, "2026-12-09T09:00:00.000Z"));
+            EXPECT(store.AcknowledgeMcfOutboxEnvelope(acknowledged.envelopeId, "2026-12-09T09:00:01.000Z"));
+
+            // Invalid requests are refused before anything is marked.
+            EXPECT(!dispatcher.Supersede("not-a-uuid", "reason").ok);
+            EXPECT(!dispatcher.Supersede(project, "").ok);
+
+            auto const applied = dispatcher.Supersede(project, "plan superseded");
+            EXPECT(applied.ok);
+            EXPECT(applied.count == 2);
+            EXPECT(dispatcher.Supersede(project, "again").count == 0);
+
+            // Marked, never deleted; other projects and delivered traffic are
+            // untouched.
+            auto const a = store.LoadMcfOutboxEnvelope(first.envelopeId);
+            EXPECT(a.has_value());
+            EXPECT(a->superseded);
+            EXPECT(a->envelope.payload == first.payload);
+            EXPECT(a->lastError == "plan superseded");
+            EXPECT(!store.LoadMcfOutboxEnvelope(elsewhere.envelopeId)->superseded);
+            EXPECT(!store.LoadMcfOutboxEnvelope(acknowledged.envelopeId)->superseded);
+            EXPECT(store.LoadDueMcfOutbox(project, "2026-12-09T23:59:59.000Z").empty());
+            EXPECT(store.LoadDueMcfOutbox(other, "2026-12-09T23:59:59.000Z").size() == 1);
+
+            // Filters select a subset: epoch, context and session together.
+            auto const scoped = MakeEnvelope("dispatcher.supersede.env5", 4, project, scope);
+            Enqueue(store, scoped, "dispatcher.supersede.op5", "", "QUEUED", "context-9");
+            auto const filtered = dispatcher.Supersede(project, "context changed",
+                                                       std::optional<std::string>("1"),
+                                                       std::optional<std::string>("context-9"),
+                                                       std::optional<std::string>("session-1"));
+            EXPECT(filtered.ok);
+            EXPECT(filtered.count == 1);
+            EXPECT(store.LoadMcfOutboxEnvelope(scoped.envelopeId)->superseded);
+        }
+        {
+            // Restart: supersession is a durable mark on the retained row.
+            Storage reopened(path);
+            auto const row = reopened.LoadMcfOutboxEnvelope(Uuid("dispatcher.supersede.env1"));
+            EXPECT(row.has_value());
+            EXPECT(row->superseded);
+        }
+    }
 }
 
 int main()
@@ -727,6 +1030,11 @@ int main()
         { "sequence monotonic per scope", TestSequenceMonotonicPerScope },
         { "quarantine refuses MCF mutations", TestQuarantineRefusesMcfMutations },
         { "additive tables recreated for existing store", TestAdditiveTablesRecreatedForExistingStore },
+        { "dispatcher defaults are the registered bounds", TestDispatcherRegisteredBounds },
+        { "dispatcher replay is explicit, linked and durable", TestDispatcherReplayIsExplicitLinkedAndDurable },
+        { "dispatcher delivers a replay successor", TestDispatcherDeliversReplaySuccessor },
+        { "dispatcher expiry: disposable only, five-minute bound", TestDispatcherExpiryOnlyDisposableAfterFiveMinutes },
+        { "dispatcher supersede marks and scopes", TestDispatcherSupersedeMarksAndScopes },
     };
 
     int failures = 0;

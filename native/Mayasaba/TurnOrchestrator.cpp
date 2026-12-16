@@ -14,6 +14,18 @@
 
 namespace mayasaba::orchestrator
 {
+    // The Agent Session state vocabulary is owned by the Agent Gateway
+    // (AgentGateway.h). These bring the registered names into this file's scope
+    // without redefining them.
+    using gateway::IsSessionAdmittedNotLaunched;
+    using gateway::kAdmittedNotLaunchedReason;
+    using gateway::kSessionStateBusy;
+    using gateway::kSessionStateFailed;
+    using gateway::kSessionStateIdle;
+    using gateway::kSessionStatePaused;
+    using gateway::kSessionStateStarting;
+    using gateway::kSessionStateStopped;
+
     namespace
     {
         std::wstring Utf8ToWide(std::string_view value)
@@ -374,6 +386,10 @@ namespace mayasaba::orchestrator
 
         std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
         auto const savedPins = storage_.LoadCliPins();
+        // Read once: a repeated Start keeps what was already observed, and the
+        // per-CLI loop below must not see a half-updated table.
+        auto const existing = storage_.LoadAgentSessions(projectId);
+        bool const alreadyStarted = IsProjectStarted(projectId);
         std::vector<AgentSessionRecord> candidateSessions;
         std::vector<std::string> blockers;
 
@@ -467,18 +483,45 @@ namespace mayasaba::orchestrator
             }
 
             // Preserve any prior CLI session reference when re-admitting same pinned binary & epoch
-            auto const existing = storage_.LoadAgentSessions(projectId);
+            std::string priorState;
             for (auto const& prev : existing)
             {
                 if (prev.cliKey == cliKey && prev.pinnedSha256 == sess.pinnedSha256 &&
-                    prev.approvedEpoch == sess.approvedEpoch && !prev.cliSessionRef.empty())
+                    prev.approvedEpoch == sess.approvedEpoch)
                 {
-                    sess.cliSessionRef = prev.cliSessionRef;
+                    if (!prev.cliSessionRef.empty()) sess.cliSessionRef = prev.cliSessionRef;
+                    priorState = prev.state;
                 }
             }
 
-            sess.state = "IDLE";
-            sess.lastError.clear();
+            // C08 agent-session truth: admission is not a launch. A fresh
+            // admission records STARTING (StartAgentSession committed the launch
+            // intent; RecordSessionStarted has not observed a process or native
+            // handshake), never IDLE. A repeated Start on a project that already
+            // holds permission in this run keeps an already observed state rather
+            // than downgrading it; a FAILED row is retried as a new STARTING.
+            bool const priorObserved =
+                priorState == kSessionStateIdle || priorState == kSessionStateBusy ||
+                IsSessionAdmittedNotLaunched(priorState);
+            if (alreadyStarted && priorObserved)
+            {
+                sess.state = priorState;
+                sess.lastError = IsSessionAdmittedNotLaunched(priorState)
+                    ? kAdmittedNotLaunchedReason
+                    : std::string{};
+            }
+            else if (alreadyStarted && priorState == kSessionStatePaused)
+            {
+                // Start clears the pause hold, so a paused session returns to
+                // IDLE rather than staying PAUSED with no pause flag set.
+                sess.state = kSessionStateIdle;
+                sess.lastError.clear();
+            }
+            else
+            {
+                sess.state = kSessionStateStarting;
+                sess.lastError = kAdmittedNotLaunchedReason;
+            }
             storage_.UpsertAgentSession(sess);
             candidateSessions.push_back(std::move(sess));
         }
@@ -504,8 +547,23 @@ namespace mayasaba::orchestrator
             startedProjects_.insert(projectId);
             pausedProjects_.erase(projectId);
         }
+        std::size_t admittedNotLaunched = 0;
+        std::size_t observedSessions = 0;
+        for (auto const& s : out.sessions)
+        {
+            if (IsSessionAdmittedNotLaunched(s.state)) ++admittedNotLaunched;
+            else if (s.state == kSessionStateIdle || s.state == kSessionStateBusy || s.state == kSessionStatePaused)
+                ++observedSessions;
+        }
         out.ok = true;
-        out.summaryEn = "Started: all three project-scoped CLI sessions (Hermes Agent CLI, Kilo Code CLI, Claude Code CLI) admitted and IDLE.";
+        out.summaryEn = "Start admitted: all three project-scoped CLI sessions "
+                        "(Hermes Agent CLI, Kilo Code CLI, Claude Code CLI) passed admission.";
+        if (admittedNotLaunched > 0)
+            out.summaryEn += " " + std::to_string(admittedNotLaunched) +
+                " session(s) are recorded STARTING: no CLI process launch or native handshake has been observed yet.";
+        if (observedSessions > 0)
+            out.summaryEn += " " + std::to_string(observedSessions) +
+                " session(s) keep an already observed state from earlier work in this run.";
         return out;
     }
 
@@ -540,24 +598,45 @@ namespace mayasaba::orchestrator
 
         auto sessions = storage_.LoadAgentSessions(projectId);
         bool anyBusy = false;
+        std::size_t pausedCount = 0;
+        std::size_t unlaunchedCount = 0;
         for (auto& s : sessions)
         {
-            if (s.state == "IDLE")
+            if (s.state == kSessionStateIdle)
             {
-                s.state = "PAUSED";
+                s.state = kSessionStatePaused;
                 s.lastError = "Paused by user; further turn dispatches held until Resume or Start.";
                 storage_.UpsertAgentSession(s);
+                ++pausedCount;
             }
-            else if (s.state == "BUSY")
+            else if (s.state == kSessionStateBusy)
             {
                 anyBusy = true;
+            }
+            else if (IsSessionAdmittedNotLaunched(s.state))
+            {
+                // No launch was observed, so there is no running session to
+                // pause. It stays STARTING and is not reported as PAUSED.
+                ++unlaunchedCount;
             }
         }
         out.sessions = std::move(sessions);
         out.ok = true;
-        out.summaryEn = anyBusy
-            ? "Paused: further turn dispatches held; active CLI call will pause before next stage (use Stop to cancel immediately)."
-            : "Paused: all IDLE project-scoped CLI sessions transitioned to PAUSED; further turn dispatches held.";
+        if (anyBusy)
+        {
+            out.summaryEn = "Paused: further turn dispatches held; active CLI call will pause before next stage (use Stop to cancel immediately).";
+        }
+        else if (unlaunchedCount > 0)
+        {
+            out.summaryEn = "Paused: further turn dispatches held; " + std::to_string(unlaunchedCount) +
+                " admitted session(s) have no observed launch and remain STARTING (not reported as PAUSED).";
+            if (pausedCount > 0)
+                out.summaryEn += " " + std::to_string(pausedCount) + " IDLE session(s) transitioned to PAUSED.";
+        }
+        else
+        {
+            out.summaryEn = "Paused: all IDLE project-scoped CLI sessions transitioned to PAUSED; further turn dispatches held.";
+        }
         return out;
     }
 
@@ -585,18 +664,29 @@ namespace mayasaba::orchestrator
             pausedProjects_.erase(projectId);
         }
         auto sessions = storage_.LoadAgentSessions(projectId);
+        std::size_t resumedCount = 0;
+        std::size_t unlaunchedCount = 0;
         for (auto& s : sessions)
         {
-            if (s.state == "PAUSED")
+            if (s.state == kSessionStatePaused)
             {
-                s.state = "IDLE";
+                s.state = kSessionStateIdle;
                 s.lastError.clear();
                 storage_.UpsertAgentSession(s);
+                ++resumedCount;
+            }
+            else if (IsSessionAdmittedNotLaunched(s.state))
+            {
+                ++unlaunchedCount;
             }
         }
         out.sessions = std::move(sessions);
         out.ok = true;
-        out.summaryEn = "Resumed: all three revalidated project-scoped CLI sessions are IDLE.";
+        out.summaryEn = "Resumed: further turn dispatches permitted; " + std::to_string(resumedCount) +
+            " paused session(s) returned to IDLE.";
+        if (unlaunchedCount > 0)
+            out.summaryEn += " " + std::to_string(unlaunchedCount) +
+                " admitted session(s) still await their first observed CLI launch.";
         return out;
     }
 
@@ -636,6 +726,7 @@ namespace mayasaba::orchestrator
         bool const pausedNow = IsProjectPaused(projectId);
         auto const savedPins = storage_.LoadCliPins();
         std::wstring const projectRootW = Utf8ToWide(project->canonicalPath);
+        bool anyAdmittedNotLaunched = false;
 
         for (int i = 0; i < gateway::kCliCount; ++i)
         {
@@ -673,9 +764,11 @@ namespace mayasaba::orchestrator
                 return out;
             }
 
+            if (IsSessionAdmittedNotLaunched(sess->state)) anyAdmittedNotLaunched = true;
             if (pausedNow)
             {
-                if (sess->state != "PAUSED" && sess->state != "IDLE" && sess->state != "BUSY")
+                if (sess->state != kSessionStatePaused && sess->state != kSessionStateIdle &&
+                    sess->state != kSessionStateBusy && !IsSessionAdmittedNotLaunched(sess->state))
                 {
                     out.reasonEn = cliName + " session is " + sess->state + "; Start permission revoked.";
                     RevokeProjectPermission(projectId, out.reasonEn);
@@ -684,7 +777,8 @@ namespace mayasaba::orchestrator
             }
             else
             {
-                if (sess->state != "IDLE" && sess->state != "BUSY")
+                if (sess->state != kSessionStateIdle && sess->state != kSessionStateBusy &&
+                    !IsSessionAdmittedNotLaunched(sess->state))
                 {
                     out.reasonEn = cliName + " session is " + sess->state + "; Start permission revoked.";
                     RevokeProjectPermission(projectId, out.reasonEn);
@@ -735,9 +829,12 @@ namespace mayasaba::orchestrator
         out.valid = true;
         out.paused = pausedNow;
         out.sessions = sessions;
-        out.reasonEn = pausedNow
-            ? "Project sessions revalidated (PAUSED)."
-            : "Project sessions revalidated and healthy (IDLE).";
+        if (pausedNow)
+            out.reasonEn = "Project sessions revalidated; paused sessions hold further dispatches.";
+        else if (anyAdmittedNotLaunched)
+            out.reasonEn = "Project sessions revalidated; admitted sessions with no observed CLI launch remain STARTING (not reported as IDLE).";
+        else
+            out.reasonEn = "Project sessions revalidated and healthy (IDLE).";
         return out;
     }
 
@@ -1018,7 +1115,20 @@ namespace mayasaba::orchestrator
                 return false;
             }
 
-            sess.state = "BUSY";
+            // C08: AssignSessionOperation moves IDLE -> BUSY. A session still in
+            // STARTING (admitted, launch never observed) stays STARTING through
+            // its first launch; the observed native reply below is what records
+            // IDLE. Never claim a running session before the launch.
+            bool const firstLaunch = IsSessionAdmittedNotLaunched(sess.state);
+            if (firstLaunch)
+            {
+                sess.lastError = "Launching the CLI for this operation; awaiting the observed native handshake.";
+            }
+            else
+            {
+                sess.state = kSessionStateBusy;
+                sess.lastError.clear();
+            }
             storage_.UpsertAgentSession(sess);
 
             std::string promptPayload = "{\"prompt\":" + JsonEscape(promptText) + "}";
@@ -1094,7 +1204,7 @@ namespace mayasaba::orchestrator
             if (dispatchOutcome.cancelled || IsStopRequestedOrRevoked(projectId))
             {
                 out.stopped = true;
-                sess.state = "STOPPED";
+                sess.state = kSessionStateStopped;
                 sess.stopHold = true;
                 sess.lastError = "Cancelled by explicit Stop.";
                 storage_.UpsertAgentSession(sess);
@@ -1105,7 +1215,7 @@ namespace mayasaba::orchestrator
             if (!dispatchOutcome.observedSessionRef.empty()) sess.cliSessionRef = dispatchOutcome.observedSessionRef;
             if (!dispatchOutcome.delivered)
             {
-                sess.state = "FAILED";
+                sess.state = kSessionStateFailed;
                 sess.lastError = dispatchOutcome.errorEn;
                 storage_.UpsertAgentSession(sess);
                 outError = DisplayNameUtf8(cli) + " failed: " + dispatchOutcome.errorEn;
@@ -1114,13 +1224,17 @@ namespace mayasaba::orchestrator
 
             if (IsProjectPaused(projectId))
             {
-                sess.state = "PAUSED";
+                sess.state = kSessionStatePaused;
                 sess.lastError = "Paused by user; further turn dispatches held until Resume or Start.";
             }
             else
             {
-                sess.state = "IDLE";
-                sess.lastError.clear();
+                // The CLI's native reply was parsed and admitted, so the launch
+                // and handshake this session was waiting for are now observed.
+                sess.state = kSessionStateIdle;
+                sess.lastError = dispatchOutcome.observedSessionRef.empty()
+                    ? "Started; the CLI's native reply was observed but it reported no session identifier."
+                    : std::string{};
             }
             storage_.UpsertAgentSession(sess);
             // Refresh local copy

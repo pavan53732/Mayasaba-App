@@ -67,6 +67,53 @@ namespace mayasaba::orchestrator
         std::string errorEn;
     };
 
+    // Facts a task lease consumes, each derived from an owning record. A
+    // default-constructed value establishes nothing and is a refusal.
+    struct TaskLeaseAdmissionFacts
+    {
+        bool admissible{ false };
+        bool contextApplied{ false };
+        bool barrierSatisfied{ false };
+        bool confinementProven{ false };
+        std::string refusalEn;
+    };
+
+    // Pure derivation used by ExecutePlanTaskGraph. `readinessReady` and
+    // `barrierStateSatisfied` come from PlanSyncService's owning-record
+    // evaluation (which re-checks the Context Synchronizer barrier), and
+    // `confinementDecision` from PolicyEngine. Any unknown or partial state
+    // refuses with the owner's own reason; no input is defaulted to true.
+    inline TaskLeaseAdmissionFacts DeriveTaskLeaseAdmission(
+        bool readinessReady,
+        bool barrierStateSatisfied,
+        std::string const& readinessReasonEn,
+        policy::PolicyDecision const& confinementDecision)
+    {
+        TaskLeaseAdmissionFacts facts;
+        if (!readinessReady)
+        {
+            facts.refusalEn = "The plan synchronization barrier is not established: " +
+                (readinessReasonEn.empty() ? std::string("readiness is unknown.") : readinessReasonEn);
+            return facts;
+        }
+        if (!barrierStateSatisfied)
+        {
+            facts.refusalEn =
+                "The barrier record is not satisfied or released; dependent task leases are withheld.";
+            return facts;
+        }
+        if (!confinementDecision.allowed)
+        {
+            facts.refusalEn = "Confinement is unproven for this execution: " + confinementDecision.messageEn;
+            return facts;
+        }
+        facts.contextApplied = true;
+        facts.barrierSatisfied = true;
+        facts.confinementProven = true;
+        facts.admissible = true;
+        return facts;
+    }
+
     struct WorkflowOutcome
     {
         bool ok{ false };
@@ -178,6 +225,11 @@ namespace mayasaba::orchestrator
         workspace::WorkspaceManager workspaceManager_;
         handoff::HandoffManager handoffManager_;
         mutable std::mutex mutex_;
+
+        // Last confinement observation produced by a verified CLI launch in
+        // this run, tied to the project it was observed under. Absent until a
+        // launch has actually been verified; never filled from a request.
+        std::optional<policy::ConfinementProof> confinementProof_;
 
         WorkflowOutcome RunCouncilToApproval(
             ProjectRecord const& project,

@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mayasaba::gateway
@@ -100,6 +101,37 @@ namespace mayasaba::gateway
     // same reasoning that put the navigation-recovery classification in a pure
     // header. It is not a sixth readiness state and adds no state machine.
     bool NeedsDecisionCard(Readiness readiness, bool requiresSelection) noexcept;
+
+    // ----------------------------------------------------------------------
+    // Agent session state (C08 machine #2)
+    // ----------------------------------------------------------------------
+    //
+    // The Gateway owns session identity and health, so the state vocabulary a
+    // coordinator writes lives here rather than in the caller.
+    //
+    // `STARTING` is the honest "admitted, not launched" value: C08's
+    // `StartAgentSession` commits the launch intent, and `IDLE` is reached only
+    // by `RecordSessionStarted` after an exact process/session identity and
+    // native handshake were observed. There is no registered `ADMITTED` state,
+    // and admission alone must never be written as `IDLE`.
+    inline constexpr char const* kSessionStateStarting = "STARTING";
+    inline constexpr char const* kSessionStateIdle = "IDLE";
+    inline constexpr char const* kSessionStateBusy = "BUSY";
+    inline constexpr char const* kSessionStatePaused = "PAUSED";
+    inline constexpr char const* kSessionStateFailed = "FAILED";
+    inline constexpr char const* kSessionStateStopped = "STOPPED";
+
+    // True while a session was admitted but no CLI process launch or native
+    // handshake has been observed for it, so it must not be presented as a
+    // running session.
+    inline bool IsSessionAdmittedNotLaunched(std::string_view state) noexcept
+    {
+        return state == kSessionStateStarting;
+    }
+
+    // English product text recorded with an admitted-not-launched session.
+    inline constexpr char const* kAdmittedNotLaunchedReason =
+        "Admitted by Start; no CLI process launch or native handshake has been observed for this session yet.";
 
     // ----------------------------------------------------------------------
     // Identity

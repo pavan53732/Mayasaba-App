@@ -930,7 +930,14 @@ namespace mayasaba::plansync
         out.snapshotId = snapshot->snapshotId;
         out.snapshotValid =
             snapshot->state == "FROZEN" || snapshot->state == "DELIVERED" || snapshot->state == "APPLIED";
-        out.completeCoverage = snapshot->coverageResult == "COMPLETE";
+        // The stored label is a claim, not proof: derive coverage from the
+        // manifest and the reference identities this record actually carries.
+        // Keep the minimum of the two: a caller that narrowed the label knew
+        // something the manifest does not show, so derivation must never widen
+        // past it, and a stored COMPLETE over bad evidence must not widen either.
+        auto const coverage = EvaluateSnapshotCoverage(*snapshot);
+        out.completeCoverage =
+            snapshot->coverageResult == "COMPLETE" && coverage.label == "COMPLETE";
         bool const invalidated = invalidatedContexts_.count(identity) > 0;
 
         static char const* const kRequiredClis[] = { "hermes", "kilo-code", "claude-code" };
@@ -962,7 +969,8 @@ namespace mayasaba::plansync
             if (invalidated) out.reasonEn += ": context records were invalidated";
             if (!out.snapshotValid) out.reasonEn += ": snapshot state is '" + snapshot->state + "'";
             if (!out.completeCoverage)
-                out.reasonEn += ": coverage is '" + snapshot->coverageResult + "', not COMPLETE";
+                out.reasonEn += ": coverage is not COMPLETE ('" + snapshot->coverageResult +
+                    "' stored, '" + coverage.label + "' derived)";
             if (!out.missingOrStaleClis.empty())
             {
                 out.reasonEn += ": no APPLIED application for";
@@ -1614,6 +1622,43 @@ namespace mayasaba::plansync
             out.snapshotId = status.snapshotId;
             out.missingOrStaleClis = status.missingOrStaleClis;
             out.reasonEn = status.reasonEn;
+
+            // Storage's projection reads the stored label. Re-derive coverage
+            // from the reloaded row before this projection can satisfy a
+            // complete-context gate; a caller that does not go through
+            // ContextSynchronizer must not get a weaker answer.
+            if (out.snapshotFound && out.completeCoverage)
+            {
+                auto const record =
+                    impl_->storage.LoadContextSnapshotByDigest(projectId, approvedEpoch, contextDigest);
+                if (!record.has_value())
+                {
+                    out.completeCoverage = false;
+                    out.reasonEn =
+                        "The context snapshot could not be reloaded to validate its coverage.";
+                }
+                else if (record->snapshotId != out.snapshotId ||
+                         record->projectId != projectId ||
+                         record->approvedEpoch != approvedEpoch ||
+                         record->contextDigest != contextDigest)
+                {
+                    out.completeCoverage = false;
+                    out.reasonEn =
+                        "The reloaded context snapshot does not match the barrier identity.";
+                }
+                else
+                {
+                    auto const derived = EvaluateSnapshotCoverage(ToPlanContextSnapshot(*record));
+                    if (derived.label != "COMPLETE")
+                    {
+                        out.completeCoverage = false;
+                        out.reasonEn =
+                            "Stored coverage is COMPLETE but the source manifest does not prove it: " +
+                            derived.reasonEn;
+                    }
+                }
+            }
+            if (!out.completeCoverage) out.allApplied = false;
         }
         catch (std::exception const& ex)
         {
@@ -1630,14 +1675,9 @@ namespace mayasaba::plansync
         std::string const& projectId, std::uint64_t approvedEpoch,
         std::string const& contextDigest) const
     {
-        try
-        {
-            return impl_->storage.AllThreeContextApplied(projectId, approvedEpoch, contextDigest);
-        }
-        catch (std::exception const&)
-        {
-            return false;
-        }
+        // Route through the validated projection above; Storage's own helper
+        // reads the stored label and must not be the last word on coverage.
+        return QueryContextBarrier(projectId, approvedEpoch, contextDigest).allApplied;
     }
 
     ContextInvalidationResult SqlitePlanSyncRepository::InvalidateProjectContexts(

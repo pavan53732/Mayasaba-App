@@ -10487,6 +10487,361 @@ fs::remove(bigManaged);
             CASES_END();
         }
 
+        // 124A. The unreferenced-blob grace starts only when a durable scan records
+        // the blob as verified unreferenced. Creation age is not evidence: an orphan
+        // may be exactly the residue of an interrupted capture.
+        {
+            CASES_BEGIN("124A. Unreferenced-blob grace starts from a durable scan and survives restart");
+            auto const dbFile = folder / "case124a_blob_grace.db";
+            std::string const projectId = "proj-124a";
+            std::string const contentHash(64, 'b');
+            auto const blobPath = folder / "case124a-managed" / "diff-content" / projectId / "bb" /
+                                  (std::wstring(contentHash.begin(), contentHash.end()) + L".dcz");
+            fs::create_directories(blobPath.parent_path());
+            {
+                std::ofstream of(blobPath, std::ios::binary);
+                of.write("durable blob bytes", 18);
+            }
+            auto const blobSize = fs::file_size(blobPath);
+
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(projectId, projectId, "C:/Projects/" + projectId);
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const sql =
+                    "INSERT INTO diff_content_blobs(project_id,content_hash,stored_path,plaintext_size,stored_size) "
+                    "VALUES('" + projectId + "','" + contentHash + "','" +
+                    WideToUtf8(blobPath.wstring()) + "',18," + std::to_string(blobSize) + ");";
+                EXPECT(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+
+            {
+                // An ancient timestamp is not evidence: the clock starts at the
+                // durable scan, so a thirty-day-old orphan is still retained.
+                fs::last_write_time(blobPath, fs::file_time_type::clock::now() - std::chrono::hours(24 * 30));
+                mayasaba::Storage store(dbFile);
+                EXPECT(store.ReclaimDiffContent(projectId, true).removedBlobs == 0);
+
+                // The cleanup scan records the first verified-unreferenced observation.
+                EXPECT(store.EvaluateCleanup("EXPLICIT").evaluated);
+                auto const start = store.UnreferencedBlobGraceStartForTesting(projectId, contentHash);
+                EXPECT(start.has_value());
+                EXPECT(!start->empty());
+                EXPECT(store.CleanupScanCount() >= 1);
+                // Inside the seven-day grace: retained.
+                EXPECT(store.ReclaimDiffContent(projectId, true).removedBlobs == 0);
+            }
+            {
+                // A restart is not a reason to forget the clock, and it does not shorten it.
+                mayasaba::Storage reopened(dbFile);
+                EXPECT(reopened.UnreferencedBlobGraceStartForTesting(projectId, contentHash).has_value());
+                EXPECT(reopened.ReclaimDiffContent(projectId, true).removedBlobs == 0);
+
+                reopened.BackdateUnreferencedBlobGraceForTesting(projectId, contentHash, 8);
+                EXPECT(reopened.EvaluateCleanup("EXPLICIT").evaluated);
+                auto const planned = reopened.ReclaimDiffContent(projectId, true);
+                EXPECT(planned.removedBlobs == 1);
+                std::error_code existsEc;
+                EXPECT(fs::exists(blobPath, existsEc));   // a dry run deletes nothing
+
+                auto const removed = reopened.ReclaimDiffContent(projectId, false);
+                EXPECT(removed.removedBlobs == 1);
+                EXPECT(!fs::exists(blobPath, existsEc));
+                // The metadata row is retired with the bytes, never left dangling.
+                EXPECT(reopened.DiffContentGlobalBytes() == 0);
+            }
+            CASES_END();
+        }
+
+        // 124B. A blob that becomes referenced loses its grace clock; age never
+        // overrides a live reference.
+        {
+            CASES_BEGIN("124B. A managed blob that becomes referenced loses its grace clock");
+            auto const dbFile = folder / "case124b_blob_reference.db";
+            std::string const projectId = "proj-124b-blob";
+            std::string const contentHash(64, 'c');
+            auto const blobPath = folder / "case124b-managed" / "diff-content" / projectId / "cc" /
+                                  (std::wstring(contentHash.begin(), contentHash.end()) + L".dcz");
+            fs::create_directories(blobPath.parent_path());
+            {
+                std::ofstream of(blobPath, std::ios::binary);
+                of.write("referenced blob bytes", 21);
+            }
+            auto const blobSize = fs::file_size(blobPath);
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(projectId, projectId, "C:/Projects/" + projectId);
+            }
+            {
+                sqlite3* raw = nullptr;
+                EXPECT(sqlite3_open16(dbFile.wstring().c_str(), &raw) == SQLITE_OK);
+                std::string const sql =
+                    "INSERT INTO diff_content_blobs(project_id,content_hash,stored_path,plaintext_size,stored_size) "
+                    "VALUES('" + projectId + "','" + contentHash + "','" +
+                    WideToUtf8(blobPath.wstring()) + "',21," + std::to_string(blobSize) + ");";
+                EXPECT(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+            }
+            {
+                mayasaba::Storage store(dbFile);
+                (void)store.EvaluateCleanup("EXPLICIT");
+                EXPECT(store.UnreferencedBlobGraceStartForTesting(projectId, contentHash).has_value());
+
+                // An attachment record now names the same object. The next scan must
+                // invalidate the clock instead of counting down to a deletion.
+                mayasaba::AttachmentRecord rec;
+                rec.id = "proj-124b-blob-rec";
+                rec.projectId = projectId;
+                rec.fileName = "referenced.dcz";
+                rec.fileSize = static_cast<std::uint64_t>(blobSize);
+                rec.sha256 = std::string(64, 'd');
+                rec.detectedType = "application/octet-stream";
+                rec.storagePath = WideToUtf8(blobPath.wstring());
+                rec.sourcePath = "C:/source/referenced.dcz";
+                rec.status = "READY";
+                store.SaveDraftAttachment(projectId, rec);
+
+                // One bounded pass may spend its whole object budget on the staging
+                // walk before the blob pass runs, so poll across passes (each pass
+                // resumes from its cursor) instead of sampling once.
+                int passes = 0;
+                while (passes < 12 &&
+                       store.UnreferencedBlobGraceStartForTesting(projectId, contentHash).has_value())
+                {
+                    (void)store.EvaluateCleanup("EXPLICIT");
+                    ++passes;
+                }
+                EXPECT(passes < 12);
+                EXPECT(!store.UnreferencedBlobGraceStartForTesting(projectId, contentHash).has_value());
+                store.BackdateUnreferencedBlobGraceForTesting(projectId, contentHash, 30);
+                EXPECT(store.ReclaimDiffContent(projectId, true).removedBlobs == 0);
+                std::error_code existsEc;
+                EXPECT(fs::exists(blobPath, existsEc));
+            }
+            CASES_END();
+        }
+
+        // 124C. The 365-day history clock: later-of(closure, opt-in), recorded
+        // warnings, explicit manifest, bounded execution and checkpoint.
+        {
+            CASES_BEGIN("124C. Closed-project history retention is opt-in, warned and manifest-driven");
+            auto const dbFile = folder / "case124c_history.db";
+            mayasaba::Storage store(dbFile);
+            std::string const pid = "proj-124c";
+            store.BindProject(pid, "History Retention", "C:/Projects/HistoryRetention");
+
+            // Preservation is the default: no opt-in, no expiry, no manifest.
+            auto const preserved = store.ProjectHistoryRetention(pid);
+            EXPECT(preserved.projectFound);
+            EXPECT(!preserved.optedIn);
+            EXPECT(!preserved.eligible);
+            EXPECT(preserved.dispositionEn.find("preserved") != std::string::npos);
+            EXPECT(store.PlanProjectHistoryRetirement(pid).state == "BLOCKED");
+
+            // Opt-in while open: recorded, but the clock does not run.
+            auto const openOptIn = store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", true);
+            EXPECT(openOptIn.optedIn);
+            EXPECT(!openOptIn.projectClosed);
+            EXPECT(!openOptIn.eligible);
+            EXPECT(openOptIn.dispositionEn.find("open") != std::string::npos);
+
+            // A terminal session is history; it must not block closure.
+            mayasaba::AgentSessionRecord session;
+            session.sessionId = "session-124c";
+            session.projectId = pid;
+            session.cliKey = "hermes";
+            session.state = "STOPPED";
+            session.pinnedPath = "C:/Tools/hermes.exe";
+            session.pinnedSha256 = std::string(64, 'a');
+            session.workspaceRoot = "C:/Projects/HistoryRetention";
+            store.UpsertAgentSession(session);
+
+            auto const closed = store.CloseProject(pid, store.Project(pid)->version, "", "Close for retention test");
+            EXPECT(closed.ok);
+            auto const afterClose = store.ProjectHistoryRetention(pid);
+            EXPECT(afterClose.projectClosed);
+            EXPECT(afterClose.optedIn);
+            EXPECT(!afterClose.clockStartUtc.empty());
+            EXPECT(afterClose.clockStartUtc >= afterClose.optInAtUtc);   // later of the two
+            EXPECT(!afterClose.eligible);
+            EXPECT(afterClose.daysRemaining > 360);
+
+            // Withdrawal prevents future retirement; a new opt-in restarts the record.
+            EXPECT(!store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", false).optedIn);
+            EXPECT(store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", true).optedIn);
+
+            // Inside the period nothing is planned.
+            EXPECT(store.PlanProjectHistoryRetirement(pid).state == "PENDING");
+
+            // Thirty-day warning is recorded durably before eligibility.
+            store.BackdateHistoryClockForTesting(340);
+            auto const warn30 = store.PlanProjectHistoryRetirement(pid);
+            EXPECT(warn30.state == "PENDING");
+            EXPECT(store.ProjectHistoryRetention(pid).warningsDueEn.empty()); // already recorded
+            // Seven-day warning follows.
+            store.BackdateHistoryClockForTesting(359);
+            EXPECT(store.PlanProjectHistoryRetirement(pid).state == "PENDING");
+
+            // Eligible: a manifest is recorded, but nothing is deleted yet.
+            store.BackdateHistoryClockForTesting(366);
+            auto const plan = store.PlanProjectHistoryRetirement(pid);
+            EXPECT(plan.state == "PLANNED");
+            EXPECT(plan.plannedRows >= 1);
+            EXPECT(!plan.entriesDigest.empty());
+            EXPECT(plan.entriesJson.find("agent_sessions") != std::string::npos);
+            EXPECT(plan.entriesJson.find("boundaryAnchor") != std::string::npos);
+
+            // Re-planning with identical counts must not supersede the only usable
+            // manifest and leave the project with none.
+            auto const replanned = store.PlanProjectHistoryRetirement(pid);
+            EXPECT(replanned.state == "PLANNED");
+            EXPECT(replanned.manifestId == plan.manifestId);
+
+            auto const dry = store.RetireProjectHistory(pid, true);
+            EXPECT(dry.retiredRows == plan.retiredRows);
+
+            auto const retired = store.RetireProjectHistory(pid, false);
+            EXPECT(retired.state == "COMPLETE");
+            EXPECT(retired.retiredRows >= 1);
+            EXPECT(!retired.checkpointJson.empty());
+            auto const status = store.ProjectHistoryRetention(pid);
+            EXPECT(status.retired);
+            EXPECT(!status.eligible);
+            // A retired policy never restarts by a second opt-in.
+            EXPECT(store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", true).retired);
+            EXPECT(store.PlanProjectHistoryRetirement(pid).state == "BLOCKED");
+            CASES_END();
+        }
+
+        // 124D. Protected dependencies keep history past its period: a pending
+        // approval is preserved regardless of age.
+        {
+            CASES_BEGIN("124D. A pending approval protects closed-project history past its period");
+            auto const dbFile = folder / "case124d_history_protected.db";
+            mayasaba::Storage store(dbFile);
+            std::string const pid = "proj-124d";
+            store.BindProject(pid, "Protected History", "C:/Projects/ProtectedHistory");
+
+            mayasaba::RequirementStorageRecord requirement;
+            requirement.requirementId = "requirement-124d";
+            requirement.projectId = pid;
+            requirement.version = 1;
+            requirement.title = "Pending requirement";
+            requirement.statement = "Awaiting approval.";
+            requirement.status = "PROPOSED";
+            requirement.createdAtUtc = "2026-12-16T00:00:00.000Z";
+            requirement.updatedAtUtc = requirement.createdAtUtc;
+            store.SaveRequirement(requirement);
+
+            // Pending approvals do not block closure, but they do protect history.
+            auto const closed = store.CloseProject(pid, store.Project(pid)->version, "", "Close with a pending approval");
+            EXPECT(closed.ok);
+            EXPECT(store.ProjectHistoryRetention(pid).protectedDependencies);
+
+            EXPECT(store.SetProjectHistoryRetentionOptIn(pid, "retention-v1", true).optedIn);
+            store.BackdateHistoryClockForTesting(366);
+            auto const plan = store.PlanProjectHistoryRetirement(pid);
+            EXPECT(plan.state == "BLOCKED");
+            EXPECT(plan.reasonEn.find("Protected dependencies") != std::string::npos);
+            // No manifest was recorded, so execution has nothing to authorize.
+            EXPECT(store.RetireProjectHistory(pid, false).state == "BLOCKED");
+            CASES_END();
+        }
+
+        // 124E. The pure history-retention decision table.
+        {
+            CASES_BEGIN("124E. History-retention decision table: default preservation, clock, warnings and protection");
+            using mayasaba::retention::Action;
+            using mayasaba::retention::HistoryRequest;
+            using mayasaba::retention::HistoryWarningStage;
+            auto decide = [](bool optedIn, bool closed, std::optional<std::uint32_t> days,
+                             HistoryWarningStage last = HistoryWarningStage::None,
+                             bool protectedDeps = false, bool running = false, bool retired = false) {
+                HistoryRequest request;
+                request.optedIn = optedIn;
+                request.projectClosed = closed;
+                request.daysOnClock = days;
+                request.lastWarning = last;
+                request.protectedDependencies = protectedDeps;
+                request.retirementRunning = running;
+                request.alreadyRetired = retired;
+                auto const decision = mayasaba::retention::DecideHistory(request);
+                EXPECT(!decision.reasonEn.empty());
+                return decision;
+            };
+            // Preservation is the default.
+            EXPECT(decide(false, true, 400u).action == Action::Skip);
+            // An open project stops the clock.
+            EXPECT(decide(true, false, 400u).action == Action::Skip);
+            // An unknown clock start authorizes nothing.
+            EXPECT(decide(true, true, std::nullopt).action == Action::Skip);
+            // Warnings appear at 30 and 7 days remaining, once each.
+            EXPECT(decide(true, true, 334u).warning == HistoryWarningStage::None);
+            EXPECT(decide(true, true, 335u).warning == HistoryWarningStage::ThirtyDay);
+            EXPECT(decide(true, true, 335u, HistoryWarningStage::ThirtyDay).action == Action::Skip);
+            EXPECT(decide(true, true, 358u).warning == HistoryWarningStage::SevenDay);
+            EXPECT(decide(true, true, 358u, HistoryWarningStage::SevenDay).action == Action::Skip);
+            // Eligibility requires the period and the absence of protected dependencies.
+            EXPECT(decide(true, true, 365u).retire);
+            EXPECT(decide(true, true, 365u, HistoryWarningStage::None, true).action == Action::Skip);
+            auto const eligible = decide(true, true, 366u);
+            EXPECT(eligible.retire);
+            // Concurrency and already-retired win over everything.
+            EXPECT(decide(true, true, 400u, HistoryWarningStage::None, false, true).action == Action::Skip);
+            EXPECT(decide(true, true, 400u, HistoryWarningStage::None, false, false, true).action == Action::Skip);
+            CASES_END();
+        }
+
+        // 124F. The staging grace is durable across restart, and a reference that
+        // appears later invalidates it. The anchor stays the durable unreferenced
+        // observation; it is never inferred from the file's timestamp.
+        {
+            CASES_BEGIN("124F. Staging grace survives restart and is invalidated by a reference");
+            auto const dbFile = folder / "case124f_staging_grace.db";
+            std::string const pid = "proj-124f";
+            std::filesystem::path stagedPath;
+            {
+                mayasaba::Storage store(dbFile);
+                store.BindProject(pid, pid, "C:/Projects/" + pid);
+                auto const dir = store.ManagedAttachmentRoot() / "staging" / pid;
+                fs::create_directories(dir);
+                stagedPath = dir / "copy.bin";
+                std::ofstream of(stagedPath, std::ios::binary);
+                of.write("staged", 6);
+                (void)store.EvaluateCleanup("EXPLICIT");
+            }
+            {
+                mayasaba::Storage reopened(dbFile);
+                reopened.BackdateStagingGraceForTesting(WideToUtf8(stagedPath.wstring()), 8);
+                // Past the grace: the durable row survived the restart.
+                EXPECT(reopened.EvaluateCleanup("EXPLICIT").candidates >= 1);
+
+                mayasaba::AttachmentRecord rec;
+                rec.id = "proj-124f-rec";
+                rec.projectId = pid;
+                rec.fileName = "copy.bin";
+                rec.fileSize = 6;
+                rec.sha256 = std::string(64, 'e');
+                rec.detectedType = "application/octet-stream";
+                rec.storagePath = WideToUtf8(stagedPath.wstring());
+                rec.sourcePath = "C:/source/copy.bin";
+                rec.status = "READY";
+                reopened.SaveDraftAttachment(pid, rec);
+
+                // The reference invalidates the clock: the same file is no longer a
+                // candidate even though its grace would otherwise have elapsed.
+                EXPECT(reopened.EvaluateCleanup("EXPLICIT").candidates == 0);
+                EXPECT(reopened.ReclaimEligibleCleanup().removed == 0);
+                std::error_code existsEc;
+                EXPECT(fs::exists(stagedPath, existsEc));
+            }
+            CASES_END();
+        }
+
         // 125. Project closure check names every blocking owner record
         {
             CASES_BEGIN("125. Project closure check names every blocking owner record");
@@ -11350,6 +11705,395 @@ fs::remove(bigManaged);
                 catch (std::exception const&) { refused = true; }
                 EXPECT(refused);
             }
+            CASES_END();
+        }
+
+        // 138. The appended operational-log groups below use this helper.
+        auto const writeLogFile = [](fs::path const& path, std::string const& text)
+        {
+            std::ofstream of(path, std::ios::binary | std::ios::trunc);
+            EXPECT(of.is_open());
+            of.write(text.data(), static_cast<std::streamsize>(text.size()));
+        };
+
+        // 138. The 30-day window: an open log is never eligible, a completed log only
+        // after its window, and evaluation never deletes.
+        {
+            CASES_BEGIN("138. A completed operational log is eligible only after its 30-day window");
+            mayasaba::Storage store(folder / "oplog-window.db");
+            store.BindProject("proj-oplog", "Op Log", "C:/Projects/oplog");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-oplog";
+            fs::create_directories(logsDir);
+            auto const logPath = logsDir / "run.log";
+            auto const logPathUtf8 = WideToUtf8(logPath.wstring());
+            writeLogFile(logPath, "operational output");
+            // An old timestamp is not evidence that a log is finished or unreferenced.
+            fs::last_write_time(logPath, fs::file_time_type::clock::now() - std::chrono::hours(24 * 90));
+
+            store.RegisterOperationalLog("log-1", "proj-oplog", logPathUtf8,
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            auto const registered = store.OperationalLogs();
+            EXPECT(registered.size() == 1);
+            EXPECT(registered[0].state == "OPEN");
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 0);
+
+            store.CompleteOperationalLog("log-1", 18);
+            store.BackdateOperationalLogCompletionForTesting("log-1", 29);
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 0);
+
+            store.BackdateOperationalLogCompletionForTesting("log-1", 31);
+            auto const aged = store.EvaluateCleanup("EXPLICIT");
+            EXPECT(aged.candidates == 1);
+            EXPECT(aged.candidateBytes == 18);
+            EXPECT(fs::exists(logPath));   // evaluation deletes nothing
+
+            auto const reclaimed = store.ReclaimEligibleCleanup();
+            EXPECT(reclaimed.removed >= 1);
+            EXPECT(!fs::exists(logPath));
+            EXPECT(store.OperationalLogs().empty());
+            auto const manifest = store.OperationalLogRetirementManifest();
+            EXPECT(manifest.size() == 1);
+            EXPECT(manifest[0].logId == "log-1");
+            EXPECT(manifest[0].state == "DELETED");
+            EXPECT(manifest[0].resolved);
+            EXPECT(!manifest[0].reasonEn.empty());
+
+            // Nothing is left to reclaim.
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 0);
+            CASES_END();
+        }
+
+        // 139. A current acceptance claim or an unresolved recovery operation protects
+        // a log regardless of age; releasing every reference restores eligibility.
+        {
+            CASES_BEGIN("139. A referenced operational log is retained regardless of age");
+            mayasaba::Storage store(folder / "oplog-reference.db");
+            store.BindProject("proj-ref", "Ref", "C:/Projects/ref");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-ref";
+            fs::create_directories(logsDir);
+            auto const logPath = logsDir / "evidence.log";
+            writeLogFile(logPath, "evidence bytes");
+            store.RegisterOperationalLog("log-r", "proj-ref", WideToUtf8(logPath.wstring()),
+                mayasaba::Storage::OperationalLogClass::Diagnostic);
+            store.CompleteOperationalLog("log-r", 14);
+            store.BackdateOperationalLogCompletionForTesting("log-r", 40);
+
+            store.ProtectOperationalLog("log-r", "AcceptanceClaim", "matrix-CB-13");
+            store.ProtectOperationalLog("log-r", "RecoveryOperation", "op-77");
+            auto const protectedRecords = store.OperationalLogs();
+            EXPECT(protectedRecords.size() == 1);
+            EXPECT(protectedRecords[0].referenceCount == 2);
+            EXPECT(protectedRecords[0].protectedReasonEn.find("retained regardless of age") != std::string::npos);
+
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 0);
+            EXPECT(store.ReclaimEligibleCleanup().removed == 0);
+            EXPECT(fs::exists(logPath));
+            EXPECT(store.OperationalLogRetirementManifest().empty());
+
+            // One reference released is not enough: the other still protects it.
+            store.ReleaseOperationalLogProtection("log-r", "AcceptanceClaim", "matrix-CB-13");
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 0);
+            store.ReleaseOperationalLogProtection("log-r", "RecoveryOperation", "op-77");
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 1);
+            EXPECT(store.ReclaimEligibleCleanup().removed >= 1);
+            EXPECT(!fs::exists(logPath));
+            CASES_END();
+        }
+
+        // 140. Age alone never makes a file reclaimable: without a registry row it is
+        // not known to be a completed log, and not known to be unreferenced.
+        {
+            CASES_BEGIN("140. An unregistered old file is never reclaimed on age alone");
+            mayasaba::Storage store(folder / "oplog-unregistered.db");
+            store.BindProject("proj-unreg", "Unreg", "C:/Projects/unreg");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-unreg";
+            fs::create_directories(logsDir);
+            auto const orphan = logsDir / "orphan.log";
+            writeLogFile(orphan, "nobody registered this");
+            fs::last_write_time(orphan, fs::file_time_type::clock::now() - std::chrono::hours(24 * 365));
+
+            EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 0);
+            EXPECT(store.ReclaimEligibleCleanup().removed == 0);
+            EXPECT(fs::exists(orphan));
+            CASES_END();
+        }
+
+        // 141. A failed observation is not absence, and a substituted object is not the
+        // object whose eligibility was established.
+        {
+            CASES_BEGIN("141. An unobservable or substituted log is never removed");
+            mayasaba::Storage store(folder / "oplog-identity.db");
+            store.BindProject("proj-ident", "Ident", "C:/Projects/ident");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-ident";
+            fs::create_directories(logsDir);
+
+            auto const uncertainPath = logsDir / "uncertain.log";
+            writeLogFile(uncertainPath, "uncertain bytes");
+            store.RegisterOperationalLog("log-u", "proj-ident", WideToUtf8(uncertainPath.wstring()),
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            store.CompleteOperationalLog("log-u", 15);
+            store.BackdateOperationalLogCompletionForTesting("log-u", 40);
+
+            store.SetForceStagedPresenceFailureForTestingPath(WideToUtf8(uncertainPath.wstring()));
+            auto const failedObservation = store.EvaluateCleanup("EXPLICIT");
+            EXPECT(!failedObservation.complete);
+            EXPECT(failedObservation.dispositionEn.find("could not be fully evaluated") != std::string::npos);
+            EXPECT(failedObservation.dispositionEn.find("No disposable data is currently eligible") == std::string::npos);
+            store.ClearForceStagedPresenceFailureForTestingPath();
+
+            // The same path is now observable, so it is reclaimed normally.
+            EXPECT(store.ReclaimEligibleCleanup().removed >= 1);
+            EXPECT(!fs::exists(uncertainPath));
+
+            // A different object at the path is not the object that was registered.
+            auto const victim = logsDir / "victim.log";
+            writeLogFile(victim, "original bytes");
+            store.RegisterOperationalLog("log-v", "proj-ident", WideToUtf8(victim.wstring()),
+                mayasaba::Storage::OperationalLogClass::Diagnostic);
+            store.CompleteOperationalLog("log-v", 14);
+            store.BackdateOperationalLogCompletionForTesting("log-v", 40);
+            store.SetOperationalLogRemovalPhaseHookForTesting([&]
+            {
+                std::error_code ec;
+                fs::remove(victim, ec);
+                writeLogFile(victim, "replacement bytes");
+            });
+            auto const reclaim = store.ReclaimEligibleCleanup();
+            store.SetOperationalLogRemovalPhaseHookForTesting(nullptr);
+
+            EXPECT(reclaim.removed == 0);
+            EXPECT(fs::exists(victim));
+            std::error_code sizeEc;
+            EXPECT(fs::file_size(victim, sizeEc) == 17 && !sizeEc);
+
+            bool sawReplaced = false;
+            for (auto const& entry : store.OperationalLogRetirementManifest())
+            {
+                if (entry.logId == "log-v") sawReplaced = entry.state == "REPLACED";
+            }
+            EXPECT(sawReplaced);
+            EXPECT(store.OperationalLogs().empty());
+            CASES_END();
+        }
+
+        // 142. A retirement interrupted between intent and outcome is reconciled on the
+        // next open, from the physical state, without repeating an effect.
+        {
+            CASES_BEGIN("142. An interrupted retirement reconciles on restart without repeating an effect");
+            auto const dbPath = folder / "oplog-restart.db";
+            auto const logsDirFor = [](mayasaba::Storage& s)
+            {
+                return s.ManagedAttachmentRoot() / "logs" / "proj-rs";
+            };
+            {
+                mayasaba::Storage store(dbPath);
+                store.BindProject("proj-rs", "Restart", "C:/Projects/rs");
+                auto const logsDir = logsDirFor(store);
+                fs::create_directories(logsDir);
+                auto const kept = logsDir / "kept.log";
+                writeLogFile(kept, "kept bytes");
+                store.RegisterOperationalLog("log-kept", "proj-rs", WideToUtf8(kept.wstring()),
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+                store.CompleteOperationalLog("log-kept", 10);
+                store.BackdateOperationalLogCompletionForTesting("log-kept", 40);
+                store.SetOperationalLogRemovalPhaseHookForTesting(
+                    [] { throw std::runtime_error("simulated interruption before removal"); });
+                bool interrupted = false;
+                try { (void)store.ReclaimEligibleCleanup(); }
+                catch (std::exception const&) { interrupted = true; }
+                EXPECT(interrupted);
+                store.SetOperationalLogRemovalPhaseHookForTesting(nullptr);
+
+                auto const manifest = store.OperationalLogRetirementManifest();
+                EXPECT(manifest.size() == 1);
+                EXPECT(manifest[0].state == "PENDING");
+                EXPECT(!manifest[0].resolved);
+            }
+            {
+                mayasaba::Storage reopened(dbPath);
+                // Opening already reconciled the intent; the explicit call is a re-check.
+                EXPECT(reopened.RecoverOperationalLogRetirements().empty());
+                auto const manifest = reopened.OperationalLogRetirementManifest();
+                EXPECT(manifest.size() == 1);
+                EXPECT(manifest[0].state == "RETAINED");
+                EXPECT(manifest[0].resolved);
+                EXPECT(reopened.OperationalLogs().size() == 1);   // still reclaimable later
+                EXPECT(fs::exists(logsDirFor(reopened) / "kept.log"));
+            }
+
+            // The bytes were removed, then the outcome record was lost: recovery must
+            // report ABSENT without attributing the removal to the cleanup.
+            auto const absentDb = folder / "oplog-restart-absent.db";
+            {
+                mayasaba::Storage store(absentDb);
+                store.BindProject("proj-ab", "Absent", "C:/Projects/ab");
+                auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-ab";
+                fs::create_directories(logsDir);
+                auto const gone = logsDir / "gone.log";
+                writeLogFile(gone, "gone bytes");
+                store.RegisterOperationalLog("log-gone", "proj-ab", WideToUtf8(gone.wstring()),
+                    mayasaba::Storage::OperationalLogClass::Diagnostic);
+                store.CompleteOperationalLog("log-gone", 10);
+                store.BackdateOperationalLogCompletionForTesting("log-gone", 40);
+                store.SetOperationalLogRemovalPhaseHookForTesting([&gone]
+                {
+                    std::error_code ec;
+                    fs::remove(gone, ec);
+                    throw std::runtime_error("simulated interruption after the effect");
+                });
+                bool interrupted = false;
+                try { (void)store.ReclaimEligibleCleanup(); }
+                catch (std::exception const&) { interrupted = true; }
+                EXPECT(interrupted);
+                store.SetOperationalLogRemovalPhaseHookForTesting(nullptr);
+                EXPECT(store.OperationalLogRetirementManifest()[0].state == "PENDING");
+            }
+            {
+                mayasaba::Storage reopened(absentDb);
+                auto const manifest = reopened.OperationalLogRetirementManifest();
+                EXPECT(manifest.size() == 1);
+                EXPECT(manifest[0].state == "ABSENT");
+                EXPECT(manifest[0].reasonEn.find("not established from the path alone") != std::string::npos);
+                EXPECT(reopened.OperationalLogs().empty());
+            }
+
+            // An unobservable path stays UNCERTAIN rather than being called absent.
+            auto const uncertainDb = folder / "oplog-restart-uncertain.db";
+            {
+                mayasaba::Storage store(uncertainDb);
+                store.BindProject("proj-un", "Uncertain", "C:/Projects/un");
+                auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-un";
+                fs::create_directories(logsDir);
+                auto const stuck = logsDir / "stuck.log";
+                writeLogFile(stuck, "stuck bytes");
+                store.RegisterOperationalLog("log-stuck", "proj-un", WideToUtf8(stuck.wstring()),
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+                store.CompleteOperationalLog("log-stuck", 11);
+                store.BackdateOperationalLogCompletionForTesting("log-stuck", 40);
+                store.SetOperationalLogRemovalPhaseHookForTesting(
+                    [] { throw std::runtime_error("simulated interruption before removal"); });
+                try { (void)store.ReclaimEligibleCleanup(); } catch (std::exception const&) {}
+                store.SetOperationalLogRemovalPhaseHookForTesting(nullptr);
+
+                store.SetForceStagedPresenceFailureForTestingPath(WideToUtf8(stuck.wstring()));
+                auto const outcomes = store.RecoverOperationalLogRetirements();
+                EXPECT(outcomes.size() == 1);
+                EXPECT(outcomes[0].state == "UNCERTAIN");
+                EXPECT(!outcomes[0].resolved);
+                store.ClearForceStagedPresenceFailureForTestingPath();
+            }
+            CASES_END();
+        }
+
+        // 143. The class is processed in bounded batches like every other managed class.
+        {
+            CASES_BEGIN("143. Operational log retention is bounded to the contract batch");
+            mayasaba::Storage store(folder / "oplog-bound.db");
+            store.BindProject("proj-bound", "Bound", "C:/Projects/bound");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-bound";
+            fs::create_directories(logsDir);
+            for (int i = 0; i < 505; ++i)
+            {
+                auto const id = "log-" + std::to_string(1000 + i);
+                auto const path = logsDir / ("f_" + std::to_string(1000 + i) + ".log");
+                writeLogFile(path, "d");
+                store.RegisterOperationalLog(id, "proj-bound", WideToUtf8(path.wstring()),
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+                store.CompleteOperationalLog(id, 1);
+                store.BackdateOperationalLogCompletionForTesting(id, 31);
+            }
+
+            auto const first = store.EvaluateCleanup("EXPLICIT");
+            EXPECT(first.bounded);
+            EXPECT(first.examined >= 500);
+
+            auto const firstReclaim = store.ReclaimEligibleCleanup();
+            EXPECT(firstReclaim.bounded);
+            EXPECT(firstReclaim.removed >= 1);
+            for (int pass = 0; pass < 3 && !store.OperationalLogs().empty(); ++pass)
+            {
+                (void)store.ReclaimEligibleCleanup();
+            }
+            EXPECT(store.OperationalLogs().empty());
+            CASES_END();
+        }
+
+        // 144. Registration is contained, idempotent, and refused across a recorded
+        // retirement unless the bytes are confirmed present again.
+        {
+            CASES_BEGIN("144. Log registration is contained, idempotent and tombstoned");
+            mayasaba::Storage store(folder / "oplog-register.db");
+            store.BindProject("proj-reg", "Reg", "C:/Projects/reg");
+            auto const logsDir = store.ManagedAttachmentRoot() / "logs" / "proj-reg";
+            fs::create_directories(logsDir);
+
+            bool refused = false;
+            try
+            {
+                store.RegisterOperationalLog("bad", "proj-reg", WideToUtf8((folder / "outside.log").wstring()),
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+            }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
+
+            auto const a = logsDir / "a.log";
+            auto const b = logsDir / "b.log";
+            writeLogFile(a, "a");
+            writeLogFile(b, "b");
+            store.RegisterOperationalLog("log-a", "proj-reg", WideToUtf8(a.wstring()),
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            // An identical re-registration is idempotent.
+            store.RegisterOperationalLog("log-a", "proj-reg", WideToUtf8(a.wstring()),
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            EXPECT(store.OperationalLogs().size() == 1);
+
+            // The same path under another identity, or the same identity with another
+            // path, is refused: an identity and a path each name exactly one log.
+            refused = false;
+            try
+            {
+                store.RegisterOperationalLog("log-a2", "proj-reg", WideToUtf8(a.wstring()),
+                    mayasaba::Storage::OperationalLogClass::Diagnostic);
+            }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
+            refused = false;
+            try
+            {
+                store.RegisterOperationalLog("log-a", "proj-reg", WideToUtf8(b.wstring()),
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+            }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
+
+            // A recorded retirement is a tombstone: the path cannot be registered again
+            // while its bytes are gone.
+            store.CompleteOperationalLog("log-a", 1);
+            store.BackdateOperationalLogCompletionForTesting("log-a", 31);
+            EXPECT(store.ReclaimEligibleCleanup().removed >= 1);
+            EXPECT(!fs::exists(a));
+            refused = false;
+            try
+            {
+                store.RegisterOperationalLog("log-a-retry", "proj-reg", WideToUtf8(a.wstring()),
+                    mayasaba::Storage::OperationalLogClass::OperationalLog);
+            }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
+
+            // Once the bytes exist again, the same path is registrable.
+            writeLogFile(a, "a2");
+            store.RegisterOperationalLog("log-a-retry", "proj-reg", WideToUtf8(a.wstring()),
+                mayasaba::Storage::OperationalLogClass::OperationalLog);
+            EXPECT(store.OperationalLogs().size() == 1);
+
+            // Completion requires the bytes to be observable.
+            std::error_code removeEc;
+            fs::remove(a, removeEc);
+            refused = false;
+            try { store.CompleteOperationalLog("log-a-retry", 2); }
+            catch (std::exception const&) { refused = true; }
+            EXPECT(refused);
             CASES_END();
         }
         }

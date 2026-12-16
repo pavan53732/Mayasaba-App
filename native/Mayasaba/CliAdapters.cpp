@@ -418,7 +418,10 @@ namespace mayasaba::adapters
         polProfile.confinementMode = (confinementMode == kernel::ConfinementMode::AppContainer)
             ? policy::ConfinementMode::AppContainer
             : policy::ConfinementMode::RestrictedLowIntegrity;
-        polProfile.confinementProven = true;
+        // Admission runs before any process exists, so it has nothing to observe
+        // and attaches no confinement proof. Only the kernel's post-creation
+        // token verification produces one (see InvokeHeadlessTurn). Validating
+        // the request here is not a claim that the mode was applied.
         polProfile.requireOsNetworkIsolation = !allowNetwork;
         polProfile.networkPolicy = allowNetwork ? policy::NetworkPolicy::ApprovedWebToolsOnly : policy::NetworkPolicy::Denied;
         polProfile.allowedActions = {
@@ -430,7 +433,7 @@ namespace mayasaba::adapters
             polProfile.allowedActions.push_back(policy::MaterialAction::WriteWorkspace);
             polProfile.allowedWriteRoots.push_back(dirSafety.canonicalPath);
         }
-        auto const confCheck = policy::PolicyEngine::ValidateConfinementPolicy(
+        auto const confCheck = policy::PolicyEngine::ValidateConfinementRequest(
             polProfile,
             policy::ActorKind::Agent,
             profile == OperationProfile::WorkspaceWrite
@@ -470,7 +473,10 @@ namespace mayasaba::adapters
                 ": -p --output-format json --setting-sources user,local (stdin prompt, no bypass)";
             break;
         }
-        result.reasonEn = "Project-scoped session admission, operation profile, OS confinement, and directory boundary verified.";
+        result.reasonEn =
+            "Project-scoped session admission, operation profile, confinement mechanism selection and "
+            "directory boundary verified. Applied confinement is observed only by the kernel at launch; "
+            "this admission is not proof that an access boundary is effective.";
         return result;
     }
 
@@ -1067,6 +1073,15 @@ namespace mayasaba::adapters
             outcome.errorMessage = "WorkspaceWrite profile refused: explicit task/lease write authorization is required.";
             return outcome;
         }
+        if (request.projectId.empty())
+        {
+            // The confinement observation is bound to a project; an unbound
+            // proof could be reused anywhere, so refuse before launching.
+            outcome.ok = false;
+            outcome.errorMessage =
+                "The invocation has no project identity, so no confinement observation can be bound to it; refusing before launch.";
+            return outcome;
+        }
 
         auto const admission = VerifySessionAdmissionAndConfinement(
             request.cli, request.executablePath, request.expectedSha256,
@@ -1183,7 +1198,77 @@ namespace mayasaba::adapters
             return outcome;
         }
 
+        // ---- recorded confinement observation -----------------------------
+        // The kernel read the child's token before resuming it, so a successful
+        // launch tells us what was actually applied. The proof is built from
+        // that observation only, never from the requested mode alone, and it is
+        // not proof that the boundary is effective (C10 gate I3 stays open).
+        policy::ConfinementProof proof;
+        proof.projectId = request.projectId;
+        switch (request.confinementMode)
+        {
+        case kernel::ConfinementMode::AppContainer:
+            proof.mode = policy::ConfinementMode::AppContainer;
+            break;
+        case kernel::ConfinementMode::RestrictedLowIntegrity:
+            proof.mode = policy::ConfinementMode::RestrictedLowIntegrity;
+            break;
+        case kernel::ConfinementMode::None:
+        default:
+            break;
+        }
+        proof.observation = policy::ConfinementObservation::KernelTokenTelemetry;
+        proof.effectiveIntegrityRid = kOutcome.effectiveIntegrityRid;
+        proof.isRestrictedToken = kOutcome.isRestrictedToken;
+        proof.isAppContainer = kOutcome.isAppContainer;
+        proof.evidenceId = "kernel-launch:" + request.projectId + ":" +
+            (request.expectedSha256.empty() ? std::string("unpinned") : request.expectedSha256.substr(0, 16)) + ":" +
+            std::to_string(kOutcome.processId) + ":" + kernel::ConfinementModeText(request.confinementMode);
+
+        if (proof.mode == policy::ConfinementMode::Unproven ||
+            kOutcome.confinementApplied != request.confinementMode)
+        {
+            outcome.ok = false;
+            outcome.errorMessage =
+                "The launched process did not report the confinement that was requested; "
+                "refusing to report this invocation as confined.";
+            return outcome;
+        }
+
+        policy::OperationProfile proofProfile;
+        proofProfile.profileId = "adapter.observed-confinement";
+        proofProfile.confinementMode = proof.mode;
+        proofProfile.confinementProof = proof;
+        proofProfile.networkPolicy = request.allowNetwork
+            ? policy::NetworkPolicy::ApprovedWebToolsOnly
+            : policy::NetworkPolicy::Denied;
+        proofProfile.requireOsNetworkIsolation = !request.allowNetwork;
+        proofProfile.allowedActions = {
+            policy::MaterialAction::ReadWorkspace,
+            policy::MaterialAction::ExecuteCommand
+        };
+        if (request.operationProfile == OperationProfile::WorkspaceWrite)
+        {
+            proofProfile.allowedActions.push_back(policy::MaterialAction::WriteWorkspace);
+        }
+        auto const proofDecision = policy::PolicyEngine::ValidateConfinementPolicy(
+            proofProfile,
+            policy::ActorKind::Agent,
+            request.operationProfile == OperationProfile::WorkspaceWrite
+                ? policy::MaterialAction::WriteWorkspace
+                : policy::MaterialAction::ExecuteCommand,
+            request.projectId);
+        if (!proofDecision.allowed)
+        {
+            outcome.ok = false;
+            outcome.errorMessage = "Confinement observation refused: " + proofDecision.messageEn;
+            return outcome;
+        }
         InvocationOutcome parsed = ParseCliOutput(request.cli, kOutcome.standardOutput, kOutcome.standardError, kOutcome.exitCode);
+        // The verified observation travels with the returned record, not the
+        // local one, so a caller can never receive an invocation whose proof
+        // was dropped on the way out.
+        parsed.confinementProof = proof;
         parsed.processId = kOutcome.processId;
         parsed.peakTreeProcesses = kOutcome.peakTreeProcesses;
         parsed.elapsed = kOutcome.elapsed;

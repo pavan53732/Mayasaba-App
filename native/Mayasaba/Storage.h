@@ -1,5 +1,6 @@
 #pragma once
 #include "DeliveryContract.h"
+#include "RetentionPolicy.h"
 #include <filesystem>
 #include <atomic>
 #include <cstddef>
@@ -2108,12 +2109,15 @@ namespace mayasaba
         // is safe to run on every trigger. Reclamation is a distinct, explicit call that
         // re-verifies each candidate's references immediately before removing it.
         //
-        // Implemented eligibility classes: staged copies under the managed staging tree that
-        // are older than the seven-day staging grace and carry no protected reference, and
-        // migration backups beyond the three most recent. NOT implemented: the 30-day
-        // operational-log/diagnostic window, the seven-day unreferenced-blob grace after a
-        // durable scan, and opt-in history retirement. Those are declared gaps, not silent
-        // omissions - evaluation reports the classes it does not cover.
+        // Implemented eligibility classes here: staged copies under the managed staging
+        // tree that are older than the seven-day staging grace and carry no protected
+        // reference, migration backups beyond the three verified most recent, and the
+        // durable unreferenced-blob scan that starts (or invalidates) the seven-day grace
+        // for managed blobs; the blob owner's ReclaimDiffContent executes the removal. The
+        // 30-day operational-log window has its own owner path, and optional 365-day
+        // closed-project history retirement is a separate, explicit opt-in operation
+        // below. Evaluation reports any class it does not cover rather than implying full
+        // policy coverage.
         struct CleanupEvaluation
         {
             std::string trigger;
@@ -2159,6 +2163,170 @@ namespace mayasaba
         // Moves a staging copy's grace clock backwards, so the durable-scan rule can be
         // exercised without waiting seven days. Test-only.
         void BackdateStagingGraceForTesting(std::string const& path, std::uint64_t days);
+
+        // ------------------------------------------------------------------
+        // Operational log/diagnostic retention (R05, 30-day completed window).
+        //
+        // The registry row is the authority. A file under the managed logs tree
+        // with no registry row is never eligible, however old it is: age is not
+        // proof that an object is a completed log, and it is not proof that
+        // nothing references it. A log becomes eligible only when it is
+        // COMPLETED, its 30-day window has elapsed AND no authoritative record
+        // references it (a current acceptance claim or an unresolved recovery
+        // operation). Evaluation never deletes; reclamation re-verifies every
+        // reference immediately before removing the exact object it identified.
+        // ------------------------------------------------------------------
+        enum class OperationalLogClass
+        {
+            OperationalLog,
+            Diagnostic
+        };
+
+        struct OperationalLogRecord
+        {
+            std::string logId;
+            std::string projectId;
+            std::string storagePath;
+            std::string logClass;         // OPERATIONAL_LOG | DIAGNOSTIC
+            std::string state;            // OPEN | COMPLETED
+            std::string createdAt;
+            std::string completedAt;
+            std::uint64_t recordedBytes{0};
+            std::uint64_t referenceCount{0};
+            std::string protectedReasonEn;
+        };
+
+        // Registers one controller-managed log file. The path must resolve inside
+        // <managed root>/logs. Re-registering an identical record is idempotent; a
+        // different record for the same identity or path is refused. A path this
+        // store already recorded a retirement for is refused unless its bytes are
+        // confirmed present: the retirement manifest is also the admission
+        // tombstone, and a recorded cleanup plus an absent path means there is
+        // nothing left to register against. The owning service that writes the
+        // bytes remains responsible for admitting them (ReserveManagedBytes then
+        // CommitManagedReservation), exactly like every other managed-byte writer;
+        // this record does not authorize the write.
+        void RegisterOperationalLog(std::string const& logId, std::string const& projectId,
+            std::string const& storagePath, OperationalLogClass logClass);
+        // Marks a log finished and starts its 30-day clock. Only completed logs are
+        // reclaimable; an open log is retained indefinitely.
+        void CompleteOperationalLog(std::string const& logId, std::uint64_t recordedBytes);
+        // Records an authoritative dependency on the log. While at least one
+        // reference exists the log is retained regardless of age.
+        void ProtectOperationalLog(std::string const& logId, std::string const& ownerKind, std::string const& ownerId);
+        void ReleaseOperationalLogProtection(std::string const& logId, std::string const& ownerKind, std::string const& ownerId);
+        std::vector<OperationalLogRecord> OperationalLogs();
+
+        // One durable retirement record and its observed outcome. The row is both
+        // the intent committed before the irreversible step and the manifest that
+        // survives it, so an interrupted retirement is reconcilable rather than
+        // silently inconsistent.
+        struct OperationalLogRetirement
+        {
+            std::string logId;
+            std::string storagePath;
+            std::string state;      // PENDING | DELETED | ABSENT | RETAINED | REPLACED | FAILED | UNCERTAIN
+            bool bytesPresent{false};
+            bool resolved{false};
+            std::string reasonEn;
+        };
+        // Read-only view of the durable retirement manifest.
+        std::vector<OperationalLogRetirement> OperationalLogRetirementManifest();
+        // Reconciles retirement intents left unresolved by an earlier process. It
+        // never deletes: it observes, records ABSENT/RETAINED/REPLACED/UNCERTAIN, and
+        // leaves any unobservable outcome unresolved. Called automatically when an
+        // existing store is opened; an explicit call is a re-check.
+        std::vector<OperationalLogRetirement> RecoverOperationalLogRetirements();
+        // Moves a completed log's clock backwards so the 30-day window can be
+        // exercised without waiting. Test-only.
+        void BackdateOperationalLogCompletionForTesting(std::string const& logId, std::uint64_t days);
+        // Runs after a retirement intent is committed and before the verified
+        // removal, so a test can interrupt or substitute in exactly that window.
+        void SetOperationalLogRemovalPhaseHookForTesting(std::function<void()> hook) { operationalLogRemovalPhaseHook_ = std::move(hook); }
+        // Moves an unreferenced managed blob's grace clock backwards. The clock begins
+        // only when a durable scan records the blob as verified unreferenced, so a test
+        // starts it with a scan and then moves it backwards. Test-only.
+        void BackdateUnreferencedBlobGraceForTesting(std::string const& projectId,
+            std::string const& contentHash, std::uint64_t days);
+        // The recorded durable start of one blob's unreferenced grace, if any. Test-only.
+        std::optional<std::string> UnreferencedBlobGraceStartForTesting(std::string const& projectId,
+            std::string const& contentHash);
+        // Durable unreferenced-scan records written so far. Test-only, for the bound.
+        std::uint64_t CleanupScanCount();
+        // Advances the retention clock's observed day count without rewriting the
+        // durable closure or opt-in records. Test-only: the clock itself is always
+        // derived from those authoritative timestamps.
+        void BackdateHistoryClockForTesting(std::uint64_t days);
+
+        // ------------------------------------------------------------------
+        // Optional closed-project history retention (365 days).
+        //
+        // Preservation is the default and history expires only under an explicit
+        // per-project opt-in. The clock starts at the later of the durable closure
+        // commit and the opt-in commit. Warnings at 30 and 7 days are recorded durably
+        // before eligibility. Retirement is a separate explicit operation that writes
+        // a durable manifest (with per-class boundary anchors) before deleting
+        // anything, rechecks protection per batch, and records a checkpoint.
+        // ------------------------------------------------------------------
+        // One enum, owned by the pure policy in RetentionPolicy.h, so the projection
+        // and the decision table cannot drift apart.
+        using HistoryWarningStage = retention::HistoryWarningStage;
+        struct ProjectHistoryRetentionStatus
+        {
+            bool projectFound{false};
+            bool optedIn{false};
+            bool projectClosed{false};
+            bool retired{false};
+            std::string policyVersion;
+            std::string optInAtUtc;
+            // max(latest durable closure commit, opt-in commit); empty when unknown.
+            std::string clockStartUtc;
+            std::string eligibleAtUtc;
+            std::uint32_t daysOnClock{0};
+            std::uint32_t daysRemaining{0};
+            HistoryWarningStage warning{HistoryWarningStage::None};
+            // Warnings that are due now and not yet recorded durably.
+            std::vector<std::string> warningsDueEn;
+            bool eligible{false};
+            bool protectedDependencies{false};
+            std::string dispositionEn;
+        };
+        // Records or withdraws the explicit per-project opt-in. Withdrawal before a
+        // retirement commit prevents future retirement; it cannot restore records that
+        // were already lawfully retired.
+        ProjectHistoryRetentionStatus SetProjectHistoryRetentionOptIn(std::string const& projectId,
+            std::string const& policyVersion, bool optIn);
+        // Read-only projection. Never records a warning or changes a clock.
+        ProjectHistoryRetentionStatus ProjectHistoryRetention(std::string const& projectId);
+
+        struct HistoryRetirementManifest
+        {
+            std::string manifestId;
+            std::string projectId;
+            std::string policyVersion;
+            std::string clockStartUtc;
+            std::string cutoffAtUtc;
+            std::string state; // PENDING | PLANNED | RETIRING | COMPLETE | BLOCKED | SUPERSEDED
+            std::string entriesJson;
+            std::string entriesDigest;
+            std::string checkpointJson;
+            std::string reasonEn;
+            std::uint64_t plannedRows{0};
+            std::uint64_t retiredRows{0};
+            std::vector<std::string> classes;
+        };
+        // Records any due warnings and builds (but does not execute) a manifest of the
+        // rows a retirement would remove. Returns BLOCKED with the reason when an
+        // opt-in, clock or protection condition prevents retirement.
+        HistoryRetirementManifest PlanProjectHistoryRetirement(std::string const& projectId);
+        // Executes at most one bounded batch of a recorded manifest (500 rows), in
+        // separate transactions: the manifest is durable before the irreversible
+        // deletes, each batch rechecks protection, and the checkpoint records what
+        // was retired. dryRun records nothing. The recorded per-project opt-in is the
+        // user's explicit authorization for this retention; the application boundary
+        // that calls this still owns Policy Engine validation and UI disclosure.
+        HistoryRetirementManifest RetireProjectHistory(std::string const& projectId, bool dryRun);
+        std::optional<HistoryRetirementManifest> LoadHistoryRetirementManifest(std::string const& projectId);
 
         // Effective local-storage ceiling. The contract sets a 10 GiB default with a
         // user-settable 2-100 GiB range. The value is persisted so it survives restart, and
@@ -2271,29 +2439,86 @@ namespace mayasaba
         // Result of one discovery pass. Completeness is a first-class field: a partial scan
         // that looks like an empty one is how a policy reports "nothing to reclaim" while
         // unread data still occupies the disk.
+        // A durable start of the unreferenced-blob grace. It is written only after a
+        // scan actually verified the blob unreferenced, never inferred from file age.
+        struct BlobGraceStart
+        {
+            std::string pathKey;
+            std::string projectId;
+            std::string contentHash;
+            StagedObjectIdentity identity;
+        };
         struct CleanupCollection
         {
             std::vector<CleanupCandidate> candidates;
             std::vector<std::string> unregisteredGracePaths;
             std::vector<std::string> referencedPathsToInvalidateGrace;
+            std::vector<BlobGraceStart> blobGraceStarts;
+            std::vector<std::string> blobPathsToInvalidateGrace;
+            std::uint64_t blobScanExamined{0};
+            std::uint64_t blobScanUnreferenced{0};
+            bool blobScanComplete{true};
+            std::string blobScanReasonEn;
             bool complete{false};
             bool bounded{false};
             std::uint64_t examined{0};
             std::string firstErrorEn;
         };
         CleanupCollection CollectCleanupCandidates_locked(std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);
+        // Applies one collection's durable observations: invalidates grace for objects
+        // that became referenced, starts grace for newly observed unreferenced objects,
+        // and records the scan run. Caller holds mutex_ and a write transaction.
+        void ApplyCleanupObservations_locked(CleanupCollection const& collection);
         void RecordCleanupEvaluation_locked(CleanupEvaluation const& evaluation);
         std::uint64_t EffectiveCeilingBytes_locked();
         std::uint64_t PruneCleanupEvaluations_locked();
         bool LastCleanupEvaluationDay_locked(std::string* day);
+
+        // ---- Operational log/diagnostic retention internals ----
+        // The managed directory that registered logs must resolve inside.
+        std::filesystem::path OperationalLogRoot() const { return ManagedAttachmentRoot() / "logs"; }
+        bool IsInsideOperationalLogRoot_locked(std::string const& path, std::string* reasonEn) const;
+        // Counts every authoritative reference to the log (explicit owner rows plus
+        // any protected attachment/draft record naming the path). INT_MAX means the
+        // count could not be established, which is treated as protected.
+        int CountOperationalLogReferences_locked(std::string const& logId, std::string const& storagePath);
+        std::string LatestOperationalLogRetirementState_locked(std::string const& logId);
+        // Upserts the one durable intent/outcome row for a log. Nonterminal states
+        // leave resolved_at empty.
+        void RecordOperationalLogRetirement_locked(std::string const& logId, std::string const& projectId,
+            std::string const& storagePath, std::string const& state, StagedObjectIdentity const& identity,
+            std::uint64_t bytes, std::string const& reason);
+        struct OperationalLogEvaluation
+        {
+            std::uint64_t candidates{0};
+            std::uint64_t candidateBytes{0};
+            std::uint64_t examined{0};
+            bool bounded{false};
+            bool complete{true};
+            std::string firstErrorEn;
+        };
+        // One bounded, read-only eligibility pass. Never deletes.
+        OperationalLogEvaluation EvaluateOperationalLogs_locked(std::chrono::steady_clock::time_point deadline);
+        // One bounded retirement pass: durable intent, verified removal, durable outcome.
+        void ReclaimOperationalLogs_locked(std::chrono::steady_clock::time_point deadline, CleanupReclaimResult& result);
+
         std::string lastStagedDiscoveryCursor_;
+        // Keyset cursor for the unreferenced-blob pass, so it makes forward progress
+        // across bounded passes instead of restarting at the first row forever.
+        std::string lastBlobScanCursorProject_;
+        std::string lastBlobScanCursorHash_;
         bool forcePathCanonicalizationFailureForTesting_{false};
         std::string forcedPathCanonicalFailurePath_;
         std::string forcedStagedPresenceFailurePath_;
         std::function<void()> clearDeletionPhaseHook_;
         std::function<void(std::string const& path)> backupHashingHook_;
         std::function<void()> backupCandidateHashingHook_;
+        // Test-only day offset for the retention clock. It changes only the observed
+        // elapsed days; the durable clock start is still read from the closure and
+        // opt-in records, and no production path sets it.
+        std::uint64_t historyClockBackdateForTesting_{0};
         std::function<void()> reclaimRemovalPhaseHook_;
+        std::function<void()> operationalLogRemovalPhaseHook_;
         // True only while the constructor runs its idempotent schema DDL, migration and the
         // two bounded recovery passes (crash-operation reconciliation and interrupted-cleanup
         // recovery): these writes are part of opening, and opening an existing store must
@@ -2424,6 +2649,9 @@ namespace mayasaba
         // Refuses deleting a draft row that a locked pending submission's manifest covers.
         void RefusePendingManifestDeletion_locked(std::string const& projectId, std::string const& attachmentId);
         ProjectClosureCheck CanCloseProject_locked(std::string const& projectId);
+        // Recomputes the retention clock from the durable closure and opt-in records.
+        // Caller holds mutex_.
+        ProjectHistoryRetentionStatus ProjectHistoryRetention_locked(std::string const& projectId);
         // Shared owner path for CloseProject and ReopenProject. Caller holds
         // mutex_. Admission precedes every statement; one BEGIN IMMEDIATE
         // transaction records the closure row and the project update together,

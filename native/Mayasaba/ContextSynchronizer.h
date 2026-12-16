@@ -97,11 +97,22 @@ namespace mayasaba::plansync
         std::string errorEn;
     };
 
-    // Derived coverage of one snapshot's source manifest. COMPLETE is returned
-    // only when the manifest is well-formed JSON, non-empty, matches exactly the
-    // sources the snapshot references, carries no empty or duplicate identity,
-    // names a graph and at least one task contract, and records no omitted
-    // dependency. A stored coverage label is never proof on its own.
+    // Derived coverage of one snapshot's source manifest. The labels mean:
+    // - UNKNOWN: there is no usable evidence to judge. The manifest or the
+    //   omitted-dependency record is not valid JSON, the manifest is empty, or
+    //   no reference identity can be verified for this snapshot.
+    // - PARTIAL: there is evidence and it does not prove complete coverage.
+    //   Dependencies were omitted; the manifest is not a non-empty list of
+    //   known {id, kind} identities with unique, non-empty ids; it names no
+    //   graph or no task contract; or it does not describe this snapshot's
+    //   sources.
+    // - COMPLETE: the manifest is a well-formed non-empty source list matching
+    //   exactly the snapshot's reference identities as a set (array order is
+    //   not identity), with no omitted dependency.
+    // COMPLETE is a statement about the manifest and the snapshot's references,
+    // not proof that the repository was fully inspected: real inspection
+    // coverage requires a RepositoryManifest, which does not exist yet.
+    // A stored coverage label is never proof on its own.
     struct SnapshotCoverage
     {
         std::string label{ "UNKNOWN" }; // COMPLETE | PARTIAL | UNKNOWN
@@ -109,7 +120,12 @@ namespace mayasaba::plansync
     };
 
     // Pure: no IO, no store access. Validates sourceManifestJson and
-    // omittedDependenciesJson against the references the snapshot itself carries.
+    // omittedDependenciesJson against the reference identities. When the record
+    // carries graph/requirement/decision/task-contract fields they are used and
+    // cross-checked against the digest-verified canonical payload; when it does
+    // not (the SQLite projection repeats no such columns) the identities are
+    // recovered from that payload. A record whose payload cannot be verified is
+    // UNKNOWN, never assumed complete.
     SnapshotCoverage EvaluateSnapshotCoverage(PlanContextSnapshot const& snapshot);
 
     // Verified inputs for one CLI application. The synchronizer constructs the
@@ -359,8 +375,11 @@ namespace mayasaba::plansync
             PlanContextSnapshot const& snapshot);
 
         // Registers an immutable snapshot. The same (project, epoch, digest)
-        // returns the existing record instead of creating a second one. The
-        // next context version is derived from the owning records for the epoch.
+        // returns the existing record instead of creating a second one, unless
+        // the caller's coverage claim or purpose differs from the stored
+        // record's: then it is refused as CONTEXT_IDENTITY_CONFLICT rather
+        // than silently merging two claims. The next context version is derived
+        // from the owning records for the epoch.
         ContextSnapshotRegistration RegisterSnapshot(PlanContextSnapshot snapshot);
 
         // Records one CLI/session's verified application. Refuses when the

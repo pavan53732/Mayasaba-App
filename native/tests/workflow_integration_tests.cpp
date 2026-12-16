@@ -1,19 +1,39 @@
-// Headless end-to-end integration tests for WorkflowCoordinator (W-1 & W-2).
+// Headless integration tests.
+//
+// W-1/W-2: WorkflowCoordinator end-to-end delivery and mid-work interruption.
+// P-*: contribution/command-receipt delivery, post-commit receipt loss,
+//      response/draft/review/reply persistence, Stop, restart, project
+//      switching, Handoff #9 session replacement and control-only turns.
+// S-*: a SEEDED unresolved state, reconciled on restart. Distinct from the
+//      P-* groups, which reach their state through the production path.
+// U-*: an UNKNOWN physical outcome, its quarantine and authorized recovery.
+// D-*: a known product-defect check that is expected to FAIL.
+//
+// Every group states its run mode: "controlled CLI" means mock_cli.exe, which
+// emulates the three native protocols deterministically. NO real CLI runs here.
 #include "WorkflowCoordinator.h"
+#include "DeliveryContract.h"
+#include "HandoffManager.h"
 #include "NativeIds.h"
 #include "Sha256Hex.h"
+#include "TaskDagEngine.h"
 #include "TaskDependencyProjection.h"
+#include "TurnOrchestrator.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace mayasaba;
@@ -132,6 +152,115 @@ namespace
             if (item.submissionId == staged) return item;
         }
         throw std::runtime_error("Saved contribution not found in ContributionsPaged");
+    }
+
+    Contribution FindContribution(Storage& storage, std::string const& projectId,
+                                  std::string const& submissionId)
+    {
+        ContributionsQuery query;
+        query.projectId = projectId;
+        query.limit = 50;
+        for (auto const& item : storage.ContributionsPaged(query).items)
+            if (item.submissionId == submissionId) return item;
+        throw std::runtime_error("contribution not found: " + submissionId);
+    }
+
+    // ----------------------------------------------------------------------
+    // CB-17 additions: contribution/receipt delivery, response/draft/review/
+    // reply persistence, process interruption, restart, project switching,
+    // Stop, session replacement and unresolved outcomes.
+    //
+    // Run mode is stated per group:
+    //   * "controlled CLI" - mock_cli.exe, pinned as all three CLIs. It emulates
+    //     the three native protocols deterministically and performs no provider
+    //     inference. This file runs NO real CLI.
+    //   * "no CLI" - the group exercises Storage, orchestrator bookkeeping or
+    //     Handoff #9 without launching a process.
+    //
+    // A [S-...] group SEEDS a state through owner APIs to reproduce what a live
+    // run could leave behind. Its assertions are evidence about reconciliation
+    // of that state, never evidence that a live run produces or recovers it.
+    // ----------------------------------------------------------------------
+
+    // assert() is compiled out of the Release build this project uses, so a
+    // new check that must actually run is a Require, not an assert.
+    void Require(bool condition, std::string const& message)
+    {
+        if (!condition) throw std::runtime_error(message);
+    }
+
+    // Deterministic canonical UUIDv4-shaped identity (version and variant
+    // nibbles set), so contract validators are exercised rather than bypassed.
+    std::string Uuid(char const* seed)
+    {
+        unsigned long long h = 1469598103934665603ull;
+        for (char const* p = seed; *p; ++p)
+        {
+            h ^= static_cast<unsigned char>(*p);
+            h *= 1099511628211ull;
+        }
+        unsigned long long const a = h;
+        unsigned long long const b = h * 6364136223846793005ull + 1442695040888963407ull;
+        char buf[37];
+        std::snprintf(buf, sizeof buf, "%08llx-%04llx-4%03llx-a%03llx-%012llx",
+            a & 0xFFFFFFFFull, (a >> 32) & 0xFFFFull, (a >> 48) & 0x0FFFull,
+            (b >> 8) & 0x0FFFull, b & 0xFFFFFFFFFFFFull);
+        return std::string(buf);
+    }
+
+    delivery::OutboxEnvelope MakeEnvelope(std::string const& projectUuid, std::string const& operationId,
+                                          char const* seed, std::uint64_t sequence)
+    {
+        delivery::OutboxEnvelope envelope;
+        envelope.envelopeId = Uuid(seed);
+        envelope.messageClass = "TASK_CONTROL";
+        envelope.sender = "controller";
+        envelope.recipients = { "hermes-agent" };
+        envelope.projectId = projectUuid;
+        envelope.approvedEpoch = "1";
+        envelope.operationId = operationId;
+        std::string const effectSeed = std::string(seed) + ".effect";
+        envelope.effectId = Uuid(effectSeed.c_str());
+        envelope.orderingScope = "project:" + projectUuid;
+        envelope.sequence = sequence;
+        std::string const correlationSeed = std::string(seed) + ".correlation";
+        envelope.correlationId = Uuid(correlationSeed.c_str());
+        envelope.payloadType = "task.control.v1";
+        // Already canonical: one key, no whitespace.
+        envelope.payload = "{\"a\":1}";
+        envelope.payloadDigest = Sha256Hex(envelope.payload).value();
+        envelope.createdAtUtc = "2026-12-16T09:00:00.000Z";
+        return envelope;
+    }
+
+    // Models the window's Send state and the two steps it performs
+    // (MainWindow.xaml.cpp SubmitAsync: StageSubmission then SaveContribution).
+    // `withholdReceipt` is the modelled MAYASABA_TEST_WITHHOLD_RECEIPT_ONCE hook:
+    // the durable commit has happened, but the outcome is presented as Unknown
+    // and pendingAttemptId/pendingAttemptBody stay locked. The WinUI window is
+    // not constructed by this headless test; the Storage calls are the
+    // production ones.
+    struct SendAttempt
+    {
+        std::string submissionId;
+        std::string body;
+        bool receiptAdopted{ false };
+    };
+
+    SaveDisposition SendThroughProductionSequence(Storage& storage, std::string const& projectId,
+                                                  SendAttempt& attempt, bool withholdReceipt)
+    {
+        attempt.submissionId = storage.StageSubmission(projectId, attempt.submissionId, attempt.body);
+        SaveContributionDetail detail;
+        auto const disposition = storage.SaveContribution(projectId, attempt.submissionId, attempt.body, {}, detail);
+        if (withholdReceipt && disposition == SaveDisposition::Saved)
+        {
+            attempt.receiptAdopted = false;
+            return SaveDisposition::Unknown;
+        }
+        attempt.receiptAdopted =
+            (disposition == SaveDisposition::Saved || disposition == SaveDisposition::Duplicate);
+        return disposition;
     }
 
     void TestW1_EndToEndRequestToDelivery()
@@ -323,29 +452,986 @@ namespace
 
         std::cout << "[W-2] PASSED\n";
     }
+
+    // ----------------------------------------------------------------------
+    // P-1: contribution commit, command receipt and outbox delivery.
+    // No CLI: Storage's owner-transaction protocol only.
+    // ----------------------------------------------------------------------
+    void TestP1_CommandReceiptAndOutboxDelivery()
+    {
+        std::cout << "[P-1] Command receipt, outbox delivery and idempotent replay (no CLI)...\n";
+        TempEnv env("p1");
+        std::string const projectId = Uuid("p1.project");
+        std::string const envelopeProject = Uuid("p1.envelope.project");
+        std::string const orderingScope = "project:" + envelopeProject;
+        std::string const operationId = Uuid("p1.operation");
+        std::string originalReceiptId;
+        delivery::OutboxEnvelope first;
+
+        {
+            Storage storage(env.dbPath);
+            Require(storage.BindProject(projectId, "P1 Project", WideToUtf8(env.projectDir.wstring())) == projectId,
+                "BindProject returns the project identity");
+
+            first = MakeEnvelope(envelopeProject, operationId, "p1.envelope-1", 1);
+            CommandCommit commit;
+            commit.operationId = operationId;
+            commit.commandId = Uuid("p1.command-1");
+            commit.canonicalRequestBytes = "{\"send\":\"first\"}";
+            commit.owner = "message-contribution-service";
+            commit.recordedAtUtc = "2026-12-16T09:00:00.000Z";
+            commit.eventIds = { Uuid("p1.event-1") };
+            commit.envelopes = { first };
+            int mutationCalls = 0;
+            // The owner mutation runs inside Storage's transaction while Storage
+            // holds its mutex, so it must not call back into Storage.
+            commit.applyMutation = [&](std::string& recordId, std::string& version)
+            {
+                ++mutationCalls;
+                recordId = Uuid("p1.record-1");
+                version = "1";
+            };
+
+            auto const committed = storage.CommitCommand(commit);
+            Require(committed.resultKind == delivery::ResultKind::Committed, "a new command identity commits");
+            Require(mutationCalls == 1, "the owner mutation runs exactly once");
+            Require(committed.resultRecordId == Uuid("p1.record-1") && committed.resultRecordVersion == "1",
+                "a COMMITTED receipt carries the mutation's record identity and version");
+            Require(committed.eventIds.size() == 1, "the receipt records the produced event identity");
+            originalReceiptId = committed.receiptId;
+
+            auto const queued = storage.QueuedOutbox(envelopeProject);
+            Require(queued.size() == 1 && queued[0].envelopeId == first.envelopeId,
+                "the causal envelope is queued in the same commit");
+            Require(storage.LastDeliveredSequence(orderingScope) == 0,
+                "a queued envelope is not a delivered one");
+
+            // Same identity, same canonical bytes: a DUPLICATE applying nothing.
+            auto const duplicate = storage.CommitCommand(commit);
+            Require(duplicate.resultKind == delivery::ResultKind::Duplicate,
+                "an identical replay is a DUPLICATE, not a second commit");
+            Require(mutationCalls == 1, "a duplicate never re-runs the owner mutation");
+            Require(duplicate.originalReceiptId == originalReceiptId, "the duplicate links the original receipt");
+            Require(duplicate.originalReceiptDigest.size() == 64,
+                "the duplicate carries the original request digest");
+            Require(storage.ReceiptForOperation(operationId)->resultKind == delivery::ResultKind::Committed,
+                "the operation's receipt is still the original commit");
+            Require(storage.QueuedOutbox(envelopeProject).size() == 1, "a duplicate adds no envelope");
+
+            // Same identity, different canonical bytes: refused, nothing applied.
+            CommandCommit conflicting = commit;
+            conflicting.commandId = Uuid("p1.command-conflict");
+            conflicting.canonicalRequestBytes = "{\"send\":\"second\"}";
+            int conflictCalls = 0;
+            conflicting.applyMutation = [&](std::string&, std::string&) { ++conflictCalls; };
+            auto const conflict = storage.CommitCommand(conflicting);
+            Require(conflict.resultKind == delivery::ResultKind::Refused,
+                "one identity with different request bytes is refused");
+            Require(conflict.errorCode == "IDEMPOTENCY_CONFLICT", "the refusal names the idempotency conflict");
+            Require(conflictCalls == 0, "the refused command applies nothing");
+            Require(storage.ReceiptForOperation(operationId)->receiptId == originalReceiptId,
+                "a refused replay does not rewrite the original receipt");
+            Require(storage.QueuedOutbox(envelopeProject).size() == 1, "a refused command leaks no envelope");
+
+            // A mutation that throws rolls back the envelope and records REFUSED.
+            delivery::OutboxEnvelope const second =
+                MakeEnvelope(envelopeProject, Uuid("p1.operation-throw"), "p1.envelope-2", 2);
+            CommandCommit throwing;
+            throwing.operationId = Uuid("p1.operation-throw");
+            throwing.commandId = Uuid("p1.command-throw");
+            throwing.canonicalRequestBytes = "{\"send\":\"throwing\"}";
+            throwing.owner = "message-contribution-service";
+            throwing.recordedAtUtc = "2026-12-16T09:01:00.000Z";
+            throwing.eventIds = { Uuid("p1.event-throw") };
+            throwing.envelopes = { second };
+            throwing.applyMutation = [](std::string&, std::string&)
+            { throw std::runtime_error("precondition failed"); };
+            auto const refusedMutation = storage.CommitCommand(throwing);
+            Require(refusedMutation.resultKind == delivery::ResultKind::Refused,
+                "a throwing mutation records a REFUSED receipt");
+            Require(refusedMutation.errorCode == "PRECONDITION_FAILED",
+                "the refusal carries the mutation's cause");
+            Require(refusedMutation.physicalOutcome == "NOT_STARTED",
+                "a refused command claims no physical effect");
+            Require(storage.QueuedOutbox(envelopeProject).size() == 1,
+                "the throwing command's envelope was rolled back");
+
+            // Delivery bookkeeping: only an acknowledgement advances delivery.
+            Require(storage.MarkEnvelopeDispatched(first.envelopeId), "the first dispatch is recorded");
+            Require(!storage.MarkEnvelopeDispatched(first.envelopeId),
+                "a second dispatch of one envelope is not a second delivery");
+            Require(storage.QueuedOutbox(envelopeProject).empty(), "a dispatched envelope leaves the queue");
+            Require(storage.LastDeliveredSequence(orderingScope) == 1, "the delivered sequence advances");
+
+            Require(storage.AdmitInboxEnvelope(first), "the receiver admits the envelope durably");
+            Require(!storage.AdmitInboxEnvelope(first),
+                "a redelivery of one envelope id is a no-op, not an error");
+        }
+
+        {
+            Storage reopened(env.dbPath);
+            auto const receipt = reopened.ReceiptForOperation(operationId);
+            Require(receipt.has_value() && receipt->resultKind == delivery::ResultKind::Committed,
+                "the command receipt survives a restart");
+            Require(receipt->receiptId == originalReceiptId,
+                "the receipt read after restart is the one that was written");
+            Require(!receipt->resultKindUnreadable && !receipt->retryKindUnreadable,
+                "a registered receipt reads back without unreadable fields");
+            Require(!reopened.AdmitInboxEnvelope(first),
+                "the durable inbox admission survives, so redelivery is still a duplicate");
+            Require(reopened.LastDeliveredSequence(orderingScope) == 1,
+                "the delivered sequence survives the restart");
+            Require(!reopened.ReceiptForOperation(Uuid("p1.never-issued")).has_value(),
+                "a missing receipt is an unknown outcome, never 'nothing happened'");
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // P-2: post-commit receipt loss through the Send/reconcile sequence.
+    // The Send half is Storage-only; the final projection uses a controlled CLI.
+    // ----------------------------------------------------------------------
+    void TestP2_PostCommitReceiptLossReconciliation()
+    {
+        std::cout << "[P-2] Post-commit receipt loss: identity preserved, reconciled, one contribution and one reply "
+                     "(controlled CLI: mock_cli)...\n";
+        TempEnv env("p2");
+        Storage storage(env.dbPath);
+        auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+        auto const project = CreateAndBindProject(storage, env.projectDir, "P2 Receipt Loss");
+        TurnOrchestrator orch(storage);
+        orch.ReconcileOnLaunch();
+        Require(orch.ExplicitStart(project.id, detections).ok, "ExplicitStart must succeed");
+
+        SendAttempt attempt;
+        attempt.submissionId = NewUuid();
+        attempt.body = "Summarize the pending receipt without losing this draft.";
+        std::string const originalSubmission = attempt.submissionId;
+        std::string const originalBody = attempt.body;
+        // The composer autosaves the draft before Send.
+        storage.SaveDraft(project.id, attempt.body);
+
+        auto const withheld = SendThroughProductionSequence(storage, project.id, attempt, true);
+        Require(withheld == SaveDisposition::Unknown,
+            "the withheld receipt is presented as an unknown outcome");
+        Require(!attempt.receiptAdopted, "the UI has not adopted a receipt");
+        Require(attempt.submissionId == originalSubmission && attempt.body == originalBody,
+            "the same submission identity and the full draft are preserved");
+        Require(!storage.LoadChatTurnBySubmission(attempt.submissionId).has_value(),
+            "no turn is allocated before a receipt is adopted");
+        Require(storage.Project(project.id)->draft.empty(),
+            "the commit cleared the store draft; the preserved draft is the window's pending body");
+
+        // Reconcile through the SAME identity and body (ReconcileSubmission ->
+        // SubmitAsync); the store answers with the outcome it already holds.
+        auto const reconciled = SendThroughProductionSequence(storage, project.id, attempt, false);
+        Require(reconciled == SaveDisposition::Duplicate,
+            "reconciliation returns the already-committed outcome as a duplicate");
+        Require(attempt.receiptAdopted, "the reconciled receipt is adopted");
+        Require(attempt.submissionId == originalSubmission, "reconciliation creates no new identity");
+
+        ContributionsQuery query;
+        query.projectId = project.id;
+        query.limit = 50;
+        auto const page = storage.ContributionsPaged(query);
+        Require(page.items.size() == 1, "exactly one contribution exists after reconciliation");
+        Require(page.items[0].submissionId == originalSubmission && page.items[0].body == originalBody,
+            "the single contribution is the preserved identity and text");
+
+        // One final projection, then a replay that must not duplicate it.
+        auto const turn = orch.EnsureTurnAllocated(project.id, page.items[0]);
+        auto const firstReply = orch.ExecuteTurn(project.id, page.items[0], detections);
+        Require(firstReply.completed && firstReply.reply.has_value(), "the reconciled turn finalizes once");
+
+        auto const replayTurn = orch.EnsureTurnAllocated(project.id, page.items[0]);
+        auto const replayReply = orch.ExecuteTurn(project.id, page.items[0], detections);
+        Require(replayTurn.turnId == turn.turnId, "the replay resolves the same turn");
+        Require(replayReply.completed && replayReply.reply.has_value() &&
+            replayReply.reply->replyId == firstReply.reply->replyId,
+            "the replay returns the same finalized reply");
+        Require(storage.LoadChatTurns(project.id).size() == 1, "exactly one turn exists");
+        Require(storage.LoadConsolidatedReplies(project.id).size() == 1, "exactly one final reply exists");
+        Require(storage.ContributionsPaged(query).items.size() == 1, "exactly one contribution remains");
+    }
+
+    // ----------------------------------------------------------------------
+    // P-3: CLI response, writer draft, both peer reviews and final reply.
+    // Controlled CLI.
+    // ----------------------------------------------------------------------
+    void TestP3_ResponseDraftReviewAndReplyPersistence()
+    {
+        std::cout << "[P-3] CLI response, draft, peer-review and final reply persistence "
+                     "(controlled CLI: mock_cli)...\n";
+        TempEnv env("p3");
+        Storage storage(env.dbPath);
+        auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+        auto const project = CreateAndBindProject(storage, env.projectDir, "P3 Persistence");
+        TurnOrchestrator orch(storage);
+        orch.ReconcileOnLaunch();
+        Require(orch.ExplicitStart(project.id, detections).ok, "ExplicitStart must succeed");
+
+        auto const c0 = SaveUserContribution(storage, project.id, "First persistence prompt.");
+        auto const t0 = orch.ExecuteTurn(project.id, c0, detections);
+        Require(t0.completed && t0.reply.has_value(), "turn 0 must finalize");
+
+        auto const turns = storage.LoadChatTurns(project.id);
+        Require(turns.size() == 1, "exactly one durable turn");
+        Require(turns[0].state == "COMPLETED", "the turn is recorded COMPLETED");
+        Require(turns[0].turnOrdinal == 0 && turns[0].writerCli == "hermes",
+            "ordinal zero selects Hermes as the rotating writer");
+
+        auto const responses = storage.LoadAgentChatResponses(t0.turn.turnId);
+        Require(responses.size() == 3, "one durable response per CLI");
+        std::set<std::string> cliKeys;
+        for (auto const& response : responses)
+        {
+            Require(response.status == "ACCEPTED", "each independent response is ACCEPTED");
+            Require(response.bodyDigest == Sha256Hex(response.body).value(),
+                "the stored digest is the digest of the stored body");
+            Require(response.contextDigest == t0.turn.contextDigest,
+                "every response belongs to the turn's context");
+            cliKeys.insert(response.cliKey);
+        }
+        Require(cliKeys.size() == 3, "three distinct CLIs, no duplicate or self participant");
+
+        auto const drafts = storage.LoadChatReplyDrafts(t0.turn.turnId);
+        Require(drafts.size() == 1 && drafts[0].revisionNum == 0,
+            "one initial draft when no blocking objection is raised");
+        Require(drafts[0].writerCli == "hermes", "the rotating writer drafts");
+        auto const reviews = storage.LoadChatReplyReviews(drafts[0].draftId);
+        Require(reviews.size() == 2, "both non-writer peers review");
+        for (auto const& review : reviews)
+        {
+            Require(review.reviewerCli != "hermes", "a peer never reviews itself");
+            Require(review.draftDigest == drafts[0].bodyDigest,
+                "each review binds the exact reviewed draft digest");
+            Require(review.disposition == "APPROVED", "finalization requires both approvals");
+        }
+
+        auto const replies = storage.LoadConsolidatedReplies(project.id);
+        Require(replies.size() == 1, "exactly one finalized primary reply");
+        auto const& reply = replies[0];
+        Require(reply.turnId == t0.turn.turnId, "the reply belongs to the turn");
+        Require(reply.finalDraftId == drafts[0].draftId && reply.finalDraftDigest == drafts[0].bodyDigest,
+            "the reply binds the exact final draft and digest");
+        Require(reply.body == drafts[0].body, "the reply body is the reviewed draft body");
+        Require(reply.writerCli == "hermes", "the reply records its writer");
+        for (auto const& response : responses)
+            Require(reply.responseIdsJson.find(response.responseId) != std::string::npos,
+                "the reply references every independent response");
+        for (auto const& review : reviews)
+            Require(reply.reviewIdsJson.find(review.reviewId) != std::string::npos,
+                "the reply references both peer reviews");
+
+        // Replay of a finalized turn is idempotent.
+        auto const replay = orch.ExecuteTurn(project.id, c0, detections);
+        Require(replay.completed && replay.reply.has_value() && replay.reply->replyId == reply.replyId,
+            "a replay returns the same finalized reply");
+        Require(storage.LoadChatTurns(project.id).size() == 1, "a replay creates no second turn");
+        Require(storage.LoadConsolidatedReplies(project.id).size() == 1, "a replay creates no second reply");
+
+        // Writer rotation is durable and project-local.
+        auto const c1 = SaveUserContribution(storage, project.id, "Second prompt for rotation.");
+        auto const t1 = orch.ExecuteTurn(project.id, c1, detections);
+        Require(t1.completed && t1.turn.turnOrdinal == 1 && t1.turn.writerCli == "kilo-code",
+            "ordinal one rotates the writer to Kilo Code");
+        auto const c2 = SaveUserContribution(storage, project.id, "Third prompt for rotation.");
+        auto const t2 = orch.ExecuteTurn(project.id, c2, detections);
+        Require(t2.completed && t2.turn.turnOrdinal == 2 && t2.turn.writerCli == "claude-code",
+            "ordinal two rotates the writer to Claude Code");
+        Require(storage.LoadConsolidatedReplies(project.id).size() == 3,
+            "one finalized reply per completed turn");
+
+        // A refused reply is recorded, never finalized.
+        auto const c3 = SaveUserContribution(storage, project.id,
+            "Check the language gate TRIGGER_NON_ENGLISH rejection.");
+        auto const t3 = orch.ExecuteTurn(project.id, c3, detections);
+        Require(!t3.completed && !t3.reply.has_value(), "a non-English reply is never finalized");
+        Require(t3.turn.state == "BLOCKED", "the turn records BLOCKED");
+        Require(!t3.turn.failureReason.empty(), "the block carries a precise reason");
+        Require(storage.LoadChatReplyDrafts(t3.turn.turnId).empty(), "no draft survives a language block");
+        bool sawLanguageBlocked = false;
+        for (auto const& response : storage.LoadAgentChatResponses(t3.turn.turnId))
+            if (response.status == "LANGUAGE_BLOCKED") sawLanguageBlocked = true;
+        Require(sawLanguageBlocked, "the refusal is persisted per response, not silently dropped");
+        Require(storage.LoadConsolidatedReplies(project.id).size() == 3,
+            "the blocked turn adds no reply");
+    }
+
+    // ----------------------------------------------------------------------
+    // P-4: process interruption by Stop, then restart recovery.
+    // Controlled CLI (TRIGGER_HANG makes the child sleep until cancelled).
+    // ----------------------------------------------------------------------
+    void TestP4_StopInterruptionAndRestart()
+    {
+        std::cout << "[P-4] Stop during an in-flight CLI, then restart recovery (controlled CLI: mock_cli)...\n";
+        TempEnv env("p4");
+        Storage storage(env.dbPath);
+        auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+        auto const project = CreateAndBindProject(storage, env.projectDir, "P4 Stop");
+        TurnOrchestrator orch(storage);
+        orch.ReconcileOnLaunch();
+        Require(orch.ExplicitStart(project.id, detections).ok, "ExplicitStart must succeed");
+
+        // A first, completing turn observes the native handshake and records
+        // IDLE. Only then is the hanging turn an IDLE -> BUSY operation, which is
+        // the state Stop is meant to interrupt. (A first launch stays STARTING
+        // until its reply is observed, by design.)
+        auto const warmContribution = SaveUserContribution(storage, project.id, "Warm-up question.");
+        Require(orch.ExecuteTurn(project.id, warmContribution, detections).completed,
+            "a completing turn observes the session handshake");
+
+        auto const repliesBeforeHang = storage.LoadConsolidatedReplies(project.id).size();
+        auto const hangContribution = SaveUserContribution(storage, project.id,
+            "Check immediate Stop TRIGGER_HANG cancellation.");
+        TurnOutcome hangOutcome;
+        std::thread worker([&] { hangOutcome = orch.ExecuteTurn(project.id, hangContribution, detections); });
+
+        // Bounded poll for the state Stop is meant to interrupt, rather than a
+        // fixed sleep that would turn scheduling jitter into a product failure.
+        bool reachedBusy = false;
+        try
+        {
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                for (auto const& session : storage.LoadAgentSessions(project.id))
+                    if (session.state == "BUSY") reachedBusy = true;
+                if (reachedBusy) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        catch (...)
+        {
+            orch.ExplicitStop(project.id);
+            worker.join();
+            throw;
+        }
+        if (!reachedBusy)
+        {
+            // Join before reporting: a joinable std::thread destructor terminates.
+            orch.ExplicitStop(project.id);
+            worker.join();
+            throw std::runtime_error("a CLI session reaches BUSY before Stop is issued");
+        }
+
+        auto const stopStarted = std::chrono::steady_clock::now();
+        auto const stop = orch.ExplicitStop(project.id);
+        worker.join();
+        auto const stopElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - stopStarted).count();
+
+        Require(stop.ok && stop.cancelledTrees >= 1, "ExplicitStop cancels the active child process tree");
+        Require(stopElapsedMs < 5000, "Stop terminates the child promptly instead of waiting for the hang");
+        Require(hangOutcome.stopped && !hangOutcome.completed, "a stopped turn is not finalized");
+        Require(!hangOutcome.reply.has_value(), "a stopped turn produces no reply");
+        Require(!orch.IsProjectStarted(project.id), "Stop revokes Start permission");
+        for (auto const& session : storage.LoadAgentSessions(project.id))
+        {
+            Require(session.stopHold, "every session retains the durable stop hold");
+            Require(session.state == "STOPPED", "every session is recorded STOPPED");
+        }
+        Require(storage.LoadConsolidatedReplies(project.id).size() == repliesBeforeHang,
+            "Stop fabricates no reply");
+
+        // Restart: a new orchestrator, reconciliation, no inherited permission.
+        TurnOrchestrator restarted(storage);
+        restarted.ReconcileOnLaunch();
+        Require(!restarted.IsProjectStarted(project.id), "a restarted instance inherits no Start permission");
+        auto const afterRestart = SaveUserContribution(storage, project.id, "After restart, before Start.");
+        auto const heldAfterRestart = restarted.ExecuteTurn(project.id, afterRestart, detections);
+        Require(!heldAfterRestart.completed && heldAfterRestart.waitingForStart,
+            "after Stop and restart, turns wait for a fresh ExplicitStart");
+
+        Require(restarted.ExplicitStart(project.id, detections).ok, "fresh ExplicitStart succeeds after restart");
+        auto const recovered = restarted.ExecuteTurn(project.id, afterRestart, detections);
+        Require(recovered.completed && recovered.reply.has_value(),
+            "the recovered project runs a new turn cleanly");
+    }
+
+    // ----------------------------------------------------------------------
+    // P-5: project switching isolation (drafts, pending sends, Start scope).
+    // Storage half no CLI; Start/turn half controlled CLI.
+    // ----------------------------------------------------------------------
+    void TestP5_ProjectSwitchingIsolation()
+    {
+        std::cout << "[P-5] Project switching: per-project drafts, pending sends and Start scope "
+                     "(controlled CLI for the turn half)...\n";
+        TempEnv env("p5");
+        fs::path const dirA = env.root / "project-a";
+        fs::path const dirB = env.root / "project-b";
+        fs::create_directories(dirA);
+        fs::create_directories(dirB);
+
+        Storage storage(env.dbPath);
+        auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+        auto const projectA = CreateAndBindProject(storage, dirA, "Project A");
+        auto const projectB = CreateAndBindProject(storage, dirB, "Project B");
+
+        // Drafts are per project.
+        storage.SaveDraft(projectA.id, "draft for A");
+        storage.SaveDraft(projectB.id, "draft for B");
+        Require(storage.Project(projectA.id)->draft == "draft for A", "A keeps its own draft");
+        Require(storage.Project(projectB.id)->draft == "draft for B", "B keeps its own draft");
+
+        // Pending submission identities are per project.
+        std::string const pendingA = NewUuid();
+        std::string const pendingB = NewUuid();
+        storage.StageSubmission(projectA.id, pendingA, "pending text A");
+        storage.StageSubmission(projectB.id, pendingB, "pending text B");
+        Require(storage.Pending(projectA.id)->id == pendingA, "A holds its own pending submission");
+        Require(storage.Pending(projectB.id)->id == pendingB, "B holds its own pending submission");
+
+        SaveContributionDetail detailA;
+        Require(storage.SaveContribution(projectA.id, pendingA, "pending text A", {}, detailA) ==
+            SaveDisposition::Saved, "A's pending submission commits");
+        Require(storage.Pending(projectB.id).has_value() &&
+            storage.Pending(projectB.id)->id == pendingB,
+            "committing in A leaves B's pending submission untouched");
+
+        auto const contributionA = SaveUserContribution(storage, projectA.id, "Question for project A.");
+        ContributionsQuery queryB;
+        queryB.projectId = projectB.id;
+        queryB.limit = 50;
+        Require(storage.ContributionsPaged(queryB).items.empty(),
+            "A's commit did not leak into B's history");
+
+        SaveContributionDetail detailB;
+        Require(storage.SaveContribution(projectB.id, pendingB, "pending text B", {}, detailB) ==
+            SaveDisposition::Saved, "B's own pending submission commits later, independently");
+        auto const contributionB = FindContribution(storage, projectB.id, pendingB);
+
+        // Start is scoped to one project.
+        TurnOrchestrator orch(storage);
+        orch.ReconcileOnLaunch();
+        Require(orch.ExplicitStart(projectA.id, detections).ok, "Start A succeeds");
+        Require(!orch.IsProjectStarted(projectB.id), "Start A grants B nothing");
+        Require(orch.EvaluateSwitchObservation(projectA.id) == SwitchObservation::Unknown,
+            "admitted-but-not-launched sessions are not yet proven isolated, so a switch is not admitted");
+
+        auto const heldB = orch.ExecuteTurn(projectB.id, contributionB, detections);
+        Require(!heldB.completed && heldB.waitingForStart,
+            "B's turn waits for its own Start even though A is started");
+
+        auto const turnA = orch.ExecuteTurn(projectA.id, contributionA, detections);
+        Require(turnA.completed && turnA.reply.has_value(), "A's turn runs under A's Start");
+        Require(orch.EvaluateSwitchObservation(projectA.id) == SwitchObservation::IsolatedAndSupervised,
+            "a completed turn leaves A isolated and supervised");
+        Require(orch.EvaluateSwitchObservation(projectA.id, true) == SwitchObservation::Unknown,
+            "a turn in flight makes isolation unknown, so a switch is refused");
+        Require(orch.EvaluateSwitchObservation(projectB.id) == SwitchObservation::NoAdmittedSessions,
+            "B has no admitted sessions to switch away from");
+
+        Require(orch.ExplicitStart(projectB.id, detections).ok, "Start B succeeds independently");
+        auto const turnB = orch.ExecuteTurn(projectB.id, contributionB, detections);
+        Require(turnB.completed && turnB.reply.has_value(), "B's turn runs under B's Start");
+        Require(orch.EvaluateSwitchObservation(projectB.id) == SwitchObservation::IsolatedAndSupervised,
+            "B is isolated and supervised after its own turn");
+
+        // Stop A does not touch B, and A must be Started again.
+        Require(orch.ExplicitStop(projectA.id).ok, "Stop A succeeds");
+        Require(orch.EvaluateSwitchObservation(projectA.id) == SwitchObservation::NoAdmittedSessions,
+            "stopped A has no admitted sessions");
+        Require(orch.EvaluateSwitchObservation(projectB.id) == SwitchObservation::IsolatedAndSupervised,
+            "Stop A leaves B's supervision intact");
+        Require(!orch.RevalidateProjectSessions(projectA.id, detections).valid,
+            "A cannot reuse its stopped sessions without a fresh Start");
+        Require(orch.RevalidateProjectSessions(projectB.id, detections).valid,
+            "B's sessions still revalidate");
+    }
+
+    // ----------------------------------------------------------------------
+    // P-6: session replacement through Handoff #9.
+    // No CLI: HandoffManager + TaskDagEngine only.
+    // ----------------------------------------------------------------------
+    void TestP6_SessionReplacementHandoff()
+    {
+        std::cout << "[P-6] Session replacement through Handoff #9 (no CLI process)...\n";
+        tasks::TaskDagEngine dag;
+        handoff::HandoffManager manager;
+
+        tasks::TaskContract task;
+        task.taskId = "p6-task";
+        task.projectId = "p6-project";
+        task.approvedEpoch = 4;
+        task.graphRevision = 2;
+        task.snapshotDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        task.assignedCli = policy::CliId::ClaudeCode;
+        task.writeScope = { L"src/p6.cpp" };
+        task.blockingCriteriaIds = { "p6-criterion" };
+        Require(dag.CreateTask(task).ok, "the task is created");
+        Require(dag.AuthorizeTask(task.taskId, 1, 4).ok, "the task is authorized");
+        Require(dag.EvaluateTaskDependencies(task.taskId).ok, "the task is ready");
+
+        tasks::LeaseAdmissionContext admission;
+        admission.projectId = task.projectId;
+        admission.currentApprovedEpoch = 4;
+        admission.currentGraphRevision = 2;
+        admission.currentSnapshotDigest = task.snapshotDigest;
+        admission.sessionId = "p6-source-session";
+        admission.projectOpen = true;
+        admission.startPermissionActive = true;
+        admission.contextApplied = true;
+        admission.barrierSatisfied = true;
+        admission.confinementProven = true;
+        admission.nowActiveMs = 1000;
+        auto const sourceLease = dag.RequestAndGrantLease(task.taskId, admission);
+        Require(sourceLease.ok && sourceLease.lease.has_value(), "the source session holds a lease");
+
+        handoff::BeginHandoffCommand begin;
+        begin.idempotencyKey = "p6-idem";
+        begin.projectId = task.projectId;
+        begin.cliId = policy::CliId::ClaudeCode;
+        begin.sourceSessionId = admission.sessionId;
+        begin.approvedEpoch = 4;
+        begin.graphRevision = 2;
+        begin.snapshotDigest = task.snapshotDigest;
+        begin.affectedOperationIds = { task.taskId };
+        begin.projectOpen = true;
+        begin.startPermissionActive = true;
+        begin.nowActiveMs = 1100;
+        begin.timeoutMs = 2000;
+
+        auto const begun = manager.BeginSessionHandoff(begin, dag);
+        Require(begun.resultKind == handoff::ResultKind::Committed && begun.record.has_value(),
+            "the handoff begins");
+        Require(begun.record->state == handoff::HandoffState::FencingSource && begun.record->holdActive,
+            "the scheduling hold is active while the source is fenced");
+        Require(dag.HasSchedulingHold(task.projectId, policy::CliId::ClaudeCode),
+            "Task/DAG observes the hold");
+        Require(dag.GetLease(sourceLease.lease->leaseId)->fenced,
+            "the source lease is fenced immediately, never transferred");
+
+        auto const duplicate = manager.BeginSessionHandoff(begin, dag);
+        Require(duplicate.resultKind == handoff::ResultKind::Duplicate &&
+            duplicate.record->handoffId == begun.record->handoffId,
+            "an identical begin replays the same handoff");
+        handoff::BeginHandoffCommand competing = begin;
+        competing.idempotencyKey = "p6-idem-other";
+        Require(manager.BeginSessionHandoff(competing, dag).resultKind == handoff::ResultKind::Refused,
+            "a competing replacement for the same project and CLI is refused");
+
+        // An unresolved UNKNOWN outcome blocks the fence proof and keeps the hold.
+        handoff::SourceFenceProof unresolved;
+        unresolved.allAffectedLeasesFenced = true;
+        unresolved.gatewaySourceRetired = true;
+        unresolved.attributableEffectsCeasedOrRevoked = true;
+        unresolved.hasUnresolvedUnknownOutcome = true;
+        Require(manager.ConfirmSourceFenced(begun.record->handoffId, begun.record->recordVersion,
+            unresolved, dag, 1200).resultKind == handoff::ResultKind::Refused,
+            "an unresolved UNKNOWN outcome blocks fence confirmation");
+        Require(manager.GetHandoff(begun.record->handoffId)->holdActive,
+            "the refusal preserves the hold");
+        Require(dag.ConfirmLeaseRevoked(sourceLease.lease->leaseId, true).ok,
+            "the source lease is revoked with proof of effect cessation");
+
+        handoff::SourceFenceProof fence = unresolved;
+        fence.hasUnresolvedUnknownOutcome = false;
+        auto const fenced = manager.ConfirmSourceFenced(
+            begun.record->handoffId, begun.record->recordVersion, fence, dag, 1300);
+        Require(fenced.resultKind == handoff::ResultKind::Committed &&
+            fenced.record->state == handoff::HandoffState::AwaitingSuccessor,
+            "the fence is confirmed once cessation is proven");
+
+        handoff::SuccessorAttachmentProof successor;
+        successor.successorSessionId = admission.sessionId; // same as source
+        successor.projectId = task.projectId;
+        successor.cliId = policy::CliId::ClaudeCode;
+        successor.nativeProbePassed = true;
+        successor.sessionHealthy = true;
+        successor.sourceFenceVerified = true;
+        successor.projectOpen = true;
+        successor.startPermissionActive = true;
+        Require(manager.AttachSuccessor(fenced.record->handoffId, fenced.record->recordVersion,
+            successor, 1400).resultKind == handoff::ResultKind::Refused,
+            "the source session cannot be its own successor");
+        successor.successorSessionId = "p6-successor-session";
+        auto const attached = manager.AttachSuccessor(
+            fenced.record->handoffId, fenced.record->recordVersion, successor, 1500);
+        Require(attached.resultKind == handoff::ResultKind::Committed &&
+            attached.record->state == handoff::HandoffState::Synchronizing,
+            "a distinct probed successor is attached");
+
+        handoff::SuccessorContextProof context;
+        context.successorSessionId = successor.successorSessionId;
+        context.appliedEpoch = 4;
+        context.appliedGraphRevision = 2;
+        context.appliedSnapshotDigest = task.snapshotDigest;
+        context.planApplied = true;
+        context.affectedAllThreeBarrierSatisfied = true;
+        context.evidenceIsApplicationNotAckOnly = false;
+        Require(manager.ConfirmSuccessorApplied(attached.record->handoffId, attached.record->recordVersion,
+            context, 1600).resultKind == handoff::ResultKind::Refused,
+            "an ACK-only claim does not satisfy context application");
+        context.evidenceIsApplicationNotAckOnly = true;
+        auto const applied = manager.ConfirmSuccessorApplied(
+            attached.record->handoffId, attached.record->recordVersion, context, 1700);
+        Require(applied.resultKind == handoff::ResultKind::Committed &&
+            applied.record->state == handoff::HandoffState::ReadyToRelease,
+            "verified application evidence is accepted");
+
+        // Deadline expiry blocks instead of releasing the hold.
+        auto const expired = manager.EnforceDeadline(applied.record->handoffId, 3500);
+        Require(expired.resultKind == handoff::ResultKind::Refused &&
+            expired.record->state == handoff::HandoffState::Blocked,
+            "an expired handoff is blocked, not completed");
+        Require(expired.record->holdActive && dag.HasSchedulingHold(task.projectId, policy::CliId::ClaudeCode),
+            "the hold survives deadline expiry");
+
+        handoff::ResumeHandoffCommand resume;
+        resume.projectOpen = true;
+        resume.startPermissionActive = true;
+        resume.sourceFenceStillValid = true;
+        resume.priorSuccessorFailed = true;
+        resume.priorSuccessorRetiredAndFenced = true;
+        resume.newDeadlineActiveMs = 100000;
+        auto const resumed = manager.ResumeSessionHandoff(
+            expired.record->handoffId, expired.record->recordVersion, resume, 4000);
+        Require(resumed.resultKind == handoff::ResultKind::Committed &&
+            resumed.record->state == handoff::HandoffState::AwaitingSuccessor,
+            "resume returns to the earliest unproved phase");
+
+        successor.successorSessionId = "p6-successor-2";
+        auto const attached2 = manager.AttachSuccessor(
+            resumed.record->handoffId, resumed.record->recordVersion, successor, 4100);
+        Require(attached2.resultKind == handoff::ResultKind::Committed, "the replacement successor attaches");
+        context.successorSessionId = "p6-successor-2";
+        auto const applied2 = manager.ConfirmSuccessorApplied(
+            attached2.record->handoffId, attached2.record->recordVersion, context, 4200);
+        Require(applied2.resultKind == handoff::ResultKind::Committed, "its application is confirmed");
+
+        handoff::HandoffCompletionRecheck recheck;
+        recheck.sourceStillFencedAndRetired = true;
+        recheck.hasUnresolvedUnknownEffects = true;
+        recheck.successorStillHealthy = true;
+        recheck.projectOpen = true;
+        recheck.startPermissionActive = true;
+        recheck.currentEpoch = 4;
+        recheck.currentGraphRevision = 2;
+        recheck.currentSnapshotDigest = task.snapshotDigest;
+        recheck.barrierStillSatisfied = true;
+        auto const blocked = manager.CompleteSessionHandoff(
+            applied2.record->handoffId, applied2.record->recordVersion, recheck, dag, 4300);
+        Require(blocked.resultKind == handoff::ResultKind::Refused &&
+            blocked.record->state == handoff::HandoffState::Blocked,
+            "unresolved effects block completion");
+        Require(blocked.record->holdActive && dag.HasSchedulingHold(task.projectId, policy::CliId::ClaudeCode),
+            "the hold survives a blocked completion");
+
+        // A blocked handoff is not completed by retrying the same command: it is
+        // resumed to the earliest unproved phase and re-proved. The barrier proof
+        // is reported no longer valid here, so the earliest unproved phase is
+        // synchronization and the application must be confirmed again.
+        handoff::ResumeHandoffCommand resume2;
+        resume2.projectOpen = true;
+        resume2.startPermissionActive = true;
+        resume2.sourceFenceStillValid = true;
+        resume2.successorStillValid = true;
+        resume2.contextAndBarrierStillApplied = false;
+        resume2.newDeadlineActiveMs = 200000;
+        auto const resumed2 = manager.ResumeSessionHandoff(
+            blocked.record->handoffId, blocked.record->recordVersion, resume2, 4400);
+        Require(resumed2.resultKind == handoff::ResultKind::Committed &&
+            resumed2.record->state == handoff::HandoffState::Synchronizing,
+            "resume re-enters the earliest unproved phase instead of completing directly");
+        auto const applied3 = manager.ConfirmSuccessorApplied(
+            resumed2.record->handoffId, resumed2.record->recordVersion, context, 4500);
+        Require(applied3.resultKind == handoff::ResultKind::Committed, "the successor application re-proves");
+
+        recheck.hasUnresolvedUnknownEffects = false;
+        auto const completed = manager.CompleteSessionHandoff(
+            applied3.record->handoffId, applied3.record->recordVersion, recheck, dag, 4600);
+        Require(completed.resultKind == handoff::ResultKind::Committed &&
+            completed.record->state == handoff::HandoffState::Completed,
+            "completion commits once every recheck is proved");
+        Require(!completed.record->holdActive &&
+            !dag.HasSchedulingHold(task.projectId, policy::CliId::ClaudeCode),
+            "completion releases exactly this hold");
+
+        admission.sessionId = "p6-successor-2";
+        admission.nowActiveMs = 4700;
+        auto const newLease = dag.RequestAndGrantLease(task.taskId, admission);
+        Require(newLease.ok && newLease.lease.has_value(), "the successor receives a fresh lease");
+        Require(newLease.lease->leaseId != sourceLease.lease->leaseId &&
+            newLease.lease->fencingVersion > sourceLease.lease->fencingVersion,
+            "the successor lease is new and fenced above the source, never transferred");
+    }
+
+    // ----------------------------------------------------------------------
+    // S-1: SEEDED unresolved state (not produced by a live run here).
+    // No CLI process launched; mock_cli is only pinned for ExplicitStart.
+    // ----------------------------------------------------------------------
+    void TestS1_SeededUnresolvedStateReconciliation()
+    {
+        std::cout << "[S-1] SEEDED unresolved state: restart reconciliation of sessions and turns "
+                     "(no CLI launched)...\n";
+        TempEnv env("s1");
+        std::string projectId;
+        std::string turnId;
+        {
+            Storage storage(env.dbPath);
+            projectId = storage.BindProject(Uuid("s1.project"), "S1 Seeded",
+                WideToUtf8(env.projectDir.wstring()));
+            auto const contribution = SaveUserContribution(storage, projectId, "Seeded in-flight question.");
+            auto const turn = storage.AllocateChatTurn(projectId, contribution.submissionId,
+                contribution.submissionId, static_cast<std::uint64_t>(storage.Project(projectId)->version),
+                "seeded-context-digest");
+            turnId = turn.turnId;
+            storage.UpdateChatTurnState(turnId, "COLLECTING_RESPONSES");
+
+            // Seeded directly: a crash would leave exactly these non-terminal rows.
+            char const* const seededStates[] = { "BUSY", "IDLE", "STARTING" };
+            for (int i = 0; i < gateway::kCliCount; ++i)
+            {
+                AgentSessionRecord session;
+                session.sessionId = NewUuid();
+                session.projectId = projectId;
+                session.cliKey = gateway::CliKey(static_cast<gateway::Cli>(i));
+                session.state = seededStates[i];
+                session.workspaceRoot = WideToUtf8(env.projectDir.wstring());
+                storage.UpsertAgentSession(session);
+            }
+        }
+
+        {
+            Storage storage(env.dbPath);
+            TurnOrchestrator orch(storage);
+            auto const reconciled = orch.ReconcileOnLaunch();
+            Require(reconciled == 3, "every seeded non-terminal session is reconciled");
+
+            auto const sessions = storage.LoadAgentSessions(projectId);
+            Require(sessions.size() == 3, "three seeded sessions remain, one per CLI");
+            for (auto const& session : sessions)
+            {
+                if (session.cliKey == gateway::CliKey(gateway::Cli::Hermes))
+                    Require(session.state == "UNKNOWN",
+                        "a session interrupted mid-operation becomes UNKNOWN, not FAILED");
+                else
+                    Require(session.state == "STOPPED",
+                        "an idle or starting session from a previous run becomes STOPPED");
+            }
+
+            auto const turns = storage.LoadChatTurns(projectId);
+            Require(turns.size() == 1 && turns[0].turnId == turnId, "the seeded turn is the only turn");
+            Require(turns[0].state == "STOPPED", "an in-flight turn is stopped, never finalized by restart");
+            Require(!turns[0].failureReason.empty(), "the stop records a precise reason");
+            Require(storage.LoadConsolidatedReplies(projectId).empty(), "restart fabricates no reply");
+
+            Require(orch.EvaluateSwitchObservation(projectId) == SwitchObservation::Unknown,
+                "an UNKNOWN session makes switch isolation unknown, so a switch is not admitted");
+
+            auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+            Require(orch.ExplicitStart(projectId, detections).ok,
+                "fresh explicit Start succeeds after reconciliation");
+            auto const afterStart = storage.LoadAgentSessions(projectId);
+            Require(afterStart.size() == 3,
+                "Start replaces rows by (project, CLI) instead of adding a second set");
+            for (auto const& session : afterStart)
+                Require(!session.stopHold, "Start clears the stop hold for the new run");
+            Require(storage.LoadChatTurns(projectId)[0].state == "STOPPED",
+                "Start does not rewrite the stopped turn's history");
+
+            auto const next = SaveUserContribution(storage, projectId, "Question after restart.");
+            auto const outcome = orch.ExecuteTurn(projectId, next, detections);
+            Require(outcome.completed && outcome.reply.has_value(),
+                "the recovered project runs a new turn normally");
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // U-1: unknown outcome -> quarantine -> restart -> exact negative -> retry.
+    // No CLI.
+    // ----------------------------------------------------------------------
+    void TestU1_UnknownOutcomeQuarantineAndRecovery()
+    {
+        std::cout << "[U-1] Unknown outcome: quarantine, restart, exact-negative reconciliation, safe retry (no CLI)...\n";
+        TempEnv env("u1");
+        std::string const projectId = Uuid("u1.project");
+        std::string const submission = Uuid("u1.submission");
+        std::string const body = "The draft that must survive an unknown outcome.";
+        std::string const tamperedBody = "A different body under the same identity.";
+
+        {
+            Storage storage(env.dbPath);
+            Require(storage.BindProject(projectId, "U1 Unknown", WideToUtf8(env.projectDir.wstring())) == projectId,
+                "BindProject returns the project identity");
+            Require(storage.StageSubmission(projectId, submission, body) == submission,
+                "the submission is staged with its identity");
+
+            // Inject a rollback failure on a refused save: the transaction cannot be
+            // proved closed, so the outcome is UNKNOWN and the store is quarantined.
+            storage.SetForceRollbackFailureForTesting(true);
+            SaveContributionDetail detail;
+            auto const disposition = storage.SaveContribution(projectId, submission, tamperedBody, {}, detail);
+            Require(disposition == SaveDisposition::Unknown, "an unprovable rollback is an UNKNOWN outcome");
+            Require(!detail.rollbackConfirmed && !detail.connectionUsable,
+                "the detail does not claim a rollback it could not prove");
+            Require(detail.reasonEn.find("UNKNOWN") != std::string::npos,
+                "the reason states that the physical outcome is unknown");
+            Require(storage.IsQuarantinedForTesting(), "the store is quarantined");
+
+            // Reads stay available so the unresolved state can be described.
+            Require(storage.Pending(projectId).has_value(), "the unresolved submission is still readable");
+            bool writeRefusedNamingQuarantine = false;
+            try { storage.SaveDraft(projectId, "must not be written"); }
+            catch (std::exception const& e)
+            {
+                writeRefusedNamingQuarantine = std::string(e.what()).find("quarantined") != std::string::npos;
+            }
+            Require(writeRefusedNamingQuarantine,
+                "a write is refused by admission and the refusal names the quarantine");
+        }
+
+        {
+            // Reopening is the authorized recovery: the unknown transaction died
+            // with its connection.
+            Storage storage(env.dbPath);
+            Require(!storage.IsQuarantinedForTesting(), "reopening clears the quarantine");
+            auto const pending = storage.Pending(projectId);
+            Require(pending.has_value() && pending->id == submission && pending->body == body,
+                "the same submission identity and the full original draft are preserved");
+            Require(!storage.RowIdForSubmission(projectId, submission).has_value(),
+                "exact negative: no contribution was committed for that identity");
+            ContributionsQuery query;
+            query.projectId = projectId;
+            query.limit = 50;
+            Require(storage.ContributionsPaged(query).items.empty(),
+                "nothing from the unknown attempt is visible as a contribution");
+
+            // The retry uses the reconciled identity and text.
+            SaveContributionDetail retryDetail;
+            auto const retried = storage.SaveContribution(projectId, submission, body, {}, retryDetail);
+            Require(retried == SaveDisposition::Saved, "the reconciled retry commits");
+            Require(!storage.Pending(projectId).has_value(), "the pending row is retired by the confirmed commit");
+            auto const page = storage.ContributionsPaged(query);
+            Require(page.items.size() == 1 && page.items[0].submissionId == submission &&
+                page.items[0].body == body, "exactly one contribution exists, with the original text");
+            for (auto const& item : page.items)
+                Require(item.body != tamperedBody, "the unadopted body is nowhere in the store");
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // P-7: control-only contribution creates no turn and consumes no ordinal.
+    // No CLI.
+    // ----------------------------------------------------------------------
+    void TestP7_ControlOnlyCreatesNoTurn()
+    {
+        std::cout << "[P-7] Control-only contribution: no turn, no writer ordinal (no CLI)...\n";
+        TempEnv env("p7");
+        Storage storage(env.dbPath);
+        std::string const projectId = storage.BindProject(
+            Uuid("p7.project"), "P7 Control", WideToUtf8(env.projectDir.wstring()));
+
+        Require(ParseControlDirective("  /STOP ") == ControlDirective::Stop,
+            "alias recognition is trimmed and case-insensitive");
+        Require(!IsControlOnlyContribution("Please stop the build"),
+            "mixed text is never control-only");
+
+        auto const control = SaveUserContribution(storage, projectId, "/stop");
+        Require(IsControlOnlyContribution(control),
+            "the persisted control record is classified as control-only");
+
+        TurnOrchestrator orch(storage);
+        Require(!orch.TryAllocateTurnForContribution(projectId, control).has_value(),
+            "a control-only message allocates no turn");
+        std::array<std::optional<gateway::Detection>, gateway::kCliCount> noDetections{};
+        auto const controlOutcome = orch.ExecuteTurn(projectId, control, noDetections);
+        Require(controlOutcome.isControlOnly && !controlOutcome.completed,
+            "the control executes immediately and creates no conversational turn");
+        Require(storage.LoadChatTurns(projectId).empty(), "no chat_turns row exists");
+
+        auto const next = SaveUserContribution(storage, projectId, "First real question.");
+        Require(orch.EnsureTurnAllocated(projectId, next).turnOrdinal == 0,
+            "the control consumed no writer ordinal");
+    }
+
+    // ----------------------------------------------------------------------
+    // D-1: the control-only flag survives a durable round trip.
+    //
+    // Storage.h declares SaveContribution(..., SaveContributionDetail&,
+    // bool isControlOnly). It is now defined, ContributionsPaged and
+    // ContributionsWindow project is_control_only back onto Contribution, and
+    // this group proves the round trip through the ordinary read path. The
+    // caller that decides a message is control-only still lives in the window
+    // (another owner's file); this group proves the Storage contract only.
+    // ----------------------------------------------------------------------
+    void TestD1_ControlOnlyFlagRoundTrips()
+    {
+        std::cout << "[D-1] Control-only flag survives a durable round trip (no CLI)...\n";
+        TempEnv env("d1");
+        Storage storage(env.dbPath);
+        std::string const projectId = storage.BindProject(
+            Uuid("d1.project"), "D1 Project", WideToUtf8(env.projectDir.wstring()));
+
+        auto readBack = [&](std::string const& submissionId) {
+            ContributionsQuery q;
+            q.projectId = projectId;
+            q.limit = 50;
+            std::optional<Contribution> found;
+            for (auto const& item : storage.ContributionsPaged(q).items)
+                if (item.submissionId == submissionId) found = item;
+            return found;
+        };
+
+        std::string const controlBody = "/start";
+        std::string const controlId = storage.StageSubmission(projectId, NewUuid(), controlBody);
+        SaveContributionDetail controlDetail;
+        Require(storage.SaveContribution(projectId, controlId, controlBody, {}, controlDetail, true) ==
+                SaveDisposition::Saved,
+            "the control-only contribution is saved: " + controlDetail.reasonEn);
+        auto const control = readBack(controlId);
+        Require(control.has_value(), "the control-only contribution is read back");
+        Require(control->isControlOnly, "the control-only flag is projected on read");
+
+        auto const ordinary = SaveUserContribution(storage, projectId, "An ordinary message.");
+        Require(!ordinary.isControlOnly, "an ordinary contribution is not marked control-only");
+    }
 }
 
 int main()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    try
+    int failures = 0;
+    auto run = [&failures](char const* name, void (*test)())
     {
-        TestW1_EndToEndRequestToDelivery();
-        TestW2_MidWorkInterruptAndRestartRecovery();
-        CoUninitialize();
+        try
+        {
+            test();
+        }
+        catch (std::exception const& e)
+        {
+            std::cerr << "[" << name << "] FAILED: " << e.what() << "\n";
+            ++failures;
+        }
+        catch (...)
+        {
+            std::cerr << "[" << name << "] FAILED: unknown exception\n";
+            ++failures;
+        }
+    };
+
+    // Run modes: W-1, W-2, P-2, P-3, P-4 and P-5 (turn half) use the controlled
+    // CLI mock_cli.exe; P-1, P-5 (storage half), P-6, P-7, S-1, U-1 and D-1 use
+    // no CLI. NO real CLI runs in this file.
+    run("W-1", TestW1_EndToEndRequestToDelivery);
+    run("W-2", TestW2_MidWorkInterruptAndRestartRecovery);
+    run("P-1", TestP1_CommandReceiptAndOutboxDelivery);
+    run("P-2", TestP2_PostCommitReceiptLossReconciliation);
+    run("P-3", TestP3_ResponseDraftReviewAndReplyPersistence);
+    run("P-4", TestP4_StopInterruptionAndRestart);
+    run("P-5", TestP5_ProjectSwitchingIsolation);
+    run("P-6", TestP6_SessionReplacementHandoff);
+    run("P-7", TestP7_ControlOnlyCreatesNoTurn);
+    run("S-1", TestS1_SeededUnresolvedStateReconciliation);
+    run("U-1", TestU1_UnknownOutcomeQuarantineAndRecovery);
+    run("D-1", TestD1_ControlOnlyFlagRoundTrips);
+
+    CoUninitialize();
+    if (failures == 0)
+    {
         std::cout << "All workflow_integration_tests PASSED." << std::endl;
         return 0;
     }
-    catch (std::exception const& e)
-    {
-        std::cerr << "EXCEPTION: " << e.what() << std::endl;
-        CoUninitialize();
-        return 1;
-    }
-    catch (...)
-    {
-        std::cerr << "UNKNOWN EXCEPTION" << std::endl;
-        CoUninitialize();
-        return 1;
-    }
+    std::cout << "workflow_integration_tests: " << failures << " test group(s) FAILED." << std::endl;
+    return 1;
 }

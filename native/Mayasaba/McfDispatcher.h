@@ -15,6 +15,13 @@
 //   6. a failed attempt is recorded with the C06 retry schedule and
 //      dead-lettered when the bound is exhausted.
 //
+// The recovery actions are separate, explicit and controller-invoked:
+// Replay() creates a linked successor under current authority, DeliverReplay()
+// continues that successor, ExpireDisposable() retires declared heartbeat
+// traffic after the five-minute bound, and Supersede() withholds queued traffic
+// by marking it. None of them runs automatically, and a replay grants no fresh
+// material authority.
+//
 // The invariants this enforces:
 // - Nothing is delivered that was not persisted first; nothing is reported as
 //   delivered that was not acknowledged.
@@ -82,6 +89,54 @@ namespace mayasaba::mcf
             return FormatUtc(std::chrono::system_clock::now() + delta);
         }
 
+        // Parses exactly the canonical UTC form this module writes
+        // (YYYY-MM-DDTHH:MM:SS.mmmZ). The value is round-tripped through
+        // FormatUtc because _mkgmtime64 normalizes impossible dates (month 13,
+        // day 32) instead of rejecting them: a timestamp is canonical only if
+        // it formats back unchanged. Returns nullopt rather than a guess, so an
+        // unprovable age fails closed at the caller.
+        inline std::optional<std::chrono::system_clock::time_point> ParseUtc(std::string_view text)
+        {
+            using namespace std::chrono;
+            if (text.size() != 24) return std::nullopt;
+            auto const digit = [&](std::size_t index) -> int
+            {
+                char const c = text[index];
+                return (c >= '0' && c <= '9') ? c - '0' : -1;
+            };
+            auto const number = [&](std::size_t index, std::size_t width) -> int
+            {
+                int value = 0;
+                for (std::size_t k = 0; k < width; ++k)
+                {
+                    int const d = digit(index + k);
+                    if (d < 0) return -1;
+                    value = value * 10 + d;
+                }
+                return value;
+            };
+            if (text[4] != '-' || text[7] != '-' || text[10] != 'T' || text[13] != ':' ||
+                text[16] != ':' || text[19] != '.' || text[23] != 'Z')
+                return std::nullopt;
+            int const year = number(0, 4), month = number(5, 2), day = number(8, 2);
+            int const hour = number(11, 2), minute = number(14, 2), second = number(17, 2);
+            int const millis = number(20, 3);
+            if (year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 || second < 0 || millis < 0)
+                return std::nullopt;
+            std::tm utc{};
+            utc.tm_year = year - 1900;
+            utc.tm_mon = month - 1;
+            utc.tm_mday = day;
+            utc.tm_hour = hour;
+            utc.tm_min = minute;
+            utc.tm_sec = second;
+            std::time_t const seconds = static_cast<std::time_t>(_mkgmtime64(&utc));
+            if (seconds == static_cast<std::time_t>(-1)) return std::nullopt;
+            auto const parsed = system_clock::from_time_t(seconds) + milliseconds(millis);
+            if (FormatUtc(parsed) != std::string(text)) return std::nullopt;
+            return parsed;
+        }
+
         inline std::string JsonString(std::string_view value)
         {
             std::string out = "\"";
@@ -114,6 +169,23 @@ namespace mayasaba::mcf
             return out;
         }
     }
+
+    // The C06 D9 / C09 B5 registered bounds, named once so the driver, its
+    // policy defaults and its tests all read the contract's values instead of
+    // repeating literals that can drift apart.
+    //
+    // - receipt acknowledgement: 15 active seconds;
+    // - three redeliveries after 2, 5 and 15 seconds (four attempts total);
+    // - expiry: five minutes, and only for declared disposable heartbeat
+    //   traffic. It can never apply to approval, task, council, context,
+    //   publication or recovery traffic.
+    inline constexpr std::chrono::milliseconds kReceiptAcknowledgementBound{ 15000 };
+    inline constexpr std::array<std::chrono::milliseconds, 3> kRedeliverySchedule{
+        std::chrono::milliseconds(2000),
+        std::chrono::milliseconds(5000),
+        std::chrono::milliseconds(15000) };
+    inline constexpr int kDeliveryAttempts = 4;
+    inline constexpr std::chrono::milliseconds kDisposableHeartbeatExpiry{ 5 * 60 * 1000 };
 
     // Derives the canonical UUID that identifies one logical dispatch. It is a
     // pure function of the project and the operation key, so a repeated call
@@ -186,14 +258,59 @@ namespace mayasaba::mcf
     {
         // C06 bound: the initial attempt plus three redeliveries. A material
         // obligation dead-letters when the bound is exhausted.
-        int maxAttempts{4};
+        int maxAttempts{ kDeliveryAttempts };
         // Redeliveries after 2, 5 and 15 seconds.
-        std::array<std::chrono::milliseconds, 3> backoffMs{
-            std::chrono::milliseconds(2000),
-            std::chrono::milliseconds(5000),
-            std::chrono::milliseconds(15000)};
+        std::array<std::chrono::milliseconds, 3> backoffMs = kRedeliverySchedule;
+        // C06 D9 receipt bound. The transport is synchronous, so this driver
+        // can only classify an attempt once it returns; it never discards a
+        // returned reply for being late. The adapter's own wall-clock budget is
+        // the pre-emptive limit.
+        std::chrono::milliseconds receiptBound{ kReceiptAcknowledgementBound };
         // Injectable so a test need not sleep. Empty means real sleep.
         std::function<void(std::chrono::milliseconds)> waitFor;
+    };
+
+    // One explicit, controller-invoked replay of a dead-lettered envelope.
+    //
+    // C08 `ReplayEnvelope`: explicit recovery, the original effect identity and
+    // fresh current authority. C09 B5: replay creates a new envelope id linked
+    // to the original delivery/effect identity, rechecks current authority and
+    // is never automated. This driver enforces the shape of that request; it
+    // does not evaluate authority and it never replays on its own. A replay is
+    // delivery only: the replayed material effect still needs its own fresh
+    // authority when it executes.
+    struct ReplayRequest
+    {
+        std::string projectId;             // canonical UUID
+        std::string currentApprovedEpoch;  // canonical unsigned integer, as text
+        std::string deadLetterEnvelopeId;
+        // Identity of the explicit action that authorized this replay (a bound
+        // UI action, decision or recovery operation). Required: an empty value
+        // means nothing was authorized, so the replay is refused.
+        std::string authorizationRef;
+        // Optional. The store allocates a fresh UUID when empty.
+        std::string newEnvelopeId;
+    };
+
+    struct ReplayOutcome
+    {
+        bool replayed{false};
+        std::string envelopeId;
+        std::string errorEn;
+    };
+
+    struct ExpiryOutcome
+    {
+        bool expired{false};
+        std::string errorEn;
+    };
+
+    struct SupersedeOutcome
+    {
+        // The request was valid and executed; count may legitimately be zero.
+        bool ok{false};
+        std::size_t count{0};
+        std::string errorEn;
     };
 
     class McfDispatcher final
@@ -348,25 +465,270 @@ namespace mayasaba::mcf
                 return out;
             }
             out.envelopeId = envelope.envelopeId;
+            return RunAttempts(envelope.envelopeId, request.operationKey + ".reply", deliver, out);
+        }
 
+        // Continues a replay successor created by Replay(). The ordinary
+        // Deliver() path cannot carry it: its idempotency identity is the
+        // original operation, whose receipt already exists, so it would report
+        // a duplicate and the replayed message would never be sent. This path
+        // is still explicit and controller-invoked; nothing calls it on its own.
+        DispatchOutcome DeliverReplay(std::string const& envelopeId, DeliverFn const& deliver)
+        {
+            DispatchOutcome out;
+            out.envelopeId = envelopeId;
+            if (!deliver)
+            {
+                out.errorEn = "No delivery transport was supplied.";
+                return out;
+            }
+            if (policy_.maxAttempts < 1)
+            {
+                out.errorEn = "The delivery policy permits no attempt.";
+                return out;
+            }
+            auto const record = storage_.LoadMcfOutboxEnvelope(envelopeId);
+            if (!record.has_value())
+            {
+                out.errorEn = "No outbound envelope exists with that identity.";
+                return out;
+            }
+            out.operationId = record->envelope.operationId;
+            // Only a replay successor: a fresh dispatch belongs to Deliver(),
+            // whose enqueue/idempotency path this method deliberately skips.
+            if (record->envelope.originalEnvelopeId.empty())
+            {
+                out.errorEn = "Only a replay successor may be delivered through the replay path.";
+                return out;
+            }
+            if (record->superseded)
+            {
+                out.errorEn = "The replay successor was superseded and is not deliverable.";
+                return out;
+            }
+            if (record->ackState == "ACKNOWLEDGED")
+            {
+                out.duplicate = true;
+                out.errorEn = "This replay successor was already acknowledged; no second delivery was made.";
+                return out;
+            }
+            if (record->ackState != "QUEUED" && record->ackState != "RETRY_WAIT")
+            {
+                // SENDING is deliberately excluded: after a restart it may
+                // describe an effect whose physical outcome is unknown. That
+                // row must be reconciled (its delivery timeout recorded)
+                // before this path runs again; a blind second attempt is the
+                // one thing that must not happen. This driver deliberately
+                // exposes no retry for it rather than guessing an outcome.
+                out.errorEn = "The replay successor is not in a deliverable state (" + record->ackState + ").";
+                return out;
+            }
+            return RunAttempts(envelopeId, "mcf-replay-reply:" + envelopeId, deliver, out);
+        }
+
+        // Explicitly replays one dead-lettered envelope. C09 B5: a new envelope
+        // linked to the original delivery/effect identity, under current
+        // authority. A dead letter is replayed at most once, and the successor
+        // is queued, not delivered: delivery is a separate explicit call.
+        ReplayOutcome Replay(ReplayRequest const& request)
+        {
+            ReplayOutcome out;
+            if (!canonical::IsCanonicalUuid(request.projectId))
+            {
+                out.errorEn = "A canonical project identity is required to replay an envelope.";
+                return out;
+            }
+            if (!canonical::IsCanonicalUnsignedInteger(request.currentApprovedEpoch))
+            {
+                out.errorEn = "The current approved epoch is required to replay an envelope.";
+                return out;
+            }
+            if (request.authorizationRef.empty())
+            {
+                out.errorEn = "A replay requires an explicit authorization reference; it is never performed automatically.";
+                return out;
+            }
+            if (!request.newEnvelopeId.empty() && !canonical::IsCanonicalUuid(request.newEnvelopeId))
+            {
+                out.errorEn = "A supplied replay identity must be a canonical UUID.";
+                return out;
+            }
+            // Project scope first: the store's replay checks the epoch against
+            // the dead letter's own project, but it cannot know that the caller
+            // meant this project, so a dead letter of another project must not
+            // be reachable by id under this project's authority.
+            auto const deadLetters = storage_.LoadMcfDeadLetters(request.projectId);
+            McfDeadLetterRecord const* dead = nullptr;
+            for (auto const& candidate : deadLetters)
+            {
+                if (candidate.envelopeId == request.deadLetterEnvelopeId) { dead = &candidate; break; }
+            }
+            if (!dead)
+            {
+                out.errorEn = "No dead letter for that envelope exists in this project.";
+                return out;
+            }
+            if (!dead->replayedEnvelopeId.empty())
+            {
+                out.errorEn = "This dead letter already has a replay successor; a second replay would fork delivery.";
+                return out;
+            }
+            if (dead->approvedEpoch != request.currentApprovedEpoch)
+            {
+                out.errorEn = "The supplied epoch is not the dead letter's epoch; the replay would use stale authority.";
+                return out;
+            }
+
+            std::string const newEnvelopeId = request.newEnvelopeId.empty() ? NewUuid() : request.newEnvelopeId;
+            auto const replay = storage_.ReplayDeadLetterMcfEnvelope(
+                request.deadLetterEnvelopeId, newEnvelopeId, request.currentApprovedEpoch, detail::UtcNow());
+            if (!replay.has_value())
+            {
+                out.errorEn = "The delivery store refused the replay; no new envelope was created.";
+                return out;
+            }
+            out.replayed = true;
+            out.envelopeId = newEnvelopeId;
+            return out;
+        }
+
+        // Expires one declared disposable heartbeat envelope. C06 D9 / C09 B5:
+        // five minutes minimum age, and only for HEARTBEAT_DISPOSABLE. The
+        // store also refuses other classes; the age is checked here because the
+        // store does not check it. Age is read from the durable UTC timestamps
+        // because it must hold across a restart; an unprovable age refuses.
+        ExpiryOutcome ExpireDisposable(std::string const& envelopeId, std::string const& nowUtc = "")
+        {
+            ExpiryOutcome out;
+            auto const record = storage_.LoadMcfOutboxEnvelope(envelopeId);
+            if (!record.has_value())
+            {
+                out.errorEn = "No outbound envelope exists with that identity.";
+                return out;
+            }
+            if (record->envelope.messageClass != "HEARTBEAT_DISPOSABLE")
+            {
+                out.errorEn = "Only declared disposable heartbeat traffic may expire; this envelope is " +
+                    record->envelope.messageClass + ".";
+                return out;
+            }
+            if (record->superseded)
+            {
+                out.errorEn = "The envelope is superseded and already withheld; expiry adds no disposition.";
+                return out;
+            }
+            if (record->ackState == "ACKNOWLEDGED" || record->ackState == "DEAD_LETTERED" ||
+                record->ackState == "EXPIRED_DISPOSABLE")
+            {
+                // Report the terminal disposition rather than an age refusal
+                // that would describe a state expiry cannot change anyway.
+                out.errorEn = "The envelope is already terminal (" + record->ackState + ").";
+                return out;
+            }
+            std::string const nowText = nowUtc.empty() ? detail::UtcNow() : nowUtc;
+            auto const createdAt = detail::ParseUtc(record->envelope.createdAtUtc);
+            auto const now = detail::ParseUtc(nowText);
+            if (!createdAt.has_value() || !now.has_value())
+            {
+                out.errorEn = "The envelope's age cannot be established from canonical UTC timestamps; expiry is refused.";
+                return out;
+            }
+            auto const age = std::chrono::duration_cast<std::chrono::milliseconds>(*now - *createdAt);
+            if (age < std::chrono::milliseconds(0))
+            {
+                out.errorEn = "The observation time precedes the envelope's creation; its age is unprovable and expiry is refused.";
+                return out;
+            }
+            if (age < kDisposableHeartbeatExpiry)
+            {
+                out.errorEn = "Disposable heartbeat traffic expires only after five minutes; this envelope is younger.";
+                return out;
+            }
+            out.expired = storage_.ExpireDisposableMcfEnvelope(envelopeId, nowText);
+            if (!out.expired)
+                out.errorEn = "The envelope was not in an expirable state (terminal, superseded or not disposable).";
+            return out;
+        }
+
+        // Explicitly marks queued traffic of one project as superseded. The
+        // rows are marked, never deleted: their payload, attempts and receipt
+        // remain. The caller must already hold the decision that superseded the
+        // work; this records its reason and does not evaluate that authority.
+        SupersedeOutcome Supersede(std::string const& projectId, std::string const& reason,
+                                   std::optional<std::string> const& approvedEpoch = std::nullopt,
+                                   std::optional<std::string> const& contextDigest = std::nullopt,
+                                   std::optional<std::string> const& sessionId = std::nullopt)
+        {
+            SupersedeOutcome out;
+            if (!canonical::IsCanonicalUuid(projectId))
+            {
+                out.errorEn = "A canonical project identity is required to supersede envelopes.";
+                return out;
+            }
+            if (reason.empty())
+            {
+                out.errorEn = "A supersede requires an explicit reason; it is never silent.";
+                return out;
+            }
+            if (reason.size() > 500)
+            {
+                out.errorEn = "The supersede reason is too long to record.";
+                return out;
+            }
+            if (approvedEpoch && !canonical::IsCanonicalUnsignedInteger(*approvedEpoch))
+            {
+                out.errorEn = "A supersede epoch filter must be a canonical unsigned integer.";
+                return out;
+            }
+            if (contextDigest && contextDigest->empty())
+            {
+                out.errorEn = "A supersede context filter must not be empty.";
+                return out;
+            }
+            if (sessionId && sessionId->empty())
+            {
+                out.errorEn = "A supersede session filter must not be empty.";
+                return out;
+            }
+            out.count = storage_.SupersedeMcfEnvelopes(projectId, reason, approvedEpoch, contextDigest, sessionId);
+            out.ok = true;
+            return out;
+        }
+
+    private:
+        void Wait(std::chrono::milliseconds delay) const
+        {
+            if (delay.count() <= 0) return;
+            if (policy_.waitFor) policy_.waitFor(delay);
+            else std::this_thread::sleep_for(delay);
+        }
+
+        // The shared bounded attempt loop for a durable outbox row. Both the
+        // fresh dispatch and a replay successor run exactly these attempts:
+        // record the attempt, invoke the transport, admit or record the
+        // outcome, and wait the registered backoff before the next one.
+        DispatchOutcome& RunAttempts(std::string const& outboxEnvelopeId, std::string const& replyOperationKey,
+                                     DeliverFn const& deliver, DispatchOutcome& out)
+        {
             for (int attempt = 1; attempt <= policy_.maxAttempts; ++attempt)
             {
                 out.attempts = attempt;
-                if (!storage_.BeginMcfOutboxAttempt(envelope.envelopeId, detail::UtcNow()))
+                if (!storage_.BeginMcfOutboxAttempt(outboxEnvelopeId, detail::UtcNow()))
                 {
-                    auto const current = storage_.LoadMcfOutboxEnvelope(envelope.envelopeId);
+                    auto const current = storage_.LoadMcfOutboxEnvelope(outboxEnvelopeId);
                     out.errorEn = "The outbound prompt is no longer deliverable (state " +
                         (current.has_value() ? current->ackState : std::string("missing")) + ").";
                     if (current.has_value() && current->ackState == "ACKNOWLEDGED") out.duplicate = true;
                     return out;
                 }
 
-                auto const attempted = storage_.LoadMcfOutboxEnvelope(envelope.envelopeId);
+                auto const attempted = storage_.LoadMcfOutboxEnvelope(outboxEnvelopeId);
                 if (!attempted.has_value())
                 {
                     out.errorEn = "The outbound prompt disappeared after its attempt was recorded.";
                     return out;
                 }
+                auto const attemptStarted = std::chrono::steady_clock::now();
                 DeliveryAttempt result;
                 try
                 {
@@ -379,6 +741,18 @@ namespace mayasaba::mcf
                 catch (...)
                 {
                     result.errorMessage = "The delivery transport raised an unknown error.";
+                }
+                auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - attemptStarted);
+                if (!result.ok && !result.cancelled && !result.timedOut && elapsed >= policy_.receiptBound)
+                {
+                    // C06 D9: no receipt within 15 active seconds is a timeout.
+                    // A returned reply is a receipt and is never discarded for
+                    // having been slow; the transport cannot be pre-empted from
+                    // here, so only a failed attempt is reclassified.
+                    result.timedOut = true;
+                    if (result.errorMessage.empty())
+                        result.errorMessage = "No receipt was observed within the receipt bound.";
                 }
                 if (!result.observedSessionRef.empty()) out.observedSessionRef = result.observedSessionRef;
 
@@ -394,10 +768,10 @@ namespace mayasaba::mcf
                         // message was not delivered and must not be retried
                         // automatically. It stays visible as a dead letter so
                         // any manual replay is an explicit user action.
-                        if (storage_.RecordMcfOutboxFailure(envelope.envelopeId, "FAILED", out.errorEn, "", 1,
+                        if (storage_.RecordMcfOutboxFailure(outboxEnvelopeId, "FAILED", out.errorEn, "", 1,
                                                            detail::UtcNow()))
                         {
-                            auto const after = storage_.LoadMcfOutboxEnvelope(envelope.envelopeId);
+                            auto const after = storage_.LoadMcfOutboxEnvelope(outboxEnvelopeId);
                             out.deadLettered = after.has_value() && after->ackState == "DEAD_LETTERED";
                         }
                     }
@@ -411,7 +785,7 @@ namespace mayasaba::mcf
 
                 if (result.ok)
                 {
-                    return CompleteDelivery(request, envelope.envelopeId, result, out);
+                    return CompleteDelivery(outboxEnvelopeId, replyOperationKey, result, out);
                 }
 
                 std::string const error = result.errorMessage.empty()
@@ -428,9 +802,9 @@ namespace mayasaba::mcf
                         if (index < policy_.backoffMs.size()) wait = policy_.backoffMs[index];
                     }
                     std::string const retryAt = wait.count() > 0 ? detail::UtcAfter(wait) : std::string{};
-                    retry = storage_.RecordMcfOutboxFailure(envelope.envelopeId, outcome, error, retryAt,
+                    retry = storage_.RecordMcfOutboxFailure(outboxEnvelopeId, outcome, error, retryAt,
                                                            policy_.maxAttempts, detail::UtcNow());
-                    auto const current = storage_.LoadMcfOutboxEnvelope(envelope.envelopeId);
+                    auto const current = storage_.LoadMcfOutboxEnvelope(outboxEnvelopeId);
                     out.deadLettered = current.has_value() && current->ackState == "DEAD_LETTERED";
                     out.retried = current.has_value() && current->ackState == "RETRY_WAIT";
                 }
@@ -450,15 +824,7 @@ namespace mayasaba::mcf
             return out;
         }
 
-    private:
-        void Wait(std::chrono::milliseconds delay) const
-        {
-            if (delay.count() <= 0) return;
-            if (policy_.waitFor) policy_.waitFor(delay);
-            else std::this_thread::sleep_for(delay);
-        }
-
-        DispatchOutcome& CompleteDelivery(DispatchRequest const& request, std::string const& outboxEnvelopeId,
+        DispatchOutcome& CompleteDelivery(std::string const& outboxEnvelopeId, std::string const& replyOperationKey,
                                           DeliveryAttempt const& result, DispatchOutcome& out)
         {
             // An independent actor may have finished or superseded the outbox
@@ -473,17 +839,30 @@ namespace mayasaba::mcf
 
             try
             {
+                std::string const& projectId = current->envelope.projectId;
+                std::string const& approvedEpoch = current->envelope.approvedEpoch;
+                std::string const recipient =
+                    current->envelope.recipients.empty() ? std::string{} : current->envelope.recipients.front();
+
                 McfOutboxRecord incoming;
                 auto& reply = incoming.envelope;
                 reply.envelopeId = NewUuid();
                 reply.messageClass = "TASK_CONTROL";
-                reply.sender = request.recipient;
+                reply.sender = recipient;
                 reply.recipients = { "ORCHESTRATOR" };
-                reply.projectId = request.projectId;
-                reply.approvedEpoch = request.approvedEpoch;
-                reply.operationId = StableOperationUuid(request.projectId, request.operationKey + ".reply");
+                reply.projectId = projectId;
+                reply.approvedEpoch = approvedEpoch;
+                reply.operationId = StableOperationUuid(projectId, replyOperationKey);
                 reply.effectId = NewUuid();
-                reply.orderingScope = request.orderingScope + ":reply";
+                // A replay reply gets its own ordering scope. Reusing the
+                // original reply scope would collide with the sequence the first
+                // reply already occupies, which the inbox correctly refuses as a
+                // sequence conflict rather than reading as a redelivery. The
+                // ordinary dispatch keeps its established scope exactly.
+                if (current->envelope.originalEnvelopeId.empty())
+                    reply.orderingScope = current->envelope.orderingScope + ":reply";
+                else
+                    reply.orderingScope = "replay-reply:" + outboxEnvelopeId;
                 reply.sequence = 1;
                 reply.correlationId = current->envelope.operationId;
                 reply.payloadType = "CliResponse";
@@ -501,16 +880,16 @@ namespace mayasaba::mcf
                 reply.createdAtUtc = detail::UtcNow();
                 reply.ackRequired = true;
 
-                incoming.sessionId = request.sessionId;
-                incoming.contributionId = request.contributionId;
-                incoming.contextDigest = request.contextDigest;
+                incoming.sessionId = current->sessionId;
+                incoming.contributionId = current->contributionId;
+                incoming.contextDigest = current->contextDigest;
 
                 McfInboundExpectation expected;
-                expected.projectId = request.projectId;
-                expected.approvedEpoch = request.approvedEpoch;
-                expected.sessionId = request.sessionId;
-                expected.contributionId = request.contributionId;
-                expected.contextDigest = request.contextDigest;
+                expected.projectId = projectId;
+                expected.approvedEpoch = approvedEpoch;
+                expected.sessionId = current->sessionId;
+                expected.contributionId = current->contributionId;
+                expected.contextDigest = current->contextDigest;
                 expected.requireSessionMatch = true;
                 expected.requireContributionMatch = true;
                 expected.requireContextMatch = true;

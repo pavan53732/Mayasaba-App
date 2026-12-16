@@ -8178,3 +8178,39 @@ Artifact identity:
 - No live research data exists in this environment, so the group rendering is exercised by projection fixtures and the empty state, not by a real three-CLI research run; C6/C7 and criteria 11/12/20 remain environment-limited.
 - The WinUI implementation follows the HTML concept in `scratch/research-sheet-concept.html` but was not compared pixel by pixel.
 - The audit's remaining code gaps are unchanged by this work: R05 retention classes and web-tool capability observation remain open (context coverage was closed separately in `a474a6c`).
+
+## 56. Ten-agent integration pass (2026-12-16)
+
+Base revision `8e93733` (branch `main`, equal to `origin/main` at integration start). Ten assignments ran in the main checkout with disjoint file ownership and no agent-performed builds; the parent reviewed the diffs, built every project and ran every suite. No live CLI was invoked and no GUI acceptance harness was run.
+
+### 56.1 Delivered by area
+
+- Context Synchronizer: manifest-shape validation independent of reference availability, identities recovered from the digest-verified canonical payload, reloaded-row identity check, validated barrier projections (A2).
+- MCF: explicit replay with a linked successor, replay delivery, disposable-only five-minute expiry, supersede; the registered bounds are named once (A3).
+- Retention: 30-day operational log/diagnostic class with registry, durable intent/outcome and restart recovery (A4); unreferenced-blob grace from a durable scan, opt-in history retirement, staging/backup rules (A5).
+- Research: prompts through MCF before dispatch, domain-UUID identity, repeat guard, snippet-versus-fetched evidence rule (A6).
+- Confinement: the `confinementProven` assertion is removed; a post-launch `ConfinementProof` comes from kernel observations; lease admission derives context/barrier/confinement from the owners (A7).
+- Sessions: Start records STARTING (admitted, not launched); IDLE only after an observed reply; A to B to A permission tests (A8).
+- Tests: recovery integration groups P-1..P-7, S-1, U-1, D-1 (A9).
+- Installer: 33 checks classified, non-destructive checks executed, lifecycle plan with NOT_RUN prerequisites (A10).
+
+### 56.2 Integrator corrections
+
+- Lease admission required a post-launch proof before the launch that produces it (W-2 deadlock). It now validates the requested confinement (`ValidateConfinementRequest`); the applied-mode proof stays on the invocation outcome.
+- The unreferenced-blob pass had no cursor and could starve behind the staging walk. It now resumes by keyset `(project_id, content_hash)` and clears on completion; 124B polls across bounded passes.
+- `SaveContribution(..., bool isControlOnly)` had no definition and `is_control_only` was not projected. It is now defined, written, and read in `ContributionsPaged` and `ContributionsWindow`; D-1 became a passing round-trip test.
+- Test corrections with stated reasons: P-6's resume scenario now represents a lost barrier proof (the spec resumes at the earliest unproved phase); P-4 warms up one completed turn so the hanging turn is a real IDLE to BUSY operation; the MCF expiry assertion matches the driver's English refusal; the Start summary no longer contains the token IDLE in a negating sentence.
+
+### 56.3 Executed results
+
+- All 30 test/tool `.vcxproj` projects: build exit 0.
+- Suites, all exit 0: storage (all groups including 124A-F and 138-144), council 9/9, mcf 20/20, research_engine 21 groups / 249 checks, workflow integration (W-1, W-2, P-1..P-7, S-1, U-1, D-1), turn orchestration 10/10, execution 17 criteria (C-1 and C-5 confinement), task_workspace 6/6, gateway 13 criteria, council_comparison 83 checks, evidence_grammar 7/7, canonical vectors, command palette 108 checks, diff content 13, evidence export 12 groups, evidence timeline 22 checks, layout budget 9 groups, native diff projection 24 checks, recovery inspector 12, root isolation 25 checks, research viewer 16 groups / 89 checks, task dependency 13, validation_pub 6.
+- `Mayasaba.vcxproj` Release x64 v145: build exit 0.
+- Artifact identity: `Mayasaba.exe` SHA-256 `624b9710f07a305c34aaccd0f033ff954d90d957d7f966da1eeb107fbfd01416`; `MainWindow.xbf` SHA-256 `4fd24b99aae5a7cb1b2ee3c62af4715e0b6aa17eabbdc2826d4cfd6f7f1a295a`.
+
+### 56.4 Not verified
+
+- GUI acceptance, accessibility, Phase 2/3/4A, turn, workflow and walkthrough harnesses were not run for this build. `verify_turn_native.py` and `verify_e2e_workflow_native.py` still assert the pre-change Start wording/IDLE rows and must be updated before they can pass.
+- MSI not rebuilt; no install lifecycle.
+- No live three-CLI turn or research; no per-profile containment certification (I3).
+- Per-hunk review of all 7.9k added lines was not performed; each agent reported its owned files and the parent checked the ownership map and the test outcomes.

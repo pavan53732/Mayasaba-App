@@ -259,6 +259,380 @@ namespace mayasaba::plansync
             }
             return false;
         }
+
+        // One source reference as it appears in canonical bytes: the kind and
+        // the identity are raw JSON string tokens, including their quotes. No
+        // token is ever decoded, so two identities compare equal only when
+        // their canonical spelling is byte-identical and no Unicode
+        // normalization can occur between recording and checking them.
+        struct ContextSourceIdentity
+        {
+            std::string kind;
+            std::string id;
+        };
+
+        bool operator==(ContextSourceIdentity const& a, ContextSourceIdentity const& b)
+        {
+            return a.kind == b.kind && a.id == b.id;
+        }
+
+        bool operator<(ContextSourceIdentity const& a, ContextSourceIdentity const& b)
+        {
+            return a.kind != b.kind ? a.kind < b.kind : a.id < b.id;
+        }
+
+        // Reads one JSON string token without decoding it. Escapes are checked
+        // so a malformed token is refused rather than captured past its end.
+        bool ReadRawJsonString(std::string_view text, std::size_t& pos, std::string& rawOut)
+        {
+            if (pos >= text.size() || text[pos] != '"') return false;
+            std::size_t const start = pos;
+            ++pos;
+            while (pos < text.size())
+            {
+                char const ch = text[pos];
+                if (ch == '"')
+                {
+                    ++pos;
+                    rawOut.assign(text.data() + start, pos - start);
+                    return true;
+                }
+                if (static_cast<unsigned char>(ch) < 0x20) return false;
+                if (ch != '\\')
+                {
+                    ++pos;
+                    continue;
+                }
+                ++pos;
+                if (pos >= text.size()) return false;
+                char const esc = text[pos];
+                if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+                    esc == 'f' || esc == 'n' || esc == 'r' || esc == 't')
+                {
+                    ++pos;
+                    continue;
+                }
+                if (esc != 'u' || pos + 4 >= text.size()) return false;
+                for (std::size_t i = 1; i <= 4; ++i)
+                {
+                    char const hex = text[pos + i];
+                    bool const isHex = (hex >= '0' && hex <= '9') ||
+                        (hex >= 'a' && hex <= 'f') || (hex >= 'A' && hex <= 'F');
+                    if (!isHex) return false;
+                }
+                pos += 5;
+            }
+            return false;
+        }
+
+        void SkipJsonWhitespace(std::string_view text, std::size_t& pos)
+        {
+            while (pos < text.size() &&
+                   (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' ||
+                    text[pos] == '\r'))
+                ++pos;
+        }
+
+        bool ReadRawJsonStringArray(
+            std::string_view text, std::size_t& pos, std::vector<std::string>& out)
+        {
+            if (pos >= text.size() || text[pos] != '[') return false;
+            ++pos;
+            SkipJsonWhitespace(text, pos);
+            if (pos < text.size() && text[pos] == ']')
+            {
+                ++pos;
+                return true;
+            }
+            while (true)
+            {
+                std::string token;
+                if (!ReadRawJsonString(text, pos, token)) return false;
+                out.push_back(std::move(token));
+                SkipJsonWhitespace(text, pos);
+                if (pos >= text.size()) return false;
+                if (text[pos] == ',')
+                {
+                    ++pos;
+                    SkipJsonWhitespace(text, pos);
+                    continue;
+                }
+                if (text[pos] == ']')
+                {
+                    ++pos;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        bool IsKnownSourceKind(std::string const& rawKind)
+        {
+            return rawKind == JsonQuote("graph") || rawKind == JsonQuote("requirement") ||
+                rawKind == JsonQuote("decision") || rawKind == JsonQuote("task-contract");
+        }
+
+        // The source manifest is a JSON array of flat {"id": string, "kind":
+        // string} objects. This is a schema-bounded reader for exactly that
+        // shape, not a general JSON parser: an unknown or repeated member, a
+        // non-string value or trailing bytes is refused.
+        bool ParseCanonicalSourceManifest(
+            std::string const& canonical, std::vector<ContextSourceIdentity>& out)
+        {
+            std::string_view const text{ canonical };
+            std::size_t pos = 0;
+            SkipJsonWhitespace(text, pos);
+            if (pos >= text.size() || text[pos] != '[') return false;
+            ++pos;
+            SkipJsonWhitespace(text, pos);
+            if (pos < text.size() && text[pos] == ']')
+            {
+                ++pos;
+                SkipJsonWhitespace(text, pos);
+                return pos == text.size();
+            }
+            while (true)
+            {
+                SkipJsonWhitespace(text, pos);
+                if (pos >= text.size() || text[pos] != '{') return false;
+                ++pos;
+                ContextSourceIdentity source;
+                bool haveId = false;
+                bool haveKind = false;
+                while (true)
+                {
+                    SkipJsonWhitespace(text, pos);
+                    std::string key;
+                    if (!ReadRawJsonString(text, pos, key)) return false;
+                    SkipJsonWhitespace(text, pos);
+                    if (pos >= text.size() || text[pos] != ':') return false;
+                    ++pos;
+                    SkipJsonWhitespace(text, pos);
+                    std::string value;
+                    if (!ReadRawJsonString(text, pos, value)) return false;
+                    if (key == JsonQuote("id") && !haveId)
+                    {
+                        source.id = std::move(value);
+                        haveId = true;
+                    }
+                    else if (key == JsonQuote("kind") && !haveKind)
+                    {
+                        source.kind = std::move(value);
+                        haveKind = true;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                    SkipJsonWhitespace(text, pos);
+                    if (pos >= text.size()) return false;
+                    if (text[pos] == ',')
+                    {
+                        ++pos;
+                        continue;
+                    }
+                    if (text[pos] == '}')
+                    {
+                        ++pos;
+                        break;
+                    }
+                    return false;
+                }
+                if (!haveId || !haveKind) return false;
+                out.push_back(std::move(source));
+                SkipJsonWhitespace(text, pos);
+                if (pos >= text.size()) return false;
+                if (text[pos] == ',')
+                {
+                    ++pos;
+                    continue;
+                }
+                if (text[pos] == ']')
+                {
+                    ++pos;
+                    SkipJsonWhitespace(text, pos);
+                    return pos == text.size();
+                }
+                return false;
+            }
+        }
+
+        struct ContextPayloadReferences
+        {
+            std::string projectId;
+            std::string approvedEpoch;
+            std::string graphRevision;
+            std::vector<ContextSourceIdentity> sources;
+        };
+
+        bool ReadOnceString(
+            std::string_view text, std::size_t& pos, bool& seen, std::string& target)
+        {
+            if (seen) return false;
+            if (!ReadRawJsonString(text, pos, target)) return false;
+            seen = true;
+            return true;
+        }
+
+        bool ReadOnceStringArray(
+            std::string_view text, std::size_t& pos, bool& seen, std::vector<std::string>& target)
+        {
+            if (seen) return false;
+            if (!ReadRawJsonStringArray(text, pos, target)) return false;
+            seen = true;
+            return true;
+        }
+
+        // The controller's one snapshot serialization, read back field by field.
+        // It is schema-bounded on purpose: every member is one of the nine the
+        // serializer emits, exactly once, and any other shape is refused rather
+        // than guessed at. Recovering the reference identities from these
+        // digest-verified bytes is what lets a reloaded storage row be checked
+        // against its manifest without storing a second copy of the identities.
+        bool ParseCanonicalSnapshotPayload(
+            std::string const& canonical, ContextPayloadReferences& out)
+        {
+            std::string_view const text{ canonical };
+            std::size_t pos = 0;
+            SkipJsonWhitespace(text, pos);
+            if (pos >= text.size() || text[pos] != '{') return false;
+            ++pos;
+
+            bool haveSnapshotId = false;
+            bool haveProjectId = false;
+            bool haveRequestId = false;
+            bool haveApprovedEpoch = false;
+            bool haveGraphRevision = false;
+            bool haveGraphDigest = false;
+            bool haveRequirementIds = false;
+            bool haveDecisionIds = false;
+            bool haveTaskContracts = false;
+            std::string ignored;
+            std::string graphDigest;
+            std::vector<std::string> requirementIds;
+            std::vector<std::string> decisionIds;
+            std::vector<std::string> taskContractDigests;
+
+            while (true)
+            {
+                SkipJsonWhitespace(text, pos);
+                std::string key;
+                if (!ReadRawJsonString(text, pos, key)) return false;
+                SkipJsonWhitespace(text, pos);
+                if (pos >= text.size() || text[pos] != ':') return false;
+                ++pos;
+                SkipJsonWhitespace(text, pos);
+
+                bool memberOk = false;
+                if (key == JsonQuote("snapshot_id"))
+                    memberOk = ReadOnceString(text, pos, haveSnapshotId, ignored);
+                else if (key == JsonQuote("project_id"))
+                    memberOk = ReadOnceString(text, pos, haveProjectId, out.projectId);
+                else if (key == JsonQuote("request_id"))
+                    memberOk = ReadOnceString(text, pos, haveRequestId, ignored);
+                else if (key == JsonQuote("approved_epoch"))
+                    memberOk = ReadOnceString(text, pos, haveApprovedEpoch, out.approvedEpoch);
+                else if (key == JsonQuote("graph_revision"))
+                    memberOk = ReadOnceString(text, pos, haveGraphRevision, out.graphRevision);
+                else if (key == JsonQuote("graph_digest"))
+                    memberOk = ReadOnceString(text, pos, haveGraphDigest, graphDigest);
+                else if (key == JsonQuote("requirement_ids"))
+                    memberOk = ReadOnceStringArray(
+                        text, pos, haveRequirementIds, requirementIds);
+                else if (key == JsonQuote("decision_ids"))
+                    memberOk = ReadOnceStringArray(text, pos, haveDecisionIds, decisionIds);
+                else if (key == JsonQuote("task_contract_digests"))
+                    memberOk = ReadOnceStringArray(
+                        text, pos, haveTaskContracts, taskContractDigests);
+                if (!memberOk) return false;
+
+                SkipJsonWhitespace(text, pos);
+                if (pos >= text.size()) return false;
+                if (text[pos] == ',')
+                {
+                    ++pos;
+                    continue;
+                }
+                if (text[pos] == '}')
+                {
+                    ++pos;
+                    break;
+                }
+                return false;
+            }
+            SkipJsonWhitespace(text, pos);
+            if (pos != text.size()) return false;
+            if (!haveSnapshotId || !haveProjectId || !haveRequestId || !haveApprovedEpoch ||
+                !haveGraphRevision || !haveGraphDigest || !haveRequirementIds ||
+                !haveDecisionIds || !haveTaskContracts)
+            {
+                return false;
+            }
+
+            out.sources.push_back({ JsonQuote("graph"), std::move(graphDigest) });
+            for (auto& id : requirementIds)
+                out.sources.push_back({ JsonQuote("requirement"), std::move(id) });
+            for (auto& id : decisionIds)
+                out.sources.push_back({ JsonQuote("decision"), std::move(id) });
+            for (auto& id : taskContractDigests)
+                out.sources.push_back({ JsonQuote("task-contract"), std::move(id) });
+            return true;
+        }
+
+        std::vector<ContextSourceIdentity> SourcesFromSnapshotFields(
+            PlanContextSnapshot const& snapshot)
+        {
+            std::vector<ContextSourceIdentity> sources;
+            if (!snapshot.graphDigest.empty())
+                sources.push_back({ JsonQuote("graph"), JsonQuote(snapshot.graphDigest) });
+            for (auto const& id : snapshot.requirementIds)
+                if (!id.empty()) sources.push_back({ JsonQuote("requirement"), JsonQuote(id) });
+            for (auto const& id : snapshot.decisionIds)
+                if (!id.empty()) sources.push_back({ JsonQuote("decision"), JsonQuote(id) });
+            for (auto const& digest : snapshot.taskContractDigests)
+                if (!digest.empty())
+                    sources.push_back({ JsonQuote("task-contract"), JsonQuote(digest) });
+            return sources;
+        }
+
+        std::vector<ContextSourceIdentity> SortedUniqueSources(
+            std::vector<ContextSourceIdentity> values)
+        {
+            std::sort(values.begin(), values.end());
+            values.erase(std::unique(values.begin(), values.end()), values.end());
+            return values;
+        }
+
+        // The manifest describes a set of sources, so array order is not
+        // identity: a reordered but equivalent manifest is equivalent.
+        bool SameSourceSet(
+            std::vector<ContextSourceIdentity> const& a,
+            std::vector<ContextSourceIdentity> const& b)
+        {
+            return SortedUniqueSources(a) == SortedUniqueSources(b);
+        }
+
+        bool HasDuplicateSourceIdentity(std::vector<ContextSourceIdentity> const& sources)
+        {
+            return SortedUniqueSources(sources).size() != sources.size();
+        }
+
+        bool HasEmptySourceIdentity(std::vector<ContextSourceIdentity> const& sources)
+        {
+            return std::any_of(sources.begin(), sources.end(),
+                [](ContextSourceIdentity const& source) { return source.id == JsonQuote(""); });
+        }
+
+        std::size_t CountSourceKind(
+            std::vector<ContextSourceIdentity> const& sources, char const* kind)
+        {
+            std::string const rawKind = JsonQuote(kind);
+            return static_cast<std::size_t>(std::count_if(
+                sources.begin(), sources.end(),
+                [&rawKind](ContextSourceIdentity const& source) {
+                    return source.kind == rawKind;
+                }));
+        }
     }
 
     SnapshotCoverage EvaluateSnapshotCoverage(PlanContextSnapshot const& snapshot)
@@ -283,37 +657,73 @@ namespace mayasaba::plansync
             out.reasonEn = "Dependencies were omitted from this context.";
             return out;
         }
+        // No sources at all is no evidence, not weak evidence: UNKNOWN. An
+        // absent or unreadable manifest and an empty one are the same fact.
         if (manifest == "[]")
         {
             out.reasonEn = "The source manifest records no sources; absence is not complete coverage.";
             return out;
         }
 
-        // The reference identities are carried only while the record is fresh: the
-        // SQLite projection stores the digest payload, the manifest and the label,
-        // but not the individual reference fields. When they are present, compare
-        // the manifest against them exactly - a manifest that lists fewer or
-        // different sources than the snapshot uses is not complete coverage,
-        // however well-formed it is. When they are absent, only the evidence that
-        // was persisted can be validated, and that limit is stated rather than
-        // papered over.
-        bool const carriesReferences = !snapshot.graphDigest.empty() ||
-            !snapshot.requirementIds.empty() || !snapshot.decisionIds.empty() ||
-            !snapshot.taskContractDigests.empty();
-        if (carriesReferences)
+        // Shape is validated independently of whether the row carries its
+        // reference fields. A manifest that canonicalizes is not a manifest:
+        // 'null', '{}', '[1]' and objects without an id are all valid JSON and
+        // none of them is a source list.
+        std::vector<ContextSourceIdentity> manifestSources;
+        if (!ParseCanonicalSourceManifest(manifest, manifestSources))
         {
-            std::string expected;
-            if (!CanonicalJsonOrFalse(SerializePlanSourceManifest(snapshot), expected))
-            {
-                out.reasonEn = "The expected source manifest could not be derived; coverage is unknown.";
-                return out;
-            }
-            if (manifest != expected)
+            out.label = "PARTIAL";
+            out.reasonEn = "The source manifest is not a list of {id, kind} source identities.";
+            return out;
+        }
+        for (auto const& source : manifestSources)
+        {
+            if (!IsKnownSourceKind(source.kind))
             {
                 out.label = "PARTIAL";
-                out.reasonEn = "The source manifest does not match the sources this snapshot references.";
+                out.reasonEn = "The source manifest names an unknown source kind.";
                 return out;
             }
+        }
+        if (HasEmptySourceIdentity(manifestSources))
+        {
+            out.label = "PARTIAL";
+            out.reasonEn = "The source manifest carries an empty source identity.";
+            return out;
+        }
+        if (HasDuplicateSourceIdentity(manifestSources))
+        {
+            out.label = "PARTIAL";
+            out.reasonEn = "The source manifest carries a duplicate source identity.";
+            return out;
+        }
+        if (CountSourceKind(manifestSources, "graph") == 0)
+        {
+            out.label = "PARTIAL";
+            out.reasonEn = "The source manifest names no graph.";
+            return out;
+        }
+        if (CountSourceKind(manifestSources, "task-contract") == 0)
+        {
+            out.label = "PARTIAL";
+            out.reasonEn = "The source manifest names no task contract.";
+            return out;
+        }
+
+        // The reference identities are the check the manifest exists for. They
+        // come from the record's own fields when it carries them, and otherwise
+        // from the digest-verified canonical payload: a storage projection does
+        // not repeat them as columns, so refusing to recover them would leave
+        // every reloaded row unable to prove anything about its manifest. A
+        // manifest that cannot be tied to this snapshot is UNKNOWN, never
+        // complete.
+        bool const carriesFields = !snapshot.graphDigest.empty() ||
+            !snapshot.requirementIds.empty() || !snapshot.decisionIds.empty() ||
+            !snapshot.taskContractDigests.empty();
+
+        std::vector<ContextSourceIdentity> fieldSources;
+        if (carriesFields)
+        {
             if (HasEmptyOrDuplicateIdentity(snapshot.requirementIds) ||
                 HasEmptyOrDuplicateIdentity(snapshot.decisionIds) ||
                 HasEmptyOrDuplicateIdentity(snapshot.taskContractDigests))
@@ -322,22 +732,85 @@ namespace mayasaba::plansync
                 out.reasonEn = "The snapshot carries an empty or duplicate source identity.";
                 return out;
             }
-            if (snapshot.graphDigest.empty())
+            fieldSources = SourcesFromSnapshotFields(snapshot);
+        }
+
+        bool havePayload = false;
+        std::vector<ContextSourceIdentity> payloadSources;
+        if (!snapshot.canonicalPayload.empty())
+        {
+            auto const payloadDigest = ComputeJcsSha256(snapshot.canonicalPayload);
+            if (!payloadDigest || snapshot.contextDigest.empty() ||
+                *payloadDigest != snapshot.contextDigest)
             {
-                out.label = "PARTIAL";
-                out.reasonEn = "The snapshot names no graph digest.";
+                out.reasonEn =
+                    "The stored context payload does not match this snapshot's digest; coverage is unknown.";
                 return out;
             }
-            if (snapshot.taskContractDigests.empty())
+            ContextPayloadReferences payload;
+            if (!ParseCanonicalSnapshotPayload(snapshot.canonicalPayload, payload))
             {
-                out.label = "PARTIAL";
-                out.reasonEn = "The snapshot references no task contracts.";
+                out.reasonEn =
+                    "The stored context payload is not the controller's snapshot serialization; coverage is unknown.";
                 return out;
             }
+            if (payload.projectId != JsonQuote(snapshot.projectId) ||
+                payload.approvedEpoch != JsonQuote(std::to_string(snapshot.approvedEpoch)) ||
+                payload.graphRevision != JsonQuote(std::to_string(snapshot.graphRevision)))
+            {
+                out.reasonEn =
+                    "The stored context payload does not preserve this snapshot's project, epoch or graph identity; coverage is unknown.";
+                return out;
+            }
+            payloadSources = std::move(payload.sources);
+            havePayload = true;
+        }
+
+        std::vector<ContextSourceIdentity> expected;
+        if (carriesFields)
+        {
+            if (!havePayload)
+            {
+                // Without the payload the fields themselves must still be the
+                // ones the digest commits to.
+                auto const recomputed = ContextSynchronizer::ComputeSnapshotDigest(snapshot);
+                if (!recomputed || snapshot.contextDigest.empty() ||
+                    *recomputed != snapshot.contextDigest)
+                {
+                    out.reasonEn =
+                        "The carried references cannot be verified against the snapshot digest; coverage is unknown.";
+                    return out;
+                }
+            }
+            else if (!SameSourceSet(fieldSources, payloadSources))
+            {
+                out.label = "PARTIAL";
+                out.reasonEn = "The carried references disagree with the stored context payload.";
+                return out;
+            }
+            expected = std::move(fieldSources);
+        }
+        else if (havePayload)
+        {
+            expected = std::move(payloadSources);
+        }
+        else
+        {
+            out.reasonEn =
+                "The snapshot carries no reference identities and no verifiable payload; coverage is unknown.";
+            return out;
+        }
+
+        if (!SameSourceSet(manifestSources, expected))
+        {
+            out.label = "PARTIAL";
+            out.reasonEn = "The source manifest does not match the sources this snapshot references.";
+            return out;
         }
 
         out.label = "COMPLETE";
-        out.reasonEn = "The source manifest is well-formed and non-empty with no omitted dependency.";
+        out.reasonEn =
+            "The source manifest is well-formed, non-empty, matches the snapshot's sources and records no omitted dependency.";
         return out;
     }
 
@@ -392,6 +865,12 @@ namespace mayasaba::plansync
             if (auto existing = store_.LoadContextSnapshotByDigest(
                     snapshot.projectId, snapshot.approvedEpoch, snapshot.contextDigest))
             {
+                // Deliberate: coverage is stored state of an immutable record,
+                // so a second registration that would change it is an explicit
+                // conflict rather than a silent merge. Choosing either claim
+                // would be an authorization nobody granted; the caller must
+                // reconcile instead. (Coverage is a claim, not part of the
+                // digest identity, but the record it labels is immutable.)
                 if (existing->coverageResult != snapshot.coverageResult ||
                     existing->purpose != snapshot.purpose)
                 {
@@ -578,6 +1057,16 @@ namespace mayasaba::plansync
                     query.reasonEn =
                         "The context snapshot could not be reloaded to validate its coverage.";
                 }
+                else if (snapshot->snapshotId != query.snapshotId ||
+                         snapshot->projectId != projectId ||
+                         snapshot->approvedEpoch != approvedEpoch ||
+                         snapshot->contextDigest != contextDigest)
+                {
+                    // Coverage of a different row says nothing about this barrier.
+                    query.completeCoverage = false;
+                    query.reasonEn =
+                        "The reloaded context snapshot does not match the barrier identity.";
+                }
                 else
                 {
                     auto const derived = EvaluateSnapshotCoverage(*snapshot);
@@ -610,16 +1099,12 @@ namespace mayasaba::plansync
         std::string const& projectId, std::uint64_t approvedEpoch,
         std::string const& contextDigest) const
     {
-        auto const query = EvaluateBarrier(projectId, approvedEpoch, contextDigest);
-        if (!query.queried || !query.allApplied) return false;
-        try
-        {
-            return store_.AllThreeContextApplied(projectId, approvedEpoch, contextDigest);
-        }
-        catch (std::exception const&)
-        {
-            return false;
-        }
+        // EvaluateBarrier already re-derives coverage and consults the store's
+        // projection. Re-querying the store here would ask a projection that
+        // reads the stored label a second time, after the validated answer had
+        // been established, and could only re-introduce the trust the check
+        // removed.
+        return EvaluateBarrier(projectId, approvedEpoch, contextDigest).allApplied;
     }
 
     ContextInvalidationResult ContextSynchronizer::InvalidateForEpochOrPlanChange(

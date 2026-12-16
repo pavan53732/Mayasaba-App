@@ -4,6 +4,9 @@
 //
 // Invariants enforced:
 // - Explicit Start is scoped per project and per application run.
+// - Admission is not a launch: an admitted session is STARTING until a turn
+//   actually launches its CLI and observes the native handshake, and only then
+//   IDLE. No session is reported running without that observation.
 // - Explicit Stop cancels active ExecutionKernel process trees and sets stop_hold.
 // - Three independent responses are collected in isolation before disclosure.
 // - Writer rotates deterministically as (project-local turn ordinal % 3):
@@ -122,8 +125,11 @@ namespace mayasaba::orchestrator
         std::size_t ReconcileOnLaunch();
 
         // Explicit Start for a project: validates project open, verified CLI pins,
-        // confinement & adapter admission, and creates IDLE project-scoped sessions.
-        // Never reopens a closed project and never starts another project.
+        // confinement & adapter admission, and records the admitted project-scoped
+        // sessions as C08 `STARTING` (launch intent committed, no launch observed).
+        // `IDLE` is recorded only later, when a turn actually launches a CLI and
+        // observes its native handshake. Never reopens a closed project and never
+        // starts another project.
         StartOutcome ExplicitStart(
             std::string const& projectId,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);
@@ -141,8 +147,10 @@ namespace mayasaba::orchestrator
 
         // Revalidates an already-started project's sessions (open project, zero
         // stop_hold, current epoch, matching pin SHA & path, and ChatReadOnly profile
-        // confinement) before reusing healthy sessions (e.g. on A -> B -> A return).
-        // Any unsafe/stale condition revokes Start permission for `projectId`.
+        // confinement) before reusing them (e.g. on A -> B -> A return). An admitted
+        // session whose launch was never observed stays `STARTING`: revalidation
+        // re-proves admission but never upgrades it to `IDLE`. Any unsafe/stale
+        // condition revokes Start permission for `projectId`.
         RevalidationOutcome RevalidateProjectSessions(
             std::string const& projectId,
             std::array<std::optional<gateway::Detection>, gateway::kCliCount> const& detections);

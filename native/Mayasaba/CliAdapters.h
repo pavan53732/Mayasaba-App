@@ -8,6 +8,7 @@
 
 #include "AgentGateway.h"
 #include "ExecutionKernel.h"
+#include "PolicyEngine.h"
 
 #include <chrono>
 #include <functional>
@@ -68,6 +69,11 @@ namespace mayasaba::adapters
         std::uint32_t effectiveIntegrityRid{ 0 };
         bool isRestrictedToken{ false };
         bool isAppContainer{ false };
+        // Recorded observation of the confinement the kernel actually applied.
+        // Present only after the kernel verified the launched child's token
+        // before resuming it; absent means the invocation has no proof and must
+        // not be reported as confined. It is not proof of effectiveness (I3).
+        std::optional<policy::ConfinementProof> confinementProof;
     };
 
     struct SessionAdmissionCheck
@@ -75,12 +81,19 @@ namespace mayasaba::adapters
         bool admitted{ false };
         std::string observedCapabilities;
         std::string reasonEn;
+        // Never populated by admission: admission runs before any process exists,
+        // so it can validate the requested mechanism but cannot observe it. It is
+        // present so "admission does not claim proof" is checkable rather than prose.
+        std::optional<policy::ConfinementProof> confinementProof;
     };
 
     // Validates project root, execution directory containment (rejecting
     // FILE_ATTRIBUTE_REPARSE_POINT inside the execution target), pinned SHA-256
-    // identity, operation profile validity, OS confinement boundary proof, and
-    // strict absence of forbidden bypass/model/provider flags.
+    // identity, the requested confinement mechanism's admissibility, operation
+    // profile validity, and strict absence of forbidden bypass/model/provider
+    // flags. It cannot prove confinement: no process exists yet, so the applied
+    // mode is observed by the kernel at launch and returned as
+    // InvocationOutcome::confinementProof. It is never proof of effectiveness (I3).
     SessionAdmissionCheck VerifySessionAdmissionAndConfinement(
         gateway::Cli cli,
         std::wstring const& executablePath,

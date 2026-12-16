@@ -313,7 +313,19 @@ namespace mayasaba::policy
         return normCandidate.rfind(normRoot, 0) == 0 && normCandidate[normRoot.size()] == L'\\';
     }
 
-    PolicyDecision PolicyEngine::ValidateConfinementPolicy(
+    char const* ConfinementObservationName(ConfinementObservation observation) noexcept
+    {
+        switch (observation)
+        {
+        case ConfinementObservation::Unobserved: return "UNOBSERVED";
+        case ConfinementObservation::RequestedOnly: return "REQUESTED_ONLY";
+        case ConfinementObservation::KernelTokenTelemetry: return "KERNEL_TOKEN_TELEMETRY";
+        case ConfinementObservation::ControllerStagingJournal: return "CONTROLLER_STAGING_JOURNAL";
+        }
+        return "UNOBSERVED";
+    }
+
+    PolicyDecision PolicyEngine::ValidateConfinementRequest(
         OperationProfile const& profile,
         ActorKind actor,
         MaterialAction action)
@@ -323,7 +335,7 @@ namespace mayasaba::policy
             return Deny(ErrorCode::PolicyDenied, RetryKind::AfterReconciliation,
                 "PROFILE_ID_EMPTY", "OperationProfile identity is empty; failing closed.");
         }
-        if (profile.confinementMode == ConfinementMode::Unproven || !profile.confinementProven)
+        if (profile.confinementMode == ConfinementMode::Unproven)
         {
             return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
                 "CONFINEMENT_UNPROVEN", "Execution confinement profile is unproven; admission denied fail-closed.");
@@ -352,6 +364,104 @@ namespace mayasaba::policy
             return Deny(ErrorCode::PolicyDenied, RetryKind::Never,
                 "ACTION_NOT_IN_PROFILE", "Requested material action is not permitted by the bound OperationProfile.");
         }
+        return AllowDecision();
+    }
+
+    PolicyDecision PolicyEngine::ValidateConfinementPolicy(
+        OperationProfile const& profile,
+        ActorKind actor,
+        MaterialAction action,
+        std::string const& expectedProjectId)
+    {
+        PolicyDecision const requestDecision = ValidateConfinementRequest(profile, actor, action);
+        if (!requestDecision.allowed)
+        {
+            return requestDecision;
+        }
+
+        // A requested mode is not a proof. Everything below refuses unless a
+        // recorded observation establishes exactly the declared mode.
+        if (!profile.confinementProof.has_value())
+        {
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_UNPROVEN",
+                "No recorded confinement proof is attached to the OperationProfile; failing closed.");
+        }
+        ConfinementProof const& proof = *profile.confinementProof;
+        if (proof.mode == ConfinementMode::Unproven)
+        {
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_UNPROVEN", "The attached confinement proof establishes no mode; failing closed.");
+        }
+        if (proof.mode != profile.confinementMode)
+        {
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_PROOF_MISMATCH",
+                "The recorded confinement proof does not match the mode the profile declares; failing closed.");
+        }
+        if (proof.evidenceId.empty())
+        {
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_EVIDENCE_MISSING",
+                "The confinement observation names no durable evidence record; failing closed.");
+        }
+        if (!expectedProjectId.empty() && proof.projectId != expectedProjectId)
+        {
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_PROJECT_MISMATCH",
+                "The confinement proof was observed for a different project; cross-project reuse is refused.");
+        }
+
+        switch (proof.observation)
+        {
+        case ConfinementObservation::Unobserved:
+        case ConfinementObservation::RequestedOnly:
+            return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                "CONFINEMENT_UNPROVEN",
+                std::string("The confinement proof is ") + ConfinementObservationName(proof.observation) +
+                    ": requesting a mode establishes nothing; failing closed.");
+
+        case ConfinementObservation::KernelTokenTelemetry:
+            if (proof.mode == ConfinementMode::AppContainer)
+            {
+                if (!proof.isAppContainer)
+                {
+                    return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                        "CONFINEMENT_TOKEN_MISMATCH",
+                        "The observed process token is not an AppContainer; the declared mode is not what was applied.");
+                }
+            }
+            else if (proof.mode == ConfinementMode::RestrictedLowIntegrity)
+            {
+                if (!proof.isRestrictedToken || proof.effectiveIntegrityRid != kLowMandatoryIntegrityRid)
+                {
+                    return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                        "CONFINEMENT_TOKEN_MISMATCH",
+                        "The observed process token is not Restricted at Low mandatory integrity; the declared mode is not what was applied.");
+                }
+            }
+            else
+            {
+                return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                    "CONFINEMENT_OBSERVATION_INSUFFICIENT",
+                    "Token telemetry cannot establish this confinement mode; failing closed.");
+            }
+            break;
+
+        case ConfinementObservation::ControllerStagingJournal:
+            // Staging plus a publication journal is integration control for the
+            // controller's own publication. It is never containment for an
+            // agent process, so it is accepted only for that exact operation.
+            if (actor != ActorKind::Controller || action != MaterialAction::PublishToRoot ||
+                proof.mode != ConfinementMode::JobObjectPlusStagingWithPathMediation)
+            {
+                return Deny(ErrorCode::ConfinementUnproven, RetryKind::AfterReconciliation,
+                    "CONFINEMENT_OBSERVATION_INSUFFICIENT",
+                    "Controller staging and its publication journal establish no agent-process containment; failing closed.");
+            }
+            break;
+        }
+
         return AllowDecision();
     }
 
@@ -436,7 +546,8 @@ namespace mayasaba::policy
         }
         OperationProfile const& profile = *state.operationProfile;
         {
-            PolicyDecision const confDecision = ValidateConfinementPolicy(profile, request.actor, request.action);
+            PolicyDecision const confDecision =
+                ValidateConfinementPolicy(profile, request.actor, request.action, state.projectId);
             if (!confDecision.allowed)
             {
                 return confDecision;

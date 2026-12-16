@@ -57,6 +57,8 @@ This is a working backlog, not an acceptance record. Evidence status is updated 
 - Automated versus explicit dead-letter replay.
 - Whether a research assignment is single-use.
 
+**Integration status (2026-12-16):** W3-W10 were implemented in the ten-agent integration pass and verified at the native suite level ([LOCAL-VALIDATION §56](../native/LOCAL-VALIDATION.md)). The app builds and every native suite passes. GUI acceptance, live three-CLI turns, MSI lifecycle and per-profile containment certification remain unverified, so no workstream is marked `DONE` beyond W1/W2.
+
 ## Audit findings (W1, read-only, 2026-12-16)
 
 Dependency-ordered source gaps from the contract/integration audit. Each is OPEN unless noted. Locations are `file:line` in the repository.

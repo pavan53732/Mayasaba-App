@@ -315,7 +315,26 @@ try
 
     auto startOut = orch.ExplicitStart(projectId, detections);
     Require(startOut.ok && orch.IsProjectStarted(projectId) && startOut.sessions.size() == 3,
-        "ExplicitStart must admit 3 IDLE project-scoped sessions");
+        "ExplicitStart must admit 3 project-scoped sessions");
+
+    // Admission is not a launch (C08 #2): no CLI process was started by Start,
+    // so every session must be recorded STARTING, never IDLE.
+    Require(gateway::IsSessionAdmittedNotLaunched("STARTING") &&
+            !gateway::IsSessionAdmittedNotLaunched("IDLE"),
+        "Only STARTING is the admitted-not-launched value");
+    {
+        auto const admitted = store.LoadAgentSessions(projectId);
+        Require(admitted.size() == 3, "Start must record exactly three durable session rows");
+        for (auto const& s : admitted)
+        {
+            Require(s.state == "STARTING",
+                "Admission alone must record STARTING; IDLE requires an observed launch and handshake");
+            Require(!s.lastError.empty(),
+                "An admitted-not-launched session must carry its English reason");
+        }
+        Require(startOut.summaryEn.find("IDLE") == std::string::npos,
+            "The Start summary must not report IDLE sessions that were never launched");
+    }
 
     // Turn 0 (Writer: hermes)
     auto t0 = orch.ExecuteTurn(projectId, c0, detections);
@@ -329,6 +348,19 @@ try
     Require(t0.completed && t0.reply.has_value(), "Turn 0 must finalize");
     Require(t0.turn.turnOrdinal == 0 && t0.turn.writerCli == "hermes" && t0.reply->writerCli == "hermes",
         "Turn 0 rotating writer must be hermes");
+
+    // The first turn actually launched each CLI through the Local Execution
+    // Kernel and observed its native reply, which is the handshake that may
+    // record IDLE. Before it, every session was STARTING.
+    {
+        auto const launched = store.LoadAgentSessions(projectId);
+        Require(launched.size() == 3, "Three durable session rows after the first turn");
+        for (auto const& s : launched)
+        {
+            Require(s.state == "IDLE",
+                "A completed native invocation must record the observed IDLE handshake");
+        }
+    }
 
     // Verify zero cross-disclosure on Turn 0's first 3 lines of trace log
     {
@@ -589,6 +621,82 @@ try
     Require(c6Done.completed, "Turn completes cleanly after fresh Start");
 
     std::cout << "  T-6 Immediate Stop cancellation (" << stopElapsedMs << "ms) & restart recovery ... PASS\n";
+
+    // ------------------------------------------------------------------
+    // T-9: Project-scoped Start permission across A -> B -> A
+    // ------------------------------------------------------------------
+    {
+        fs::path const dirA = root / L"switch_a";
+        fs::path const dirB = root / L"switch_b";
+        fs::create_directories(dirA);
+        fs::create_directories(dirB);
+        std::string const projA = store.BindProject(
+            "00000000-0000-4000-8000-000000000201", "switch_a", Utf8(dirA.wstring()));
+        std::string const projB = store.BindProject(
+            "00000000-0000-4000-8000-000000000202", "switch_b", Utf8(dirB.wstring()));
+        Require(!projA.empty() && !projB.empty() && projA != projB, "Two distinct projects must bind");
+
+        auto const startA = orchRestarted.ExplicitStart(projA, detections);
+        Require(startA.ok && orchRestarted.IsProjectStarted(projA), "Start(A) must admit A's sessions");
+
+        // B inherits nothing from A: a turn in B waits for B's own Start even
+        // though another project in the same application run is started.
+        Contribution cB0 = PersistUserMessage(store, projB,
+            "00000000-0000-4000-8000-000000000211", "B before its own Start.");
+        auto const bBefore = orchRestarted.ExecuteTurn(projB, cB0, detections);
+        Require(!bBefore.completed && bBefore.waitingForStart,
+            "B must not inherit A's Start permission");
+
+        auto const startB = orchRestarted.ExplicitStart(projB, detections);
+        Require(startB.ok && orchRestarted.IsProjectStarted(projB), "Start(B) must admit B's sessions");
+        Require(orchRestarted.IsProjectStarted(projA), "Starting B must not revoke A's permission");
+
+        auto const sessionsA = store.LoadAgentSessions(projA);
+        auto const sessionsB = store.LoadAgentSessions(projB);
+        Require(sessionsA.size() == 3 && sessionsB.size() == 3,
+            "Each project owns exactly its three sessions");
+        for (auto const& a : sessionsA)
+        {
+            for (auto const& b : sessionsB)
+            {
+                Require(a.sessionId != b.sessionId, "Projects must never share session identity");
+            }
+        }
+
+        // Returning to A reuses only after revalidation, and revalidation
+        // never upgrades an unlaunched session to IDLE.
+        auto const revalA = orchRestarted.RevalidateProjectSessions(projA, detections);
+        Require(revalA.valid, "A's admitted sessions must revalidate on return");
+        Require(revalA.sessions.size() == 3, "Revalidation must return A's three sessions");
+        for (auto const& s : revalA.sessions)
+        {
+            Require(gateway::IsSessionAdmittedNotLaunched(s.state),
+                "Revalidation must not upgrade an unlaunched session to IDLE");
+        }
+
+        // Explicit Stop revokes only the named project.
+        auto const stopA = orchRestarted.ExplicitStop(projA);
+        Require(stopA.ok && !orchRestarted.IsProjectStarted(projA), "Stop(A) must revoke A's permission");
+        Require(orchRestarted.IsProjectStarted(projB), "Stop(A) must not revoke B's permission");
+        auto const staleA = orchRestarted.RevalidateProjectSessions(projA, detections);
+        Require(!staleA.valid, "A must require a fresh Start after Stop");
+
+        auto const restartA = orchRestarted.ExplicitStart(projA, detections);
+        Require(restartA.ok && orchRestarted.IsProjectStarted(projA),
+            "A fresh Start(A) must be admitted after Stop and reconciliation");
+
+        // A refused Start records no launched session: the admitted CLIs stay
+        // STARTING, the refused one is FAILED, and none is IDLE.
+        auto refusedDets = detections;
+        refusedDets[static_cast<std::size_t>(gateway::Cli::ClaudeCode)].reset();
+        auto const refused = orchRestarted.ExplicitStart(projA, refusedDets);
+        Require(!refused.ok, "Start must refuse when one CLI detection is unavailable");
+        for (auto const& s : refused.sessions)
+        {
+            Require(s.state != "IDLE", "A refused Start must not record any IDLE session");
+        }
+    }
+    std::cout << "  T-9 Project-scoped Start permission across A -> B -> A ... PASS\n";
 
     // ------------------------------------------------------------------
     // T-7: Live machine CLI readiness & authentic diagnostic observation

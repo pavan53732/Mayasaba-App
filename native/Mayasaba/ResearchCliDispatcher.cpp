@@ -41,23 +41,25 @@ namespace mayasaba::research
             return std::nullopt;
         }
 
-        // The CLI cannot research right now: nothing was launched.
-        ResearchDispatch Unavailable(std::string const& cliKey, std::string reason)
+        // The CLI cannot research right now: nothing was launched. The reason is
+        // returned without a CLI prefix; the engine records the per-CLI reason
+        // once, and prefixes it exactly once.
+        ResearchDispatch Unavailable(std::string reason)
         {
             ResearchDispatch dispatch;
             dispatch.ok = false;
             dispatch.unavailable = true;
-            dispatch.errorEn = cliKey + ": " + std::move(reason);
+            dispatch.errorEn = std::move(reason);
             return dispatch;
         }
 
         // The request is refused for a reason that is not CLI availability.
-        ResearchDispatch Refused(std::string const& cliKey, std::string reason)
+        ResearchDispatch Refused(std::string reason)
         {
             ResearchDispatch dispatch;
             dispatch.ok = false;
             dispatch.unavailable = false;
-            dispatch.errorEn = cliKey + ": " + std::move(reason);
+            dispatch.errorEn = std::move(reason);
             return dispatch;
         }
     }
@@ -68,20 +70,20 @@ namespace mayasaba::research
         {
             std::optional<gateway::Cli> const cli = CliForKey(cliKey);
             if (!cli)
-                return Refused(cliKey,
+                return Refused(
                     "This is not one of the three research CLIs (hermes, kilo-code, claude-code).");
 
             std::optional<gateway::Detection> const& detection =
                 targets.detections[static_cast<std::size_t>(*cli)];
             if (!detection)
-                return Unavailable(cliKey,
+                return Unavailable(
                     "No detection was supplied for this CLI, so its executable identity is unknown.");
 
             // A detection filed under the wrong CLI would launch one CLI's
             // executable for another CLI's key; refuse instead of trusting the
             // index alone.
             if (detection->cli != *cli)
-                return Refused(cliKey,
+                return Refused(
                     "The supplied detection describes a different CLI, so it cannot authorize this invocation.");
 
             if (detection->readiness != gateway::Readiness::Ready)
@@ -90,22 +92,34 @@ namespace mayasaba::research
                 std::string const reason = WideToUtf8(detection->reason);
                 std::string message = "The CLI is not ready for research (observed " + readiness + ")";
                 message += reason.empty() ? "." : ": " + reason;
-                return Unavailable(cliKey, std::move(message));
+                return Unavailable(std::move(message));
             }
 
-            if (!detection->pinned || detection->pinned->canonicalPath.empty())
-                return Unavailable(cliKey,
-                    "The CLI reports READY but records no pinned executable identity.");
+            // A READY CLI with no usable pinned identity cannot be admitted;
+            // both halves of that condition are classified the same way.
+            if (!detection->pinned || detection->pinned->canonicalPath.empty() ||
+                detection->pinned->sha256.empty())
+                return Unavailable(
+                    "The CLI reports READY but records no usable pinned executable identity (canonical path and SHA-256 are both required).");
 
             gateway::ExecutableIdentity const& identity = *detection->pinned;
-            if (identity.sha256.empty())
-                return Refused(cliKey,
-                    "The pinned installation has no recorded SHA-256 identity, so a headless turn cannot be admitted.");
+            // The pinned identity carries its own CLI. A detection whose pinned
+            // executable belongs to another CLI would launch that executable
+            // with this CLI's arguments.
+            if (identity.cli != *cli)
+                return Refused(
+                    "The pinned executable identity describes a different CLI, so it cannot authorize this invocation.");
 
             adapters::InvocationRequest request;
             request.cli = *cli;
             request.operationProfile = adapters::OperationProfile::ChatReadOnly;
             request.workspaceWriteAuthorized = false;
+            // Stated explicitly rather than inherited from a struct default:
+            // research reads the repository and may use the CLI's own configured
+            // read-only web tools, under the same OS confinement as every other
+            // admitted CLI operation.
+            request.confinementMode = kernel::ConfinementMode::RestrictedLowIntegrity;
+            request.allowNetwork = true;
             request.executablePath = identity.canonicalPath;
             request.expectedSha256 = identity.sha256;
             request.projectRoot = targets.projectRoot;
@@ -118,6 +132,11 @@ namespace mayasaba::research
 
             ResearchDispatch dispatch;
             dispatch.ok = outcome.ok;
+            // Carried even on failure: an explicit Stop and a wall-clock
+            // timeout are different terminal dispositions, and the durable
+            // MCF attempt record must not merge them into one.
+            dispatch.cancelled = outcome.cancelled;
+            dispatch.timedOut = outcome.timedOut;
             if (outcome.ok)
             {
                 dispatch.output = outcome.responseText;
@@ -127,9 +146,9 @@ namespace mayasaba::research
 
             dispatch.unavailable = false;
             if (!outcome.errorMessage.empty()) dispatch.errorEn = outcome.errorMessage;
-            else if (outcome.cancelled) dispatch.errorEn = cliKey + ": The invocation was cancelled.";
-            else if (outcome.timedOut) dispatch.errorEn = cliKey + ": The invocation exceeded its time budget.";
-            else dispatch.errorEn = cliKey + ": The invocation did not succeed (exit code " +
+            else if (outcome.cancelled) dispatch.errorEn = "The invocation was cancelled.";
+            else if (outcome.timedOut) dispatch.errorEn = "The invocation exceeded its time budget.";
+            else dispatch.errorEn = "The invocation did not succeed (exit code " +
                 std::to_string(outcome.exitCode) + ").";
             return dispatch;
         };

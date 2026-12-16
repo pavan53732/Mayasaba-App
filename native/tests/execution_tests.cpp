@@ -600,27 +600,87 @@ namespace
             ConfinementMode::RestrictedLowIntegrity, false);
         EXPECT(!admNetUnproven.admitted);
 
-        // 3. PolicyEngine refuses Unproven, confinementProven=false, and RestrictedLowIntegrity + NetworkPolicy::Denied.
+        // Admission validates the requested mechanism but never claims an
+        // observation: it runs before any process exists, so it must not
+        // return a confinement proof.
+        auto const admOk = mayasaba::adapters::VerifySessionAdmissionAndConfinement(
+            mayasaba::gateway::Cli::Hermes, Helper("helper_launcher.exe"), "",
+            box.canonicalRoot.wstring(), box.canonicalRoot.wstring(),
+            mayasaba::adapters::OperationProfile::ChatReadOnly,
+            ConfinementMode::RestrictedLowIntegrity, true);
+        EXPECT(admOk.admitted);
+        EXPECT(!admOk.confinementProof.has_value());
+
+        // 3. PolicyEngine refuses a requested-but-unobserved confinement. A mode
+        //    alone, a request-only observation, contradicting token telemetry,
+        //    a cross-project proof, and RestrictedLowIntegrity +
+        //    NetworkPolicy::Denied are each refused; only a matching recorded
+        //    observation is admitted.
         mayasaba::policy::OperationProfile pol;
         pol.profileId = "test-prof";
-        pol.confinementMode = mayasaba::policy::ConfinementMode::Unproven;
-        pol.confinementProven = true;
+        pol.confinementMode = mayasaba::policy::ConfinementMode::RestrictedLowIntegrity;
         pol.allowedActions = { mayasaba::policy::MaterialAction::ExecuteCommand };
+        pol.networkPolicy = mayasaba::policy::NetworkPolicy::ApprovedWebToolsOnly;
+
         auto d1 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
             pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
         EXPECT(!d1.allowed && d1.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+        EXPECT(d1.reasonCode == "CONFINEMENT_UNPROVEN");
 
-        pol.confinementMode = mayasaba::policy::ConfinementMode::RestrictedLowIntegrity;
-        pol.confinementProven = false;
+        mayasaba::policy::ConfinementProof requested;
+        requested.mode = mayasaba::policy::ConfinementMode::RestrictedLowIntegrity;
+        requested.observation = mayasaba::policy::ConfinementObservation::RequestedOnly;
+        requested.evidenceId = "request-only";
+        requested.projectId = "proj";
+        pol.confinementProof = requested;
         auto d2 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
             pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
         EXPECT(!d2.allowed && d2.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
 
-        pol.confinementProven = true;
-        pol.networkPolicy = mayasaba::policy::NetworkPolicy::Denied;
+        mayasaba::policy::ConfinementProof contradicting = requested;
+        contradicting.observation = mayasaba::policy::ConfinementObservation::KernelTokenTelemetry;
+        contradicting.isRestrictedToken = false; // claims Low IL without a restricted token
+        pol.confinementProof = contradicting;
         auto d3 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
             pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
         EXPECT(!d3.allowed && d3.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+
+        mayasaba::policy::ConfinementProof observed = contradicting;
+        observed.isRestrictedToken = true;
+        observed.effectiveIntegrityRid = mayasaba::policy::kLowMandatoryIntegrityRid;
+        pol.confinementProof = observed;
+        auto d4 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand, "proj");
+        EXPECT(d4.allowed);
+
+        // The same observation cannot be reused by another project.
+        auto d5 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand, "other-proj");
+        EXPECT(!d5.allowed && d5.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+
+        // Network denial is still refused for a non-AppContainer mode.
+        pol.networkPolicy = mayasaba::policy::NetworkPolicy::Denied;
+        auto d6 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
+        EXPECT(!d6.allowed && d6.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+
+        // Controller staging + journal is integration control, never agent containment.
+        pol.networkPolicy = mayasaba::policy::NetworkPolicy::ApprovedWebToolsOnly;
+        pol.confinementMode = mayasaba::policy::ConfinementMode::JobObjectPlusStagingWithPathMediation;
+        mayasaba::policy::ConfinementProof journalProof;
+        journalProof.mode = pol.confinementMode;
+        journalProof.observation = mayasaba::policy::ConfinementObservation::ControllerStagingJournal;
+        journalProof.evidenceId = "workspace:ws-1:attempt:att-1";
+        journalProof.projectId = "proj";
+        pol.confinementProof = journalProof;
+        auto d7 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Agent, mayasaba::policy::MaterialAction::ExecuteCommand);
+        EXPECT(!d7.allowed && d7.errorCode == mayasaba::policy::ErrorCode::ConfinementUnproven);
+
+        pol.allowedActions.push_back(mayasaba::policy::MaterialAction::PublishToRoot);
+        auto d8 = mayasaba::policy::PolicyEngine::ValidateConfinementPolicy(
+            pol, mayasaba::policy::ActorKind::Controller, mayasaba::policy::MaterialAction::PublishToRoot);
+        EXPECT(d8.allowed);
     }
 
     // ----------------------------------------------------------------------

@@ -9,6 +9,18 @@
 // path of its own, chooses no model or provider, and writes nothing: the
 // research engine owns the durable records.
 //
+// This factory is a TRANSPORT, not an entry point. The engine drives it from
+// inside an MCF-v2 outbox dispatch (ResearchEngine.h ConductResearch), so the
+// prompt is persisted and receipted before this code runs and a usable reply is
+// admitted before it is acknowledged. Calling it directly would bypass that
+// durable record.
+//
+// It reports only what the adapter reports. The adapter invocation outcome
+// carries no native web-search or web-fetch event, so this transport cannot say
+// whether a snippet or a fetched page produced a source; see
+// ObserveNativeWebToolProtocol (ResearchEngine.h) for the precise missing
+// observation.
+//
 // pch-free and WinUI-independent (AGENTS.md §3: the deterministic core stays
 // testable without a window), and it executes no SQL.
 
