@@ -8378,6 +8378,19 @@ The same run then stopped at an unrelated Action Center details focus assertion 
 
 **Harness stimulus defects found and corrected.** The acceptance restore passed the original value as `uiParam` and NULL as `pvParam`, which re-applies FALSE; the run left the user's animation setting off (manually restored to 1). `test_full_ui_acceptance.py` now passes the value in `pvParam`. `test_accessibility_native.py`'s C6 setter used the pointer form, which the API reads as TRUE because the pointer is non-null; it now uses the value form. Neither change alters a threshold or an oracle - they correct the stimulus. C6 was not re-run after the fix and is not re-recorded here.
 
+## 68. Full acceptance re-run on the integrated binary (2026-12-17)
+
+Supersedes the artifact identity in §67 (the source changed after that run; the §67 probe measurements are about the OS API, not a build, and remain valid).
+
+Artifact identity: `Mayasaba.exe` SHA-256 `8C8B7453ED7E3B8FEE30A09E2597E050A0341BCB8AA433B9D75B9FB8156CCCC0`, `MainWindow.xbf` SHA-256 `4FD24B99AAE5A7CB1B2EE3C62AF4715E0B6AA17EABBDC2826D4CFD6F7F1A295A`, source commit `7af165d`, evidence directory `C:\Users\pavan\AppData\Local\Temp\opencode\ui-run-final-20261217-070412` (outside the repository).
+
+- **Total: 23 criteria | 21 PASS | 2 INCONCLUSIVE | 0 FAIL | 0 BLOCKED | 0 NOT_RUN.** Exit code 0; status "ACCEPTANCE CHECKS COMPLETE (INCONCLUSIVE CRITERIA RETAINED)".
+- **Criterion 20 (reduced motion) PASS:** after `SPI_SETCLIENTAREAANIMATION(FALSE)` read back 0 and the `VisualEffects` broadcast, the overlay published `animations=off`; a close/re-open with reduced motion left it flat (`rotation=0,0,0`), opaque and unrotated. On restore the setting read back 1 and the window returned to `animations=on` - the corrected restore is observed working.
+- **Criterion 15 (performance) PASS:** typing p95 latency 43.65 ms against the 100 ms threshold; 82 render callbacks exceeded 100 ms, max interval 403.67 ms - recorded as measured, not averaged away.
+- Criteria 11/12 (OLE drag-drop) INCONCLUSIVE: `ole_drop.exe` exited 4 with `QueryContinueDrag calls: 0`, i.e. the synthetic drag was never delivered to the target. This is a statement about the stimulus, not the product (the same helper fails identically against a known-good control target, §24.4).
+- The Phase 9 details-sheet focus assertion that aborted the §67 run passed here ("Details sheet is focus-safe: opens into the sheet and restores the invoking control"); the earlier abort did not reproduce and is attributed to no change.
+- Accessibility C7 (DPI) remains INCONCLUSIVE (120 DPI display); accessibility C6 was not re-run after its stimulus correction.
+
 ## 68. Post-merge integration & verification (CB-02..CB-06, CB-11, CB-12, CB-14, CB-18) (2026-12-17)
 
 **Artifact under test:** clean `/t:Rebuild` on `main` of `Mayasaba.exe` (`0FAC68597A9EE9B11D0F2620F9FE584CC4CE3B93141A6E346640EA115AC3491F`), `MainWindow.xbf` (`4FD24B99AAE5A7CB1B2EE3C62AF4715E0B6AA17EABBDC2826D4CFD6F7F1A295A`). Production database `%LOCALAPPDATA%\Mayasaba\mayasaba.db` SHA-256 `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` remained unchanged before and after all runs.
