@@ -56,6 +56,8 @@
     <ClCompile Include="..\Mayasaba\Storage.cpp" />
     <ClCompile Include="..\Mayasaba\CanonicalJson.cpp" />
     <ClCompile Include="..\Mayasaba\DeliveryContract.cpp" />
+    <ClCompile Include="..\Mayasaba\RepositoryManifest.cpp" />
+    <ClCompile Include="..\Mayasaba\RuntimeSchemaValidator.cpp" />
     <ClCompile Include="..\Mayasaba\Sha256Hex.cpp" />
     <ClCompile Include="..\Mayasaba\ProjectRoot.cpp" />
   </ItemGroup>

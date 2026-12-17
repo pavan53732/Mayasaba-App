@@ -217,6 +217,36 @@ namespace mayasaba::orchestrator
             std::uint64_t fencingVersion,
             std::string* reasonEn = nullptr) const;
 
+        // Handoff Machine #9 (CB-03): durable session replacement & scheduling hold.
+        // Never transfers a lease or mutates the project epoch.
+        handoff::HandoffCommandResult BeginSessionHandoff(
+            handoff::BeginHandoffCommand const& cmd);
+        handoff::HandoffCommandResult ConfirmHandoffSourceFenced(
+            std::string const& handoffId,
+            std::uint64_t expectedRecordVersion,
+            handoff::SourceFenceProof const& proof,
+            std::uint64_t nowActiveMs);
+        handoff::HandoffCommandResult AttachHandoffSuccessor(
+            std::string const& handoffId,
+            std::uint64_t expectedRecordVersion,
+            handoff::SuccessorAttachmentProof const& proof,
+            std::uint64_t nowActiveMs);
+        handoff::HandoffCommandResult ConfirmHandoffSuccessorApplied(
+            std::string const& handoffId,
+            std::uint64_t expectedRecordVersion,
+            handoff::SuccessorContextProof const& proof,
+            std::uint64_t nowActiveMs);
+        handoff::HandoffCommandResult CompleteSessionHandoff(
+            std::string const& handoffId,
+            std::uint64_t expectedRecordVersion,
+            handoff::HandoffCompletionRecheck const& recheck,
+            std::uint64_t nowActiveMs);
+        std::optional<handoff::HandoffRecord> GetSessionHandoff(
+            std::string const& handoffId) const;
+        bool HasActiveHandoffHold(
+            std::string const& projectId,
+            policy::CliId cliId) const;
+
         // Read-only accessors for tests and UI projections.
         std::vector<WorkflowRunRecord> LoadWorkflowRuns(std::string const& projectId, bool activeOnly = false) const;
         std::optional<WorkflowRunRecord> GetWorkflowRun(std::string const& workflowId) const;

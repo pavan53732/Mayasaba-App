@@ -215,6 +215,24 @@ namespace mayasaba::mcf
                "-a" + hex.substr(17, 3) + "-" + hex.substr(20, 12);
     }
 
+    // The ordering scope of the reply to one outbound envelope. It is a
+    // function of the outbound envelope identity, not of the caller's scope
+    // alone: two deliveries in one caller scope would otherwise both write
+    // reply sequence 1 into the same scope, the second would be refused as a
+    // SEQUENCE_CONFLICT and its prompt dead-lettered. A replay successor keeps
+    // its established `replay-reply:` form, which the store's SENDING
+    // reconciliation also derives. NOTE: the store still derives
+    // `orderingScope + ":reply"` for an ordinary dispatch, so an interrupted
+    // ordinary dispatch now reconciles to BLOCKED rather than being matched to
+    // a reply that may belong to a different envelope; completing that
+    // derivation is a Storage-owner change.
+    inline std::string ReplyOrderingScope(delivery::OutboxEnvelope const& outbound,
+                                          std::string_view outboxEnvelopeId)
+    {
+        if (!outbound.originalEnvelopeId.empty()) return "replay-reply:" + std::string(outboxEnvelopeId);
+        return outbound.orderingScope + ":reply:" + std::string(outboxEnvelopeId);
+    }
+
     // The adapter's answer, translated into what the dispatcher needs to know.
     // `ok` means the CLI produced a usable reply; `cancelled` is an explicit
     // Stop, which is terminal for this dispatch and never retried.
@@ -386,33 +404,9 @@ namespace mayasaba::mcf
             std::string const operationId = StableOperationUuid(request.projectId, request.operationKey);
             out.operationId = operationId;
 
-            // C09 step 4: an identity that already has a receipt is never
-            // delivered a second time.
-            if (auto const prior = storage_.ReceiptForOperation(operationId); prior.has_value())
-            {
-                if (prior->resultKindUnreadable)
-                {
-                    out.errorEn = "The recorded outcome for this operation is unreadable; reconcile before retrying.";
-                    return out;
-                }
-                switch (prior->resultKind)
-                {
-                case delivery::ResultKind::Committed:
-                case delivery::ResultKind::Duplicate:
-                    out.duplicate = true;
-                    out.errorEn = "This operation was already recorded; no second delivery was made.";
-                    return out;
-                case delivery::ResultKind::Refused:
-                    out.errorEn = "This operation identity was refused: " + prior->errorMessage;
-                    return out;
-                case delivery::ResultKind::Unknown:
-                    out.errorEn = "This operation's outcome is unknown and must be reconciled: " + prior->errorMessage;
-                    return out;
-                }
-                out.errorEn = "The recorded outcome for this operation is unreadable; reconcile before retrying.";
-                return out;
-            }
-
+            // Canonicalize before consulting the prior receipt: the receipt
+            // records an outcome, not the request bytes, so deciding whether
+            // this is the same operation requires the canonical request.
             auto const canonicalPayload = canonical::Canonicalize(request.payload);
             if (!canonicalPayload.ok())
             {
@@ -425,6 +419,74 @@ namespace mayasaba::mcf
             if (!payloadDigest.has_value())
             {
                 out.errorEn = "The prompt payload digest is unavailable; nothing was sent.";
+                return out;
+            }
+
+            // C09 step 4: an identity that already has a receipt is never
+            // delivered a second time -- but a receipt alone does not say the
+            // request is the same one. Classifying by result kind alone would
+            // report a reused identity with different input as "already
+            // recorded", which is exactly the idempotency conflict it is not.
+            if (auto const prior = storage_.ReceiptForOperation(operationId); prior.has_value())
+            {
+                if (prior->resultKindUnreadable)
+                {
+                    out.errorEn = "The recorded outcome for this operation is unreadable; reconcile before retrying.";
+                    return out;
+                }
+                switch (prior->resultKind)
+                {
+                case delivery::ResultKind::Committed:
+                case delivery::ResultKind::Duplicate:
+                {
+                    // A committed dispatch receipt names the outbox envelope
+                    // it produced, and that row carries the exact canonical
+                    // payload presented the first time. A duplicate receipt
+                    // has no record identity; its original digest is the only
+                    // remaining link to the original bytes.
+                    std::optional<std::string> priorBytes;
+                    if (!prior->resultRecordId.empty())
+                    {
+                        if (auto const recorded = storage_.LoadMcfOutboxEnvelope(prior->resultRecordId);
+                            recorded.has_value())
+                            priorBytes = recorded->envelope.payload;
+                    }
+                    if (!priorBytes.has_value() && !prior->originalReceiptDigest.empty() &&
+                        *payloadDigest == prior->originalReceiptDigest)
+                    {
+                        priorBytes = payload;
+                    }
+
+                    auto const decision = delivery::DecideIdempotency(priorBytes, payload);
+                    if (decision == delivery::IdempotencyDecision::Conflict)
+                    {
+                        // The store's own refusal wording, so one condition is
+                        // not described two ways.
+                        out.errorEn = "This operation identity was already used with different input; "
+                                      "the original receipt is unchanged.";
+                        return out;
+                    }
+                    if (decision == delivery::IdempotencyDecision::ReturnDuplicate)
+                    {
+                        out.duplicate = true;
+                        out.errorEn = "This operation was already recorded; no second delivery was made.";
+                        return out;
+                    }
+                    // Same identity, but the recorded request cannot be
+                    // compared with this one. Fail closed: "unverifiable" is
+                    // not "the same".
+                    out.errorEn = "This operation identity already has a recorded outcome that cannot be "
+                                  "compared with this request; reconcile before retrying.";
+                    return out;
+                }
+                case delivery::ResultKind::Refused:
+                    out.errorEn = "This operation identity was refused: " + prior->errorMessage;
+                    return out;
+                case delivery::ResultKind::Unknown:
+                    out.errorEn = "This operation's outcome is unknown and must be reconciled: " + prior->errorMessage;
+                    return out;
+                }
+                out.errorEn = "The recorded outcome for this operation is unreadable; reconcile before retrying.";
                 return out;
             }
 
@@ -914,15 +976,11 @@ namespace mayasaba::mcf
                 reply.approvedEpoch = approvedEpoch;
                 reply.operationId = StableOperationUuid(projectId, replyOperationKey);
                 reply.effectId = NewUuid();
-                // A replay reply gets its own ordering scope. Reusing the
-                // original reply scope would collide with the sequence the first
-                // reply already occupies, which the inbox correctly refuses as a
-                // sequence conflict rather than reading as a redelivery. The
-                // ordinary dispatch keeps its established scope exactly.
-                if (current->envelope.originalEnvelopeId.empty())
-                    reply.orderingScope = current->envelope.orderingScope + ":reply";
-                else
-                    reply.orderingScope = "replay-reply:" + outboxEnvelopeId;
+                // One reply scope per outbound envelope, so a reply can never
+                // collide with another delivery's reply in the same caller
+                // scope (sequence 1 would be refused as a SEQUENCE_CONFLICT and
+                // the second prompt dead-lettered).
+                reply.orderingScope = ReplyOrderingScope(current->envelope, outboxEnvelopeId);
                 reply.sequence = 1;
                 reply.correlationId = current->envelope.operationId;
                 reply.payloadType = "CliResponse";

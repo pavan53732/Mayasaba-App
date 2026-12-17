@@ -597,6 +597,16 @@ namespace mayasaba::orchestrator
             startedProjects_.insert(projectId);
             pausedProjects_.erase(projectId);
         }
+        if (auto const freshProj = storage_.Project(projectId);
+            freshProj && !freshProj->closed &&
+            (freshProj->lifecyclePhase == ProjectLifecyclePhase::OPEN_IDLE ||
+             freshProj->lifecyclePhase == ProjectLifecyclePhase::PAUSED))
+        {
+            std::string lifecycleErr;
+            (void)storage_.TransitionProjectLifecycle(
+                projectId, freshProj->version, ProjectLifecyclePhase::OPEN_ACTIVE,
+                "Explicit Start admitted all three project-scoped CLI sessions.", &lifecycleErr);
+        }
         std::size_t admittedNotLaunched = 0;
         std::size_t observedSessions = 0;
         for (auto const& s : out.sessions)
@@ -672,6 +682,16 @@ namespace mayasaba::orchestrator
         }
         out.sessions = std::move(sessions);
         out.ok = true;
+        if (auto const freshProj = storage_.Project(projectId);
+            freshProj && !freshProj->closed &&
+            (freshProj->lifecyclePhase == ProjectLifecyclePhase::OPEN_ACTIVE ||
+             freshProj->lifecyclePhase == ProjectLifecyclePhase::OPEN_IDLE))
+        {
+            std::string lifecycleErr;
+            (void)storage_.TransitionProjectLifecycle(
+                projectId, freshProj->version, ProjectLifecyclePhase::PAUSED,
+                "Explicit Pause held project-scoped CLI sessions.", &lifecycleErr);
+        }
         if (anyBusy)
         {
             out.summaryEn = "Paused: further turn dispatches held; active CLI call will pause before next stage (use Stop to cancel immediately).";
@@ -732,6 +752,15 @@ namespace mayasaba::orchestrator
         }
         out.sessions = std::move(sessions);
         out.ok = true;
+        if (auto const freshProj = storage_.Project(projectId);
+            freshProj && !freshProj->closed &&
+            freshProj->lifecyclePhase == ProjectLifecyclePhase::PAUSED)
+        {
+            std::string lifecycleErr;
+            (void)storage_.TransitionProjectLifecycle(
+                projectId, freshProj->version, ProjectLifecyclePhase::OPEN_ACTIVE,
+                "Explicit Resume returned project-scoped CLI sessions to active.", &lifecycleErr);
+        }
         out.summaryEn = "Resumed: further turn dispatches permitted; " + std::to_string(resumedCount) +
             " paused session(s) returned to IDLE.";
         if (unlaunchedCount > 0)
@@ -1007,6 +1036,16 @@ namespace mayasaba::orchestrator
                     storage_.UpdateChatTurnState(t.turnId, "STOPPED",
                         "Stopped by explicit user Stop before turn finalization.");
                 }
+            }
+            if (auto const freshProj = storage_.Project(projectId);
+                freshProj && !freshProj->closed &&
+                (freshProj->lifecyclePhase == ProjectLifecyclePhase::OPEN_ACTIVE ||
+                 freshProj->lifecyclePhase == ProjectLifecyclePhase::PAUSED))
+            {
+                std::string lifecycleErr;
+                (void)storage_.TransitionProjectLifecycle(
+                    projectId, freshProj->version, ProjectLifecyclePhase::OPEN_IDLE,
+                    "Explicit Stop halted active sessions and returned project to idle.", &lifecycleErr);
             }
         }
         out.ok = true;

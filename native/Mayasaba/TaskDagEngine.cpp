@@ -378,6 +378,36 @@ namespace mayasaba::tasks
         return schedulingHolds_.find(std::make_pair(projectId, cliId)) != schedulingHolds_.end();
     }
 
+    void TaskDagEngine::SyncAdmittedLease(LeaseRecord const& lease)
+    {
+        if (lease.leaseId.empty() || lease.taskId.empty()) return;
+        leases_[lease.leaseId] = lease;
+        if (lease.fencingVersion >= nextFencingVersion_)
+        {
+            nextFencingVersion_ = lease.fencingVersion + 1;
+        }
+        auto it = tasks_.find(lease.taskId);
+        if (it != tasks_.end())
+        {
+            auto& task = it->second;
+            if (lease.fencingVersion > task.minimumValidFencingVersion)
+            {
+                task.minimumValidFencingVersion = lease.fencingVersion;
+            }
+            if (lease.state == LeaseState::Active || lease.state == LeaseState::Requested ||
+                lease.state == LeaseState::Expiring)
+            {
+                task.activeLeaseId = lease.leaseId;
+                task.activeAttemptId = lease.attemptId;
+                task.state = TaskState::Running;
+            }
+            else if (task.activeLeaseId == lease.leaseId)
+            {
+                task.activeLeaseId.clear();
+            }
+        }
+    }
+
     bool TaskDagEngine::HasUnreconciledOrActiveLeaseLocked(TaskRecord const& task) const
     {
         if (task.activeLeaseId.empty()) return false;

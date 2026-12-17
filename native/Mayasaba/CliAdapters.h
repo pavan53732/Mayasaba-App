@@ -10,13 +10,16 @@
 #include "ExecutionKernel.h"
 #include "PolicyEngine.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cwctype>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mayasaba::adapters
@@ -31,6 +34,168 @@ namespace mayasaba::adapters
 
     char const* OperationProfileText(OperationProfile) noexcept;
 
+    // ----------------------------------------------------------------------
+    // Pure argument and protocol helpers
+    // ----------------------------------------------------------------------
+    //
+    // Each helper below is the whole of its decision, defined inline so the
+    // headless oracles exercise exactly the code the adapter runs instead of a
+    // copy of it.
+
+    // The session-reference grammar. A CLI session id is resumed only when it
+    // is 1-128 characters of A-Z, a-z, 0-9, '-' or '_'; anything else is
+    // refused rather than embedded in an argument string.
+    inline bool IsSafeSessionToken(std::string const& value)
+    {
+        if (value.empty() || value.size() > 128) return false;
+        return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '-' || c == '_';
+        });
+    }
+
+    // The English refusal for a non-empty session reference that cannot be
+    // resumed, or an empty string when the reference is absent or safe. A
+    // caller must refuse on a non-empty result: silently dropping the
+    // reference would start a fresh session while the caller asked to resume.
+    // The reference is quoted as bounded, printable text so a hostile value
+    // cannot inject control characters into the diagnostic.
+    inline std::string SessionReferenceError(std::string const& sessionRef)
+    {
+        if (sessionRef.empty() || IsSafeSessionToken(sessionRef)) return {};
+        std::size_t const shownChars = std::min<std::size_t>(sessionRef.size(), 64);
+        std::string shown = sessionRef.substr(0, shownChars);
+        for (char& c : shown)
+        {
+            unsigned char const byte = static_cast<unsigned char>(c);
+            if (byte < 0x20 || byte == 0x7F) c = '?';
+        }
+        if (sessionRef.size() > shownChars) shown += "...";
+        return "The session reference \"" + shown + "\" is not a valid session token "
+            "(allowed: 1-128 characters of A-Z, a-z, 0-9, '-' and '_'); refusing to start a fresh session in its place.";
+    }
+
+    // True when `args` carries an approval-bypass switch, a model/provider
+    // override, or a --permission-mode other than the two this adapter builds
+    // (`plan`, `acceptEdits`). Matching only a denylist would miss a mode the
+    // CLI accepts under another spelling - Claude Code's bypass is
+    // `--permission-mode bypassPermissions`, two tokens rather than a single
+    // `--flag` - so permission modes are checked against the exact allowed
+    // values instead.
+    inline bool ContainsForbiddenCliSwitch(std::wstring const& args)
+    {
+        std::wstring lower = args;
+        for (wchar_t& c : lower) c = static_cast<wchar_t>(towlower(c));
+        for (wchar_t const* forbidden : {
+            L"--yolo", L"--auto", L"--dangerously-skip-permissions",
+            L"--allow-dangerously-skip-permissions", L"--provider", L"--model",
+            L" -m ", L"--api-key", L"--base-url" })
+        {
+            if (lower.find(forbidden) != std::wstring::npos) return true;
+        }
+
+        std::wstring const flag = L"--permission-mode";
+        std::size_t pos = 0;
+        while ((pos = args.find(flag, pos)) != std::wstring::npos)
+        {
+            pos += flag.size();
+            if (pos < args.size() && args[pos] == L'=') ++pos;
+            while (pos < args.size() && (args[pos] == L' ' || args[pos] == L'\t')) ++pos;
+            std::size_t end = pos;
+            while (end < args.size() && args[end] != L' ' && args[end] != L'\t' && args[end] != L'"') ++end;
+            std::wstring const value = args.substr(pos, end - pos);
+            if (value != L"plan" && value != L"acceptEdits") return true;
+            pos = end;
+        }
+        return false;
+    }
+
+    // Appends one Unicode code point to `out` as UTF-8.
+    inline void AppendUtf8CodePoint(std::string& out, unsigned int codePoint)
+    {
+        if (codePoint < 0x80)
+        {
+            out.push_back(static_cast<char>(codePoint));
+        }
+        else if (codePoint < 0x800)
+        {
+            out.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+            out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+        }
+        else if (codePoint < 0x10000)
+        {
+            out.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+        }
+        else
+        {
+            out.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+        }
+    }
+
+    // Decodes one JSON string escape sequence, shared by every parser in this
+    // layer. `pos` addresses the escape character after the backslash; on
+    // success the decoded bytes are appended to `out` and `pos` moves past the
+    // escape. A \u escape is decoded to UTF-8 with UTF-16 surrogate pairs
+    // combined; an unpaired surrogate or malformed hex is refused without
+    // appending anything, because a lone surrogate has no valid UTF-8 encoding
+    // and emitting it as WTF-8 would hand a caller bytes that are not a string.
+    inline bool DecodeJsonStringEscape(std::string_view text, std::size_t& pos, std::string& out)
+    {
+        if (pos >= text.size()) return false;
+        char const esc = text[pos++];
+        switch (esc)
+        {
+        case '"': out.push_back('"'); return true;
+        case '\\': out.push_back('\\'); return true;
+        case '/': out.push_back('/'); return true;
+        case 'b': out.push_back('\b'); return true;
+        case 'f': out.push_back('\f'); return true;
+        case 'n': out.push_back('\n'); return true;
+        case 'r': out.push_back('\r'); return true;
+        case 't': out.push_back('\t'); return true;
+        case 'u': break;
+        default: return false;
+        }
+
+        auto readHex4 = [&text, &pos](unsigned int& value)
+        {
+            if (pos + 4 > text.size()) return false;
+            value = 0;
+            for (int i = 0; i < 4; ++i)
+            {
+                char const h = text[pos++];
+                value <<= 4;
+                if (h >= '0' && h <= '9') value |= static_cast<unsigned int>(h - '0');
+                else if (h >= 'a' && h <= 'f') value |= static_cast<unsigned int>(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') value |= static_cast<unsigned int>(h - 'A' + 10);
+                else return false;
+            }
+            return true;
+        };
+
+        unsigned int codePoint = 0;
+        if (!readHex4(codePoint)) return false;
+        if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
+        {
+            if (pos + 2 > text.size() || text[pos] != '\\' || text[pos + 1] != 'u') return false;
+            pos += 2;
+            unsigned int low = 0;
+            if (!readHex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
+            codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (low - 0xDC00);
+        }
+        else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
+        {
+            return false;
+        }
+        AppendUtf8CodePoint(out, codePoint);
+        return true;
+    }
+
     struct InvocationRequest
     {
         gateway::Cli cli{ gateway::Cli::Hermes };
@@ -43,6 +208,8 @@ namespace mayasaba::adapters
         std::vector<std::wstring> allowedReadRoots;
         std::vector<std::wstring> forbiddenPaths;
         std::wstring executablePath;
+        // Required: the SHA-256 recorded with the pin. An empty digest is
+        // refused by admission rather than treated as "nothing to check".
         std::string expectedSha256;
         std::wstring projectRoot;
         std::wstring executionDirectory;

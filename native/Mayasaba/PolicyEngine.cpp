@@ -148,18 +148,64 @@ namespace mayasaba::policy
             return false;
         }
 
-        bool HostMatchesPattern(std::string const& hostLower, std::string patternLower)
+        // Canonical host form used for BOTH allowlist and denylist matching. A
+        // deny list is only a boundary if every spelling of the same host
+        // reaches it: a port ("evil.com:443") or a root dot ("evil.com.")
+        // changes raw suffix arithmetic, and a non-match on a deny list is an
+        // allow. Exactly one trailing dot is removed, so "evil.com.." stays
+        // distinct instead of being normalized into a match.
+        std::string CanonicalizeHost(std::string host)
         {
-            if (patternLower.empty() || hostLower.empty()) return false;
-            if (patternLower.front() == '.')
+            host = ToLowerAscii(std::move(host));
+
+            // Accept a URL-shaped value by discarding its scheme.
+            auto const schemeEnd = host.find("://");
+            if (schemeEnd != std::string::npos)
             {
-                return hostLower.size() > patternLower.size() &&
-                    hostLower.compare(hostLower.size() - patternLower.size(), patternLower.size(), patternLower) == 0;
+                host.erase(0, schemeEnd + 3);
             }
-            if (hostLower == patternLower) return true;
-            if (hostLower.size() > patternLower.size() + 1 &&
-                hostLower[hostLower.size() - patternLower.size() - 1] == '.' &&
-                hostLower.compare(hostLower.size() - patternLower.size(), patternLower.size(), patternLower) == 0)
+
+            // Strip the port. A bracketed IPv6 literal keeps its brackets so
+            // its own colons are not mistaken for a port separator, and an
+            // unbracketed IPv6 address (multiple colons) is left intact.
+            if (!host.empty() && host.front() == '[')
+            {
+                auto const close = host.find(']');
+                if (close != std::string::npos)
+                {
+                    host.resize(close + 1);
+                }
+            }
+            else
+            {
+                auto const colon = host.find(':');
+                if (colon != std::string::npos && host.find(':', colon + 1) == std::string::npos)
+                {
+                    host.resize(colon);
+                }
+            }
+
+            if (!host.empty() && host.back() == '.')
+            {
+                host.pop_back();
+            }
+            return host;
+        }
+
+        bool HostMatchesPattern(std::string const& host, std::string pattern)
+        {
+            std::string const canonicalHost = CanonicalizeHost(host);
+            pattern = CanonicalizeHost(std::move(pattern));
+            if (pattern.empty() || canonicalHost.empty()) return false;
+            if (pattern.front() == '.')
+            {
+                return canonicalHost.size() > pattern.size() &&
+                    canonicalHost.compare(canonicalHost.size() - pattern.size(), pattern.size(), pattern) == 0;
+            }
+            if (canonicalHost == pattern) return true;
+            if (canonicalHost.size() > pattern.size() + 1 &&
+                canonicalHost[canonicalHost.size() - pattern.size() - 1] == '.' &&
+                canonicalHost.compare(canonicalHost.size() - pattern.size(), pattern.size(), pattern) == 0)
             {
                 return true;
             }
@@ -470,7 +516,18 @@ namespace mayasaba::policy
             break;
         }
 
-        return AllowDecision();
+        // Name only what this function established: the recorded observation
+        // and the mode it matches. Epoch, lease and fencing authority are
+        // checked by their own owners in Evaluate, never here.
+        PolicyDecision established;
+        established.allowed = true;
+        established.errorCode = ErrorCode::None;
+        established.retryKind = RetryKind::SafeIdenticalReplay;
+        established.reasonCode = "CONFINEMENT_OBSERVED";
+        established.messageEn = std::string("The recorded confinement observation (") +
+            ConfinementObservationName(proof.observation) +
+            ") establishes the declared confinement mode for this operation.";
+        return established;
     }
 
     PolicyDecision PolicyEngine::Evaluate(ActionRequest const& request, PolicyStateSnapshot const& state)
@@ -540,10 +597,22 @@ namespace mayasaba::policy
             return Deny(ErrorCode::EpochMismatch, RetryKind::AfterReconciliation,
                 "EPOCH_MISMATCH", "Request approvedEpoch does not match the current project approvedEpoch.");
         }
-        if (request.hasWallReauthorizationDeadline && request.nowUtcMs > request.wallReauthorizationDeadlineUtcMs)
+        if (request.hasWallReauthorizationDeadline)
         {
-            return Deny(ErrorCode::AuthorityStale, RetryKind::AfterUserAction,
-                "WALL_REAUTHORIZATION_EXPIRED", "24-hour wall reauthorization bound has expired; reconcile authority before continuing.");
+            // A declared deadline with an unspecified clock fails closed: a
+            // zero "now" satisfies `now > deadline` as false, which would
+            // otherwise read as "before the deadline".
+            if (request.nowUtcMs == 0 || request.wallReauthorizationDeadlineUtcMs == 0)
+            {
+                return Deny(ErrorCode::AuthorityMissing, RetryKind::AfterReconciliation,
+                    "WALL_REAUTHORIZATION_UNSPECIFIED",
+                    "Wall reauthorization is declared but the current time or deadline is unspecified; failing closed.");
+            }
+            if (request.nowUtcMs > request.wallReauthorizationDeadlineUtcMs)
+            {
+                return Deny(ErrorCode::AuthorityStale, RetryKind::AfterUserAction,
+                    "WALL_REAUTHORIZATION_EXPIRED", "24-hour wall reauthorization bound has expired; reconcile authority before continuing.");
+            }
         }
 
         // 4. OperationProfile and confinement enforcement.
@@ -632,6 +701,15 @@ namespace mayasaba::policy
             {
                 return Deny(ErrorCode::StaleVersion, RetryKind::Never,
                     "STALE_FENCING_VERSION", "Request fencingVersion is stale or does not match the current lease fence.");
+            }
+            // A zero active deadline is an absent bound, not an unbounded lease.
+            // Refuse it unless the snapshot explicitly says the lease has no
+            // active-time expiry; a non-zero deadline always governs.
+            if (lease.expiresAtActiveMs == 0 && !lease.noActiveExpiry)
+            {
+                return Deny(ErrorCode::AuthorityMissing, RetryKind::AfterReconciliation,
+                    "LEASE_DEADLINE_UNSPECIFIED",
+                    "Active lease carries no active-time deadline and no explicit no-expiry fact; failing closed.");
             }
             if (lease.expiresAtActiveMs > 0 && request.nowActiveMs >= lease.expiresAtActiveMs)
             {

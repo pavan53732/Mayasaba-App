@@ -1081,6 +1081,135 @@ namespace
         EXPECT(!empty.admissible && !empty.contextApplied && !empty.barrierSatisfied &&
             !empty.confinementRequestPermitted);
     }
+
+    // -------------------------------------------------------------------------
+    // (g) Host canonicalization for allow/deny matching and zero-default clocks
+    // -------------------------------------------------------------------------
+    void TestHostCanonicalizationAndDeadlineGates()
+    {
+        // --- Host matching: a deny list must see every spelling of the host.
+        policy::PolicyStateSnapshot state;
+        state.projectId = "proj-1";
+        state.approvedEpoch = 1;
+        state.projectClosure = policy::ProjectClosureStatus::Open;
+        state.startPermissionActive = true;
+        state.canonicalProjectRoot = L"C:\\Fake\\proj";
+        state.stagingRoot = L"C:\\Fake\\staging";
+        state.operationProfile = MakeValidProfile(
+            state.canonicalProjectRoot, state.stagingRoot, state.stagingRoot);
+        state.operationProfile->allowedActions.push_back(policy::MaterialAction::NetworkAccess);
+        state.operationProfile->networkPolicy = policy::NetworkPolicy::ExplicitAllowlist;
+        state.operationProfile->allowedNetworkHosts = { "api.example.com", ".trusted.org" };
+        state.operationProfile->prohibitedNetworkHosts = { "evil.com" };
+
+        policy::ActionRequest netReq;
+        netReq.action = policy::MaterialAction::NetworkAccess;
+        netReq.actor = policy::ActorKind::Controller;
+        netReq.projectId = "proj-1";
+        netReq.expectedEpoch = 1;
+        netReq.requireLease = false;
+
+        auto evaluateHost = [&](std::string const& host)
+        {
+            netReq.networkHost = host;
+            return policy::PolicyEngine::Evaluate(netReq, state);
+        };
+
+        // The prohibited host is still prohibited with a port, a root dot, a
+        // scheme, or as a subdomain. A non-match here would be an allow.
+        EXPECT(!evaluateHost("evil.com:443").allowed);
+        EXPECT(evaluateHost("evil.com:443").reasonCode == "NETWORK_HOST_PROHIBITED");
+        EXPECT(!evaluateHost("evil.com.").allowed);
+        EXPECT(!evaluateHost("https://evil.com:443").allowed);
+        EXPECT(!evaluateHost("sub.evil.com").allowed);
+
+        // Legitimate allowlisted hosts still pass, with the same normalization
+        // and the same exact/subdomain semantics.
+        EXPECT(evaluateHost("api.example.com").allowed);
+        EXPECT(evaluateHost("api.example.com:8443").allowed);
+        EXPECT(evaluateHost("api.example.com.").allowed);
+        EXPECT(evaluateHost("sub.api.example.com").allowed);
+        EXPECT(evaluateHost("x.trusted.org").allowed);
+        EXPECT(!evaluateHost("trusted.org").allowed); // leading-dot pattern is a strict suffix
+        EXPECT(!evaluateHost("notapi.example.com").allowed);
+
+        // --- Confinement allow reason names only what this decision established.
+        auto const confAllow = policy::PolicyEngine::ValidateConfinementPolicy(
+            *state.operationProfile, policy::ActorKind::Controller,
+            policy::MaterialAction::NetworkAccess, state.projectId);
+        EXPECT(confAllow.allowed);
+        EXPECT(confAllow.reasonCode == "CONFINEMENT_OBSERVED");
+        EXPECT(confAllow.messageEn.find("epoch") == std::string::npos);
+        EXPECT(confAllow.messageEn.find("lease") == std::string::npos);
+        EXPECT(confAllow.messageEn.find("fence") == std::string::npos);
+
+        // --- Wall reauthorization: a declared deadline with an unspecified
+        //     clock is refused rather than treated as "before the deadline".
+        policy::ActionRequest readReq;
+        readReq.action = policy::MaterialAction::ReadWorkspace;
+        readReq.actor = policy::ActorKind::Controller;
+        readReq.projectId = "proj-1";
+        readReq.expectedEpoch = 1;
+        readReq.requireLease = false;
+        readReq.targetPath = state.stagingRoot + L"\\src\\a.cpp";
+
+        auto withWall = [&](bool declared, std::uint64_t now, std::uint64_t deadline)
+        {
+            auto r = readReq;
+            r.hasWallReauthorizationDeadline = declared;
+            r.nowUtcMs = now;
+            r.wallReauthorizationDeadlineUtcMs = deadline;
+            return policy::PolicyEngine::Evaluate(r, state);
+        };
+        EXPECT(withWall(false, 0, 0).allowed);
+        EXPECT(!withWall(true, 0, 1000).allowed);
+        EXPECT(!withWall(true, 500, 0).allowed);
+        EXPECT(!withWall(true, 2000, 1000).allowed);
+        EXPECT(withWall(true, 2000, 1000).reasonCode == "WALL_REAUTHORIZATION_EXPIRED");
+        EXPECT(withWall(true, 500, 1000).allowed);
+
+        // --- Lease active-time deadline: zero is not an implicit no-expiry fact.
+        policy::PolicyStateSnapshot leaseState = state;
+        policy::LeasePolicySnapshot lease;
+        lease.leaseId = "lease-1";
+        lease.taskId = "task-1";
+        lease.attemptId = "att-1";
+        lease.projectId = "proj-1";
+        lease.approvedEpoch = 1;
+        lease.assignedCli = policy::CliId::HermesAgent;
+        lease.status = policy::LeasePolicyStatus::Active;
+        lease.fencingVersion = 5;
+        lease.minimumAcceptedFencingVersion = 5;
+        leaseState.activeLease = lease;
+
+        policy::ActionRequest writeReq;
+        writeReq.action = policy::MaterialAction::WriteWorkspace;
+        writeReq.actor = policy::ActorKind::Agent;
+        writeReq.cliId = policy::CliId::HermesAgent;
+        writeReq.projectId = "proj-1";
+        writeReq.expectedEpoch = 1;
+        writeReq.taskId = "task-1";
+        writeReq.attemptId = "att-1";
+        writeReq.leaseId = "lease-1";
+        writeReq.fencingVersion = 5;
+        writeReq.targetPath = state.stagingRoot + L"\\src\\a.cpp";
+        writeReq.nowActiveMs = 1000;
+
+        auto const noDeadline = policy::PolicyEngine::Evaluate(writeReq, leaseState);
+        EXPECT(!noDeadline.allowed);
+        EXPECT(noDeadline.reasonCode == "LEASE_DEADLINE_UNSPECIFIED");
+
+        leaseState.activeLease->noActiveExpiry = true;
+        EXPECT(policy::PolicyEngine::Evaluate(writeReq, leaseState).allowed);
+
+        // A real deadline still governs even when no-expiry was claimed.
+        leaseState.activeLease->expiresAtActiveMs = 5000;
+        EXPECT(policy::PolicyEngine::Evaluate(writeReq, leaseState).allowed);
+        writeReq.nowActiveMs = 6000;
+        auto const expired = policy::PolicyEngine::Evaluate(writeReq, leaseState);
+        EXPECT(!expired.allowed);
+        EXPECT(expired.reasonCode == "LEASE_DEADLINE_EXPIRED");
+    }
 }
 
 int main()
@@ -1092,6 +1221,7 @@ int main()
     RunTest("M4-D", "DAG cycle rejection, dependency promotion & writeScope concurrency serialization", TestDagCyclesAndWriteScopeSerialization);
     RunTest("M4-E", "Handoff #9 lease fencing, kernel cessation, barrier proof & timeout hold", TestHandoffMachineNine);
     RunTest("M4-F", "Lease admission derives context/barrier/confinement and refuses unproven inputs", TestLeaseAdmissionRefusesUnprovenInputs);
+    RunTest("M4-G", "Host canonicalization for allow/deny matching and zero-default clock gates", TestHostCanonicalizationAndDeadlineGates);
 
     std::cout << "Summary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& f : gFailures)

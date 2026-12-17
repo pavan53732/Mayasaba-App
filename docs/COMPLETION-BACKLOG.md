@@ -67,11 +67,11 @@ Dependency-ordered source gaps from the contract/integration audit. Each is OPEN
 | ID | Gap | Location | Acceptance criterion |
 |---|---|---|---|
 | CB-01 | Confinement asserted, not observed | `CliAdapters.cpp:421`, `WorkflowCoordinator.cpp:1723`, `PolicyEngine.cpp:326` | No path sets `confinementProven=true` without recorded proof; unproven profile refused; test proves it |
-| CB-02 | Dual lease authority | `TaskDagEngine.h:227`, `WorkflowCoordinator.cpp:1890-1905,2190` | One owner writes lease state; one fencing source; restart reconciles; one row per attempt |
-| CB-03 | Handoff #9 not durable/wired | `HandoffManager.h:229`, `WorkflowCoordinator.h:179`, `Storage.cpp:11852` | Nonterminal handoff survives restart; product writes/reads it; no lease transfer |
-| CB-04 | Execution outcomes not durable | `ExecutionKernel.h:132-180`; no table | Intent durable before launch, outcome after; interrupted execution reconciles to UNKNOWN/BLOCKED |
-| CB-05 | Repair loop unwired | `ValidationRepairEngine.cpp:2027`, `Storage.cpp:12344` | Failed criterion → diagnostic, hypothesis, rerun, persisted attempt, stop on third identical signature |
-| CB-06 | Epoch/version conflated | `TurnOrchestrator.cpp:391,1032` | Every epoch-bearing record uses `ProjectRecord.approvedEpoch` |
+| CB-02 | Dual lease authority | `TaskDagEngine.h:227`, `WorkflowCoordinator.cpp`, `Storage.cpp` | CLOSED at source & native-test level: `AdmitSingleLeaseForAttempt` + `SyncAdmittedLease` + `W-3`/`CB-02 & CB-03` (`LOCAL-VALIDATION` §68) |
+| CB-03 | Handoff #9 not durable/wired | `HandoffManager.h`, `WorkflowCoordinator.cpp`, `Storage.cpp` | CLOSED at source & native-test level: durable `HandoffStorageRecord` + `SchedulingHoldRecord` + `RestoreHandoff` (`LOCAL-VALIDATION` §68) |
+| CB-04 | Execution outcomes not durable | `ExecutionKernel.h`, `WorkflowCoordinator.cpp`, `Storage.cpp` | CLOSED at source & native-test level: `execution_records` table (`INTENDED`/`LAUNCHED`/`UNKNOWN`), crash reconciliation (`LOCAL-VALIDATION` §68) |
+| CB-05 | Repair loop unwired | `ValidationRepairEngine.cpp`, `WorkflowCoordinator.cpp`, `Storage.cpp` | CLOSED at source & native-test level: `RunBoundedRepairLoop` (`maxIdenticalSignatures = 3`) + `SaveRepairAttempt` (`LOCAL-VALIDATION` §68) |
+| CB-06 | Epoch/version conflated | `TurnOrchestrator.cpp`, `Storage.cpp` | CLOSED at source & native-test level: uses `ProjectRecord.approvedEpoch`; `T-11a/b/c` (`LOCAL-VALIDATION` §68) |
 | CB-07 | Start claims IDLE unobserved | `TurnOrchestrator.cpp:480-482,508` | An IDLE session has an observed handshake, or a distinct "admitted, not launched" state |
 | CB-08 | Context coverage default | `ContextSynchronizer.h:39` | Closed at source level: see W2 row and LOCAL-VALIDATION §54 |
 | CB-09 | MCF product drivers absent | `Storage.cpp:6220,6268,6739` | Explicit controller replay creates a linked envelope; disposable expiry only; supersede restart-safe |
@@ -79,14 +79,14 @@ Dependency-ordered source gaps from the contract/integration audit. Each is OPEN
 
 | ID | Gap | Location | Acceptance criterion |
 |---|---|---|---|
-| CB-11 | Project lifecycle phase machine absent | `Storage.h:36-50` | Durable phase with guarded transitions; epoch only via authorized commit |
-| CB-12 | RepositoryManifest absent | no native type; `ARCHITECTURE.md:398-411` | Bounded manifest; identical frozen assignment to all three; controller-recomputed coverage |
+| CB-11 | Project lifecycle phase machine absent | `Storage.h`, `TurnOrchestrator.cpp` | CLOSED at source & native-test level: `ProjectLifecyclePhase` + `TransitionProjectLifecycle` + `AdvanceApprovedEpoch` (`LOCAL-VALIDATION` §68) |
+| CB-12 | RepositoryManifest absent | `RepositoryManifest.h/.cpp`, `WorkflowCoordinator.cpp` | CLOSED at source & native-test level: `RepositoryManifestBuilder` + `FreezeAllThreeAssignments` (`LOCAL-VALIDATION` §68) |
 | CB-13 | R05 retention classes | `Storage.cpp:3142-3146` | Evaluation separate from deletion; reference recheck; durable intent; restart recovery |
-| CB-14 | Runtime schema conformance absent | `docs/contracts/schemas/v1/*.json` consumed by nothing at runtime | Each enabled command has a closed payload schema and fixtures |
+| CB-14 | Runtime schema conformance absent | `RuntimeSchemaValidator.h/.cpp`, `WorkflowCoordinator.cpp` | CLOSED at source & native-test level: closed-shape v1 validator wired & tested in `validation_pub_tests` & `W-3` (`LOCAL-VALIDATION` §68) |
 | CB-15 | Pre-v8 backup restore (policy) | `Storage.cpp:16880,17038` | User decision |
 | CB-16 | ResearchAssignment never consumed (policy) | `Storage.cpp:13211` | User decision |
 | CB-17 | E2E recovery tests | tests | Exactly one contribution and one final projection after post-commit receipt loss |
-| CB-18 | Live three-CLI journey | — | BLOCKED: confinement + web tools (see environment-gated) |
+| CB-18 | Live three-CLI journey | `ExecutionKernel.cpp` | PARTIAL / BLOCKED: `LogonSid`+`Users`+`World` eliminates `0xC0000142` (`Claude Code CLI` passes `C-6` & live `ChatReadOnly` under `il=4096`), `Hermes` (`hermes_bootstrap`) & `KiloCode` (`lstat EPERM`) blocked under Low-IL |
 | CB-19 | OLE drag-drop criteria 11/12 | — | BLOCKED: foreground-owning launcher session |
 | CB-20 | MSI lifecycle/signing/I8, I3 certification | — | BLOCKED: elevation, signing identity, clean VM |
 

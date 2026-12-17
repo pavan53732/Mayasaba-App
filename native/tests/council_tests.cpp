@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -344,6 +345,9 @@ namespace
             if (tgt == Cli::Hermes) ci.targetClaimIds = { "C-H" };
             else if (tgt == Cli::KiloCode) ci.targetClaimIds = { "C-K" };
             else ci.targetClaimIds = { "C-C" };
+            // C11 Q2: a REFUTED_BY_EVIDENCE row may only cite evidence the
+            // critique itself is linked to, so the critique records its source.
+            ci.evidenceIds = { "E-SQLITE-1" };
             return ci;
         };
 
@@ -465,6 +469,255 @@ namespace
         EXPECT(sealRes.externalOutcome == ExternalRoundOutcome::Synthesized);
         EXPECT(sealRes.candidateOutcome.has_value());
         EXPECT(sealRes.candidateOutcome->allPositiveGatesPassed);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 11: Coverage dispositions prove the exact critique they name and a
+    // blocking objection prevents a positive seal.
+    // ------------------------------------------------------------------
+    void TestCoverageIdentityAndBlockingObjection()
+    {
+        auto tmp = MakeTempTestDir("m3-11");
+        TempDirCleanup cleanup{ tmp };
+        Storage storage(tmp / "council.db");
+        SqliteCouncilRepository repo(storage);
+        CouncilEngine engine(repo);
+
+        std::string const ctxDig = std::string(64, '0');
+
+        EvidenceRecord linkedEv;
+        linkedEv.evidenceId = "E-LINKED";
+        linkedEv.state = EvidenceState::Supported;
+        linkedEv.observationIdentity = "obs-linked";
+        EvidenceRecord unlinkedEv;
+        unlinkedEv.evidenceId = "E-UNLINKED";
+        unlinkedEv.state = EvidenceState::Supported;
+        unlinkedEv.observationIdentity = "obs-unlinked";
+        std::vector<EvidenceRecord> evStore = { linkedEv, unlinkedEv };
+
+        CreateDecisionPointRequest req;
+        req.projectId = "proj-council-11";
+        req.triggerClass = TriggerClass::LifecycleGate;
+        req.normalizedSubject = "Coverage identity";
+        req.questionEn = "Does the coverage matrix prove the exact critique it names?";
+        req.approvedEpoch = 1;
+        req.contextDigest = ctxDig;
+        req.baselineContractDigest = std::string(64, 'd');
+
+        auto ptRes = engine.CreateCouncilPoint(req);
+        EXPECT(ptRes.ok);
+        std::string const roundId = ptRes.initialRound->roundId;
+
+        std::array<SessionBaselineProof, kCliCount> baselines;
+        baselines[0] = { Cli::Hermes, "sess-h", 1, ctxDig, true };
+        baselines[1] = { Cli::KiloCode, "sess-k", 1, ctxDig, true };
+        baselines[2] = { Cli::ClaudeCode, "sess-c", 1, ctxDig, true };
+        EXPECT(engine.BeginProposalCollection(roundId, baselines).ok);
+
+        std::map<std::string, std::string> claimByPosition;
+        for (int i = 0; i < kCliCount; ++i)
+        {
+            auto const cli = static_cast<Cli>(i);
+            CouncilProposalInput p;
+            p.cli = cli;
+            p.sessionId = std::string("sess-") + CliKey(cli);
+            p.approvedEpoch = 1;
+            p.contextDigest = ctxDig;
+            p.optionTitleEn = "Isolated staging option";
+            p.rationaleEn = "Execute in isolated staging and validate before publication.";
+            p.expectedCostEn = "One bounded attempt.";
+            p.risksEn = "Low risk under directory isolation.";
+            p.reversibilityEn = "Reversible through the publication journal.";
+            ClaimInput cl;
+            cl.claimId = std::string("CLAIM-") + CliKey(cli);
+            cl.statementEn = "Valid English claim statement.";
+            cl.loadBearing = false;
+            p.claims.push_back(cl);
+            auto const propRes = engine.SubmitProposal(roundId, p);
+            if (!propRes.ok)
+            {
+                throw std::runtime_error("proposal refused [" + propRes.errorCode + "]: " + propRes.messageEn);
+            }
+            claimByPosition[propRes.round->proposals.back().positionId] = cl.claimId;
+        }
+        EXPECT(engine.FreezeProposalsAndAssignCritiques(roundId).ok);
+
+        auto roundOpt = repo.GetRound(roundId);
+        EXPECT(roundOpt.has_value());
+
+        auto const assignments = roundOpt->critiqueAssignments;
+        for (auto const& a : assignments)
+        {
+            CritiqueInput ci;
+            ci.reviewerCli = a.reviewerCli;
+            ci.targetCli = a.targetCli;
+            ci.targetPositionId = a.targetPositionId;
+            ci.targetClaimIds = { claimByPosition.at(a.targetPositionId) };
+            ci.approvedEpoch = 1;
+            ci.contextDigest = ctxDig;
+            ci.summaryEn = "Directed critique reviewing storage proposal design.";
+            ci.failureConditionEn = "Failure would manifest if disk write fails.";
+            ci.falsifiableCheckEn = "Verified by SQLite rollback journal or WAL recovery.";
+            ci.evidenceIds = { "E-LINKED" };
+            ci.blocksPositiveResult = roundOpt->critiques.empty();
+            auto const critRes = engine.SubmitDirectedCritique(roundId, ci);
+            EXPECT(critRes.ok);
+            roundOpt = critRes.round;
+        }
+        // The first submitted critique is the blocking objection.
+        EXPECT(engine.CloseCritiques(roundId).ok);
+
+        auto critRound = repo.GetRound(roundId);
+        EXPECT(critRound.has_value());
+        EXPECT(!critRound->critiques.empty());
+        std::string const blockingCritiqueId = critRound->critiques.front().critiqueId;
+        std::map<std::string, std::string> revisionForCritique;
+        for (auto const& c : critRound->critiques)
+        {
+            RebuttalInput rb;
+            rb.authorCli = c.targetCli;
+            rb.targetCritiqueId = c.critiqueId;
+            rb.targetPositionId = c.targetPositionId;
+            rb.approvedEpoch = 1;
+            rb.contextDigest = ctxDig;
+            rb.rebuttalEn = "Reviewer acknowledges peer critique and confirms atomic persistence design.";
+            rb.createRevision = true;
+            rb.revisedRationaleEn = "All three CLIs agreed SQLite provides reliable and atomic persistence.";
+            auto const rebRes = engine.SubmitRebuttal(roundId, rb);
+            EXPECT(rebRes.ok);
+            EXPECT(!rebRes.round->revisions.empty());
+            revisionForCritique[c.critiqueId] = rebRes.round->revisions.back().revisionId;
+        }
+        EXPECT(engine.CloseRebuttals(roundId).ok);
+
+        auto synRound = repo.GetRound(roundId);
+        EXPECT(synRound.has_value());
+        SynthesisInput syn;
+        syn.chairCli = synRound->roles.chairProposer;
+        syn.approvedEpoch = 1;
+        syn.contextDigest = ctxDig;
+        for (auto const& p : synRound->proposals) syn.survivingPositionIds.push_back(p.positionId);
+        syn.summaryEn = "Consensus reached: Adopt SQLite with WAL mode for local controller persistence.";
+        syn.rationaleEn = "All three CLIs agreed SQLite provides reliable and atomic persistence.";
+        syn.proposedResolutionEn = "Implement Layer 13 storage with winsqlite3 and WAL mode.";
+
+        auto buildCoverage = [&](std::string const& mode) {
+            std::vector<DirectedCritiqueCoverage> rows;
+            for (auto const& c : synRound->critiques)
+            {
+                DirectedCritiqueCoverage cov;
+                cov.slot = c.slot;
+                cov.critiqueId = c.critiqueId;
+                cov.targetPositionId = c.targetPositionId;
+                cov.targetClaimIds = c.targetClaimIds;
+                cov.contextDigest = ctxDig;
+                cov.checksSummaryEn = "Critique resolved by verified independent SQLite test evidence.";
+                if (mode == "crossed")
+                {
+                    cov.disposition = CritiqueDisposition::ResolvedByRevision;
+                    for (auto const& other : synRound->critiques)
+                    {
+                        if (other.critiqueId != c.critiqueId && other.targetPositionId == c.targetPositionId)
+                        {
+                            cov.successorRevisionId = revisionForCritique.at(other.critiqueId);
+                            break;
+                        }
+                    }
+                }
+                else if (mode == "claims")
+                {
+                    cov.disposition = CritiqueDisposition::ResolvedByRevision;
+                    cov.successorRevisionId = revisionForCritique.at(c.critiqueId);
+                    cov.targetClaimIds.clear();
+                }
+                else if (mode == "unlinked")
+                {
+                    cov.disposition = CritiqueDisposition::RefutedByEvidence;
+                    cov.evidenceIds = { "E-UNLINKED" };
+                }
+                else // linked
+                {
+                    cov.disposition = CritiqueDisposition::RefutedByEvidence;
+                    cov.evidenceIds = { "E-LINKED" };
+                }
+                rows.push_back(std::move(cov));
+            }
+            return rows;
+        };
+
+        auto attempt = [&](std::string const& mode) {
+            SynthesisInput s = syn;
+            s.coverageMatrix = buildCoverage(mode);
+            return engine.SubmitSynthesis(roundId, s, evStore);
+        };
+
+        // A revision of the same position whose rebuttal answers a DIFFERENT
+        // critique must not resolve this one.
+        EXPECT(!attempt("crossed").ok);
+        // A row naming other claim IDs is not a row for this critique.
+        EXPECT(!attempt("claims").ok);
+        // Supported evidence the critique never cited cannot refute it.
+        EXPECT(!attempt("unlinked").ok);
+        // The exact linked chain is accepted.
+        EXPECT(attempt("linked").ok);
+
+        auto sealedRound = repo.GetRound(roundId);
+        EXPECT(sealedRound.has_value() && sealedRound->synthesis.has_value());
+        std::string const synId = sealedRound->synthesis->synthesisId;
+        std::string const synDigest = sealedRound->synthesis->synthesisDigest;
+        std::string const covDigest = sealedRound->synthesis->coverageDigest;
+        for (int i = 0; i < kCliCount; ++i)
+        {
+            auto const cli = static_cast<Cli>(i);
+            if (cli == sealedRound->roles.chairProposer) continue;
+            SynthesisReviewInput rv;
+            rv.reviewerCli = cli;
+            rv.synthesisId = synId;
+            rv.synthesisDigest = synDigest;
+            rv.coverageDigest = covDigest;
+            rv.approvedEpoch = 1;
+            rv.contextDigest = ctxDig;
+            rv.disposition = SynthesisReviewDisposition::Accept;
+            rv.notesEn = "Kilo Code agrees with SQLite synthesis.";
+            EXPECT(engine.SubmitSynthesisReview(roundId, rv).ok);
+        }
+
+        RoundSealEvaluationInput sealInput;
+        sealInput.authorityValid = true;
+        sealInput.evidenceStore = evStore;
+
+        // Positive control: the blocking critique is genuinely resolved.
+        auto const positive = engine.SealCouncilRound(roundId, sealInput);
+        EXPECT(positive.sealed);
+        EXPECT(positive.externalOutcome == ExternalRoundOutcome::Synthesized);
+        EXPECT(positive.candidateOutcome.has_value());
+
+        // Re-seal a round whose blocking critique now points at another
+        // critique's revision: C02:61 forbids a positive result.
+        auto mutated = *repo.GetRound(roundId);
+        EXPECT(mutated.synthesis.has_value());
+        for (auto& cov : mutated.synthesis->coverageMatrix)
+        {
+            if (cov.critiqueId != blockingCritiqueId) continue;
+            cov.disposition = CritiqueDisposition::ResolvedByRevision;
+            for (auto const& other : mutated.critiques)
+            {
+                if (other.critiqueId != blockingCritiqueId &&
+                    other.targetPositionId == cov.targetPositionId)
+                {
+                    cov.successorRevisionId = revisionForCritique.at(other.critiqueId);
+                    break;
+                }
+            }
+            break;
+        }
+        std::string saveErr;
+        EXPECT(repo.SaveRound(mutated, saveErr));
+
+        auto const blocked = engine.SealCouncilRound(roundId, sealInput);
+        EXPECT(!blocked.candidateOutcome.has_value());
+        EXPECT(blocked.externalOutcome != ExternalRoundOutcome::Synthesized);
+        EXPECT(blocked.externalOutcome != ExternalRoundOutcome::Converged);
     }
 
     // ------------------------------------------------------------------
@@ -1957,6 +2210,7 @@ int main()
     Run("M3-9", "Context coverage is derived from validated manifest evidence", TestContextCoverageIsDerived);
     Run("M3-10", "Context snapshot defaults, evidence immutability and session-bound barrier",
         TestContextSnapshotEvidenceGuards);
+    Run("M3-11", "Coverage identity chain and blocking objection seal", TestCoverageIdentityAndBlockingObjection);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

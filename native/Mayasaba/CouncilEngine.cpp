@@ -810,6 +810,86 @@ namespace mayasaba::council
     }
 
     // ------------------------------------------------------------------
+    // C11 coverage proof helpers
+    // ------------------------------------------------------------------
+
+    namespace
+    {
+        bool SameIdSet(std::vector<std::string> a, std::vector<std::string> b)
+        {
+            auto normalize = [](std::vector<std::string>& v) {
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+            };
+            normalize(a);
+            normalize(b);
+            return a == b;
+        }
+
+        // C11 Q2/Q6: a coverage disposition is a claim about ONE exact critique
+        // and is accepted only when the recorded records prove that critique.
+        // RESOLVED_BY_REVISION needs the revision -> rebuttal -> critique chain
+        // (the revision's own rebuttal must answer this critique, on its target
+        // position and claims); REFUTED_BY_EVIDENCE needs supported evidence the
+        // critique itself cited. A revision that merely shares a predecessor
+        // position with the critique is not a resolution of it.
+        bool CoverageDispositionProven(
+            CouncilRoundRecord const& round,
+            DirectedCritiqueCoverage const& cov,
+            CritiqueRecord const& critique,
+            std::vector<EvidenceRecord> const& evidenceStore)
+        {
+            if (cov.targetPositionId != critique.targetPositionId) return false;
+            if (!SameIdSet(cov.targetClaimIds, critique.targetClaimIds)) return false;
+
+            if (cov.disposition == CritiqueDisposition::ResolvedByRevision)
+            {
+                PositionRevision const* revision = nullptr;
+                for (auto const& rev : round.revisions)
+                {
+                    if (rev.revisionId == cov.successorRevisionId) { revision = &rev; break; }
+                }
+                if (!revision || revision->predecessorPositionId != critique.targetPositionId) return false;
+
+                RebuttalRecord const* rebuttal = nullptr;
+                for (auto const& reb : round.rebuttals)
+                {
+                    if (reb.rebuttalId == revision->rebuttalId) { rebuttal = &reb; break; }
+                }
+                if (!rebuttal) return false;
+                return rebuttal->targetCritiqueId == critique.critiqueId &&
+                    rebuttal->targetPositionId == critique.targetPositionId;
+            }
+
+            if (cov.disposition == CritiqueDisposition::RefutedByEvidence)
+            {
+                if (cov.evidenceIds.empty() || critique.evidenceIds.empty()) return false;
+                for (auto const& evidenceId : cov.evidenceIds)
+                {
+                    if (std::find(critique.evidenceIds.begin(), critique.evidenceIds.end(), evidenceId) ==
+                        critique.evidenceIds.end())
+                    {
+                        return false;
+                    }
+                    bool supported = false;
+                    for (auto const& ev : evidenceStore)
+                    {
+                        if (ev.evidenceId == evidenceId && ev.state == EvidenceState::Supported)
+                        {
+                            supported = true;
+                            break;
+                        }
+                    }
+                    if (!supported) return false;
+                }
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Enum Text Helpers
     // ------------------------------------------------------------------
 
@@ -2435,45 +2515,26 @@ namespace mayasaba::council
                 return res;
             }
 
-            // Disposition-specific C11 proof checks (prevents CQ04 misquotation!)
-            if (cov.disposition == CritiqueDisposition::ResolvedByRevision)
+            // C11 Q2: target claim IDs are part of the row's identity, not
+            // decoration; a row that names other claims does not cover this
+            // critique.
+            if (!SameIdSet(cov.targetClaimIds, actualCritique->targetClaimIds))
             {
-                bool validRev = false;
-                for (auto const& rev : round.revisions)
-                {
-                    if (rev.revisionId == cov.successorRevisionId &&
-                        rev.predecessorPositionId == cov.targetPositionId)
-                    {
-                        validRev = true;
-                        break;
-                    }
-                }
-                if (!validRev)
-                {
-                    res.errorCode = "QUALITY_REFUSED";
-                    res.messageEn = "RESOLVED_BY_REVISION requires a verified immutable successor revision in this round.";
-                    return res;
-                }
+                res.errorCode = "QUALITY_REFUSED";
+                res.messageEn = "Coverage row target claim IDs mismatch the frozen critique.";
+                return res;
             }
-            else if (cov.disposition == CritiqueDisposition::RefutedByEvidence)
+
+            // Disposition-specific C11 proof checks (prevents CQ04 misquotation!)
+            if (cov.disposition == CritiqueDisposition::ResolvedByRevision ||
+                cov.disposition == CritiqueDisposition::RefutedByEvidence)
             {
-                bool hasSupportedEvidence = false;
-                for (auto const& evId : cov.evidenceIds)
-                {
-                    for (auto const& ev : evidenceStore)
-                    {
-                        if (ev.evidenceId == evId && ev.state == EvidenceState::Supported)
-                        {
-                            hasSupportedEvidence = true;
-                            break;
-                        }
-                    }
-                    if (hasSupportedEvidence) break;
-                }
-                if (!hasSupportedEvidence)
+                if (!CoverageDispositionProven(round, cov, *actualCritique, evidenceStore))
                 {
                     res.errorCode = "QUALITY_REFUSED";
-                    res.messageEn = "REFUTED_BY_EVIDENCE requires supported independent evidence.";
+                    res.messageEn = cov.disposition == CritiqueDisposition::ResolvedByRevision
+                        ? "RESOLVED_BY_REVISION requires the successor revision's rebuttal to answer this exact critique."
+                        : "REFUTED_BY_EVIDENCE requires supported evidence linked to this exact critique.";
                     return res;
                 }
             }
@@ -2991,8 +3052,36 @@ namespace mayasaba::council
             return res;
         }
 
+        // C02:61 / C11 Q6: an unaddressed blocking objection cannot become a
+        // positive synthesis or fixpoint. A blocking critique counts as
+        // addressed only when its coverage row proves this exact critique was
+        // resolved (the revision's rebuttal answers it, or the critique's own
+        // cited evidence is supported); a row naming another critique's
+        // revision is not a resolution.
+        bool blockingObjectionUnresolved = false;
+        for (auto const& critique : round.critiques)
+        {
+            if (!critique.blocksPositiveResult) continue;
+            bool proven = false;
+            if (round.synthesis.has_value())
+            {
+                for (auto const& cov : round.synthesis->coverageMatrix)
+                {
+                    if (cov.critiqueId != critique.critiqueId || cov.slot != critique.slot) continue;
+                    proven = CoverageDispositionProven(round, cov, critique, evalInput.evidenceStore);
+                    break;
+                }
+            }
+            if (!proven)
+            {
+                blockingObjectionUnresolved = true;
+                break;
+            }
+        }
+
         // Check unresolved challenges from coverage matrix or rebuttals
-        bool const hasUnresolvedChallenges = !unresolvedChallenges.empty() || synthesisRevisionRequested;
+        bool const hasUnresolvedChallenges =
+            !unresolvedChallenges.empty() || synthesisRevisionRequested || blockingObjectionUnresolved;
 
         // ------------------------------------------------------------------
         // D-03 Priority 7: Eligible reviewed synthesis

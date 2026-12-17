@@ -9,7 +9,9 @@
 #include "../Mayasaba/CouncilComparisonProjection.h"
 
 #include <iostream>
+#include <set>
 #include <string>
+#include <utility>
 
 namespace
 {
@@ -55,11 +57,23 @@ namespace
             round.proposals.push_back(position);
         }
 
+        // Each critique gets the distinct directed pair its slot names. The pairs
+        // are written out here rather than derived from CritiqueSlotEndpoints so
+        // the fixture is not built from the code under test.
+        std::pair<Cli, Cli> const directedPairs[6] = {
+            { Cli::Hermes, Cli::KiloCode },   { Cli::Hermes, Cli::ClaudeCode },
+            { Cli::KiloCode, Cli::Hermes },   { Cli::KiloCode, Cli::ClaudeCode },
+            { Cli::ClaudeCode, Cli::Hermes }, { Cli::ClaudeCode, Cli::KiloCode },
+        };
         for (int i = 0; i < 6; ++i)
         {
             CritiqueRecord critique;
             critique.slot = static_cast<CritiqueSlot>(i);
             critique.critiqueId = "crit-" + std::to_string(i);
+            critique.reviewerCli = directedPairs[i].first;
+            critique.targetCli = directedPairs[i].second;
+            critique.targetPositionId = std::string{ "pos-" } +
+                (critique.targetCli == Cli::Hermes ? "h" : critique.targetCli == Cli::KiloCode ? "k" : "c");
             critique.summaryEn = "The claim is not supported by the cited check.";
             critique.failureConditionEn = "If the check cannot fail, it proves nothing.";
             critique.falsifiableCheckEn = "Run the check against a known-bad input.";
@@ -139,14 +153,61 @@ int main()
         Expect(view.summaryEn.find("2/2 non-chair reviews") != std::string::npos, "the summary counts reviews");
     }
 
-    // 2. The chair is marked and every directed pair appears exactly once.
+    // 2. The chair is marked, and every directed pair appears exactly once.
+    //    Each critique contributes exactly one row whose label is precisely the
+    //    pair label ("A critiques B"); the other three rows extend it. Counting
+    //    those summary rows per expected pair measures the pair set itself,
+    //    which a bare row count cannot.
     {
         auto const view = ProjectCouncilRound(CompleteRound());
-        bool chairMarked = false;
+        using Pair = std::pair<Cli, Cli>;
+        Pair const expected[6] = {
+            { Cli::Hermes, Cli::KiloCode },   { Cli::Hermes, Cli::ClaudeCode },
+            { Cli::KiloCode, Cli::Hermes },   { Cli::KiloCode, Cli::ClaudeCode },
+            { Cli::ClaudeCode, Cli::Hermes }, { Cli::ClaudeCode, Cli::KiloCode },
+        };
+        auto const pairLabel = [](Pair const& pair) {
+            return mayasaba::ui::detail::CliLabel(pair.first) + " critiques " +
+                   mayasaba::ui::detail::CliLabel(pair.second);
+        };
+
+        for (auto const& pair : expected)
+        {
+            int summaryRows = 0;
+            for (auto const& row : view.rows)
+                if (row.section == "Cross-critiques" && row.label == pairLabel(pair)) ++summaryRows;
+            Expect(summaryRows == 1, "directed pair appears exactly once: " + pairLabel(pair));
+        }
+
+        bool onlyExpectedPairs = true;
         for (auto const& row : view.rows)
-            if (row.value.find("(chair)") != std::string::npos || row.label.find("(chair)") != std::string::npos)
-                chairMarked = true;
-        Expect(chairMarked, "the chair proposal is marked");
+        {
+            if (row.section != "Cross-critiques") continue;
+            bool attributed = false;
+            for (auto const& pair : expected)
+                if (row.label.rfind(pairLabel(pair), 0) == 0) attributed = true;
+            if (!attributed) onlyExpectedPairs = false;
+        }
+        Expect(onlyExpectedPairs, "every cross-critique row is attributed to one of the six directed pairs");
+
+        // The chair mark must cover the chair's proposal rows and nothing else.
+        for (auto const& source : { "pos-h", "pos-k", "pos-c" })
+        {
+            int marked = 0;
+            int proposalRows = 0;
+            for (auto const& row : view.rows)
+            {
+                if (row.section != "Proposals" || row.sourceId != source) continue;
+                ++proposalRows;
+                if (row.label.find("(chair)") != std::string::npos ||
+                    row.value.find("(chair)") != std::string::npos)
+                    ++marked;
+            }
+            if (std::string{ source } == "pos-h")
+                Expect(proposalRows > 0 && marked == proposalRows, "every chair proposal row is marked");
+            else
+                Expect(marked == 0, std::string{ "no non-chair proposal row is marked: " } + source);
+        }
         Expect(CountRows(view, "Cross-critiques") == 6 * 4, "six critiques each contribute four rows");
     }
 

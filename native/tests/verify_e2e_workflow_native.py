@@ -180,7 +180,7 @@ def run_e2e():
             "SELECT phase FROM workflow_runs WHERE project_id = ?;",
             (BETA_PROJECT_ID,),
             lambda rows: any(r[0] == "AWAITING_PLAN_APPROVAL" for r in rows),
-            timeout=45.0,
+            timeout=90.0,
             desc="workflow AWAITING_PLAN_APPROVAL",
         )
 
@@ -255,7 +255,7 @@ def run_e2e():
             "SELECT COUNT(*) FROM workflow_runs WHERE project_id = ? AND phase = 'AWAITING_PLAN_APPROVAL';",
             (BETA_PROJECT_ID,),
             lambda rows: rows[0][0] >= 1,
-            timeout=45.0,
+            timeout=90.0,
             desc="workflow B AWAITING_PLAN_APPROVAL",
         )
 

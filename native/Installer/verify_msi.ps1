@@ -11,14 +11,20 @@
     The negative msiexec /i step is lifecycle-class, not inherently non-destructive: it is
     expected to be refused before InstallInitialize by the product's own LaunchConditions,
     so a broken condition would install the product on this host. The script itself writes
-    no registry value, and it hashes %LOCALAPPDATA%\Mayasaba\mayasaba.db before and after to
-    prove the run did not touch it.
+    no registry value, and it hashes %LOCALAPPDATA%\Mayasaba\mayasaba.db and its -wal/-shm
+    companions before and after to prove the run did not touch them.
+
+    Raw msiexec/WiX logs are retained under out\ (or -LogDir) before the staging directory
+    is removed, so a printed PASS can be re-checked afterwards. The final summary is
+    conditional: a skipped check (wix.exe absent) or an inconclusive UIA probe is reported
+    as such and the script exits non-zero instead of printing an all-pass line.
 #>
 [CmdletBinding()]
 param(
     [string]$MsiPath = "",
     [string]$ReleaseDir = "",
-    [string]$WixExe = "$env:USERPROFILE\.dotnet\tools\wix.exe"
+    [string]$WixExe = "$env:USERPROFILE\.dotnet\tools\wix.exe",
+    [string]$LogDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,16 +44,39 @@ if (-not (Test-Path $ReleaseDir)) { throw "ReleaseDir not found: $ReleaseDir" }
 $MsiPath = (Resolve-Path $MsiPath).Path
 $ReleaseDir = (Resolve-Path $ReleaseDir).Path
 
+if ([string]::IsNullOrWhiteSpace($LogDir)) {
+    $LogDir = Join-Path $installerDir "out"
+}
+if (-not (Test-Path $LogDir)) {
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+}
+$LogDir = (Resolve-Path $LogDir).Path
+$retainedLogDir = Join-Path $LogDir ("verify-msi-" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+
+function Get-OptionalFileHash([string]$path) {
+    if (Test-Path $path) { return (Get-FileHash -Path $path -Algorithm SHA256).Hash }
+    return "ABSENT"
+}
+
 $prodDb = Join-Path $env:LOCALAPPDATA "Mayasaba\mayasaba.db"
-$prodHashBefore = if (Test-Path $prodDb) { (Get-FileHash $prodDb -Algorithm SHA256).Hash } else { "ABSENT" }
+$prodDbBefore = Get-OptionalFileHash $prodDb
+$prodWalBefore = Get-OptionalFileHash "$prodDb-wal"
+$prodShmBefore = Get-OptionalFileHash "$prodDb-shm"
 $msiHash = (Get-FileHash $MsiPath -Algorithm SHA256).Hash
 $msiSize = (Get-Item $MsiPath).Length
+
+# Checks that did not run or could not reach a verdict. These are never folded into a
+# PASS line: the final summary is conditional on both lists being empty.
+$skippedChecks = New-Object System.Collections.Generic.List[string]
+$inconclusiveChecks = New-Object System.Collections.Generic.List[string]
 
 Write-Host "=== Mayasaba MSI Non-Destructive Verification ==="
 Write-Host "MSI Path       : $MsiPath"
 Write-Host "MSI Size       : $msiSize bytes"
 Write-Host "MSI SHA-256    : $msiHash"
-Write-Host "Prod DB Before : $prodHashBefore"
+Write-Host "Prod DB Before : $prodDbBefore"
+Write-Host "Prod WAL Before: $prodWalBefore"
+Write-Host "Prod SHM Before: $prodShmBefore"
 
 # 1. WiX ICE validation
 if (Test-Path $WixExe) {
@@ -58,7 +87,8 @@ if (Test-Path $WixExe) {
     }
     Write-Host "  PASS: wix msi validate exited 0 (no ICE errors; warnings, if any, are printed above)"
 } else {
-    Write-Warning "wix.exe not found at $WixExe; skipping ICE validation. V1 is NOT_RUN for this run, not passed."
+    $skippedChecks.Add("ICE validation: wix.exe not found at $WixExe")
+    Write-Warning "wix.exe not found at $WixExe; skipping ICE validation. NOT_RUN for this run, not passed."
 }
 
 # 2. Inspect MSI database tables via WindowsInstaller.Installer COM
@@ -185,13 +215,13 @@ $fileNames = $files | ForEach-Object {
     $raw = $_[2]
     if ($raw -match "\|(.+)$") { $Matches[1] } else { $raw }
 }
-foreach ($forbidden in @("Mayasaba.pdb","Mayasaba.lib","Mayasaba.exp")) {
+foreach ($forbidden in @("Mayasaba.pdb","Mayasaba.lib","Mayasaba.exp","Mayasaba.map")) {
     if ($fileNames -contains $forbidden) { throw "Build-only file $forbidden must not be packaged in MSI" }
 }
 foreach ($required in @("Mayasaba.exe","App.xbf","MainWindow.xbf","Mayasaba.pri","Microsoft.ui.xaml.dll","Microsoft.UI.Xaml.Controls.dll","Microsoft.WindowsAppRuntime.dll","Microsoft.WindowsAppRuntime.Bootstrap.dll","DirectML.dll","onnxruntime.dll","NoiseAsset_256X256_PNG.png","Microsoft.ui.xaml.dll.mui")) {
     if ($fileNames -notcontains $required) { throw "Required runtime file $required missing from MSI File table" }
 }
-Write-Host "  PASS: All required WinAppSDK + Mayasaba runtime files present; PDB/LIB/EXP excluded"
+Write-Host "  PASS: All required WinAppSDK + Mayasaba runtime files present; PDB/LIB/EXP/MAP excluded"
 
 [System.Runtime.Interopservices.Marshal]::ReleaseComObject($db) | Out-Null
 
@@ -286,16 +316,29 @@ try {
         throw "Extracted file count ($($extractedFiles.Count)) differs from MSI File table count ($($files.Count))"
     }
 
-    foreach ($checkFile in @("Mayasaba.exe","App.xbf","MainWindow.xbf","Mayasaba.pri","Microsoft.UI.Xaml\Assets\NoiseAsset_256X256_PNG.png","en-us\Microsoft.ui.xaml.dll.mui")) {
-        $extItem = Join-Path $appDir $checkFile
-        $relItem = Join-Path $ReleaseDir $checkFile
-        if (-not (Test-Path $extItem)) { throw "Extracted file missing: $checkFile" }
-        $h1 = (Get-FileHash $extItem -Algorithm SHA256).Hash
-        $h2 = (Get-FileHash $relItem -Algorithm SHA256).Hash
-        if ($h1 -ne $h2) { throw "Hash mismatch for $checkFile ($h1 != $h2)" }
+    # Bind EVERY extracted file to the current Release payload. The count check above only
+    # proves that extraction agrees with the MSI's own File table, so a stale DLL that is
+    # still listed there would pass unnoticed; hashing each extracted file against
+    # ReleaseDir is what detects a payload that no longer matches the build.
+    $payloadMismatches = New-Object System.Collections.Generic.List[string]
+    foreach ($extFile in $extractedFiles) {
+        $relativePath = $extFile.FullName.Substring($appDir.Length).TrimStart('\')
+        $relItem = Join-Path $ReleaseDir $relativePath
+        if (-not (Test-Path -LiteralPath $relItem -PathType Leaf)) {
+            $payloadMismatches.Add("missing from Release payload: $relativePath")
+            continue
+        }
+        $h1 = (Get-FileHash -LiteralPath $extFile.FullName -Algorithm SHA256).Hash
+        $h2 = (Get-FileHash -LiteralPath $relItem -Algorithm SHA256).Hash
+        if ($h1 -ne $h2) {
+            $payloadMismatches.Add("hash mismatch: $relativePath ($h1 != $h2)")
+        }
+    }
+    if ($payloadMismatches.Count -gt 0) {
+        throw ("Payload binding failed for $($payloadMismatches.Count) of $($extractedFiles.Count) extracted files:`n  " + ($payloadMismatches -join "`n  "))
     }
     $exeHash = (Get-FileHash (Join-Path $appDir "Mayasaba.exe") -Algorithm SHA256).Hash
-    Write-Host "  PASS: All $($extractedFiles.Count) files extracted cleanly; Mayasaba.exe SHA-256 = $exeHash"
+    Write-Host "  PASS: All $($extractedFiles.Count) extracted files match the current Release payload (SHA-256); Mayasaba.exe SHA-256 = $exeHash"
 
     # 6. Standalone WinUI launch from extracted clean directory (neutral cwd + isolated MAYASABA_STORE_PATH)
     Write-Host "`n[6/6] Testing standalone launch of Mayasaba.exe from extracted layout..."
@@ -329,26 +372,31 @@ try {
             throw "Isolated store database was not created at $isolatedDb"
         }
 
-        $uiaSummary = "UIAutomation unavailable"
+        # UI Automation is its own verdict. A probe that cannot run is INCONCLUSIVE,
+        # never folded into the launch PASS: an empty summary would otherwise read as
+        # "the UI tree was inspected and looked fine".
+        $uiaVerdict = "INCONCLUSIVE"
+        $uiaSummary = "probe did not produce a result"
         try {
             Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
             Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
             $root = [System.Windows.Automation.AutomationElement]::FromHandle($appProc.MainWindowHandle)
-            if ($root) {
-                $btns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
-                $btnNames = @()
-                for ($i = 0; $i -lt $btns.Count; $i++) {
-                    $n = $btns.Item($i).Current.Name
-                    if ($n) { $btnNames += $n }
-                }
-                $uiaSummary = "Root='$($root.Current.Name)' Buttons=[$($btnNames -join ', ')]"
+            if (-not $root) { throw "AutomationElement.FromHandle returned null for HWND $($appProc.MainWindowHandle)" }
+            $btns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+            $btnNames = @()
+            for ($i = 0; $i -lt $btns.Count; $i++) {
+                $n = $btns.Item($i).Current.Name
+                if ($n) { $btnNames += $n }
             }
+            $uiaSummary = "Root='$($root.Current.Name)' Buttons=[$($btnNames -join ', ')]"
+            $uiaVerdict = "PASS"
         } catch {
-            $uiaSummary = "UIAutomation probe error: $($_.Exception.Message)"
+            $uiaSummary = "probe error: $($_.Exception.Message)"
+            $inconclusiveChecks.Add("UI Automation probe: $($_.Exception.Message)")
         }
 
         Write-Host "  PASS: Standalone launch PID=$($appProc.Id) Responding=$($appProc.Responding) HWND=$($appProc.MainWindowHandle)"
-        Write-Host "  UI Automation: $uiaSummary"
+        Write-Host "  UI Automation: $uiaVerdict - $uiaSummary"
         Write-Host "  Isolated DB created: $isolatedDb ($((Get-Item $isolatedDb).Length) bytes)"
     }
     finally {
@@ -362,15 +410,42 @@ try {
     }
 }
 finally {
-    $prodHashAfter = if (Test-Path $prodDb) { (Get-FileHash $prodDb -Algorithm SHA256).Hash } else { "ABSENT" }
-    Write-Host "`nProd DB After  : $prodHashAfter"
-    # $stageRoot holds every raw msiexec/WiX log this run produced. Deleting it here means
-    # a PASS printed above cannot be re-checked afterwards: copy the logs out before the
-    # run ends if they are evidence that must be retained.
-    Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
-    if ($prodHashBefore -ne $prodHashAfter) {
-        throw "CRITICAL: Production database SHA-256 changed ($prodHashBefore -> $prodHashAfter)!"
+    $prodDbAfter = Get-OptionalFileHash $prodDb
+    $prodWalAfter = Get-OptionalFileHash "$prodDb-wal"
+    $prodShmAfter = Get-OptionalFileHash "$prodDb-shm"
+    Write-Host "`nProd DB After  : $prodDbAfter"
+    Write-Host "Prod WAL After : $prodWalAfter"
+    Write-Host "Prod SHM After : $prodShmAfter"
+
+    # Retain the raw msiexec/WiX logs before the staging tree is removed, so a PASS
+    # printed above can still be re-checked afterwards.
+    if (Test-Path $stageRoot) {
+        $logFiles = @(Get-ChildItem -Path $stageRoot -Recurse -File -Filter *.log -ErrorAction SilentlyContinue)
+        if ($logFiles.Count -gt 0) {
+            foreach ($lf in $logFiles) {
+                $relLog = $lf.FullName.Substring($stageRoot.Length).TrimStart('\')
+                $destLog = Join-Path $retainedLogDir $relLog
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destLog) | Out-Null
+                Copy-Item -Path $lf.FullName -Destination $destLog -Force
+            }
+            Write-Host "Retained logs  : $retainedLogDir ($($logFiles.Count) file(s))"
+        } else {
+            Write-Host "Retained logs  : none produced (no .log files under $stageRoot)"
+        }
+        Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
+    }
+
+    if ($prodDbBefore -ne $prodDbAfter -or $prodWalBefore -ne $prodWalAfter -or $prodShmBefore -ne $prodShmAfter) {
+        throw "CRITICAL: Production database files changed! db=($prodDbBefore->$prodDbAfter) wal=($prodWalBefore->$prodWalAfter) shm=($prodShmBefore->$prodShmAfter)"
     }
 }
 
-Write-Host "`nALL MSI VERIFICATION CHECKS PASSED (negative msiexec /i refusal, msiexec /a extraction, isolated launch)."
+if ($skippedChecks.Count -eq 0 -and $inconclusiveChecks.Count -eq 0) {
+    Write-Host "`nALL MSI VERIFICATION CHECKS PASSED (negative msiexec /i refusal, msiexec /a extraction, isolated launch; every payload file bound to ReleaseDir)."
+} else {
+    Write-Warning "MSI verification did NOT fully pass:"
+    foreach ($s in $skippedChecks) { Write-Warning "  NOT_RUN      : $s" }
+    foreach ($i in $inconclusiveChecks) { Write-Warning "  INCONCLUSIVE : $i" }
+    Write-Warning "Raw logs, if any, are under $LogDir. Do not read this run as an all-pass."
+    exit 1
+}

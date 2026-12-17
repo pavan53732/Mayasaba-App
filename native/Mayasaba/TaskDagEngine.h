@@ -211,6 +211,10 @@ namespace mayasaba::tasks
         CommandOutcome CancelTask(std::string const& taskId, std::uint64_t expectedRecordVersion, bool effectsCeased);
         CommandOutcome BlockTask(std::string const& taskId, std::uint64_t expectedRecordVersion, std::string const& reasonEn);
 
+        // Synchronizes an already-admitted durable lease from Storage into the
+        // in-memory TaskDagEngine projection without originating a second lease.
+        void SyncAdmittedLease(LeaseRecord const& lease);
+
         std::optional<TaskRecord> GetTask(std::string const& taskId) const;
         std::optional<LeaseRecord> GetLease(std::string const& leaseId) const;
         std::uint64_t CurrentFenceWatermark() const noexcept { return nextFencingVersion_; }

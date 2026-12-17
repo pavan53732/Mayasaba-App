@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <system_error>
 #include <unordered_set>
 
@@ -207,6 +208,13 @@ namespace mayasaba::evidence
                    firstSegment == ".staging" ||
                    firstSegment == ".mayasaba-journal";
         }
+
+        // Explicit bounds for canonicalizing the manifest. The document is
+        // generated locally, so bytes are the meaningful limit; the depth and
+        // member limits only have to sit above any real manifest.
+        constexpr std::size_t kManifestMaxBytes = 64u << 20;
+        constexpr std::size_t kManifestMaxDepth = 24;
+        constexpr std::size_t kManifestMaxCollectionMembers = 1000000;
     }
 
     std::string CurrentUtcTimestampMs()
@@ -533,44 +541,172 @@ namespace mayasaba::evidence
     EvidenceManifest EvidenceEngine::CollectManifest(CollectionRequest const& request,
                                                        std::vector<CitationRecord> const& citations)
     {
+        // Every entry the enumeration cannot read is recorded as unobserved
+        // evidence with an English diagnostic. Dropping it would let the
+        // manifest silently claim coverage it never had (AGENTS.md §11).
+        std::vector<ArtifactEvidence> enumerationFailures;
+        auto recordUnreadable = [&request, &enumerationFailures](fs::path const& path,
+                                                                 std::string const& relativePath,
+                                                                 std::error_code const& error)
+        {
+            ArtifactEvidence ev;
+            ev.evidenceId = NewUuid();
+            ev.provenance.projectId = request.projectId;
+            ev.provenance.taskId = request.taskId;
+            ev.provenance.attemptId = request.attemptId;
+            ev.provenance.fencingVersion = request.fencingVersion;
+            ev.provenance.workspacePath = PathToUtf8(request.workspaceRoot);
+            ev.provenance.relativePath = relativePath;
+            ev.provenance.observedUtc = CurrentUtcTimestampMs();
+            ev.artifactKind = "MISSING";
+            ev.isObserved = false;
+            ev.diagnosticEn = "Workspace enumeration could not read '" + relativePath + "' (" +
+                              (path == request.workspaceRoot ? std::string("workspace root") : std::string("entry")) +
+                              "): " + error.category().name() + " error " + std::to_string(error.value()) + ".";
+            enumerationFailures.push_back(std::move(ev));
+        };
+
         std::vector<std::string> targets = request.relativePaths;
         if (targets.empty())
         {
+            fs::path const root = request.workspaceRoot;
             std::error_code ec;
-            fs::path root = request.workspaceRoot;
-            if (fs::exists(root, ec) && fs::is_directory(root, ec))
+
+            struct PendingDirectory
             {
-                for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
-                     it != end && !ec; it.increment(ec))
+                fs::directory_iterator iterator;
+                fs::directory_iterator end;
+                std::string relativePrefix; // no trailing slash; empty at the root
+            };
+
+            bool const rootExists = fs::exists(root, ec);
+            if (ec || !rootExists)
+            {
+                recordUnreadable(root, ".",
+                    ec ? ec : std::make_error_code(std::errc::no_such_file_or_directory));
+            }
+            else if (bool const rootIsDirectory = fs::is_directory(root, ec); ec || !rootIsDirectory)
+            {
+                recordUnreadable(root, ".", ec ? ec : std::make_error_code(std::errc::not_a_directory));
+            }
+            else
+            {
+                // An explicit stack instead of recursive_directory_iterator:
+                // each directory open is a step we can attribute, refuse to
+                // follow, and record when it fails. No skip_permission_denied.
+                fs::directory_iterator first(root, ec);
+                if (ec)
                 {
-                    if (it->is_symlink(ec))
+                    recordUnreadable(root, ".", ec);
+                    ec.clear();
+                }
+                else
+                {
+                    std::vector<PendingDirectory> stack;
+                    stack.push_back(PendingDirectory{ std::move(first), fs::directory_iterator{}, std::string{} });
+                    while (!stack.empty())
                     {
-                        if (it->is_directory(ec)) it.disable_recursion_pending();
-                        continue;
+                        PendingDirectory& frame = stack.back();
+                        if (frame.iterator == frame.end)
+                        {
+                            stack.pop_back();
+                            continue;
+                        }
+
+                        fs::directory_entry const entry = *frame.iterator;
+                        std::string const relativePrefix = frame.relativePrefix;
+
+                        // Advance before processing the entry, so every branch
+                        // below makes progress. A failed increment leaves the
+                        // iterator untrustworthy, so that frame is abandoned -
+                        // but the failure itself is recorded, not skipped.
+                        frame.iterator.increment(ec);
+                        if (ec)
+                        {
+                            recordUnreadable(entry.path(),
+                                relativePrefix.empty() ? PathToUtf8(entry.path().filename())
+                                                       : relativePrefix + "/" + PathToUtf8(entry.path().filename()),
+                                ec);
+                            ec.clear();
+                            stack.pop_back();
+                            continue;
+                        }
+
+                        std::string const relativePath = relativePrefix.empty()
+                            ? PathToUtf8(entry.path().filename())
+                            : relativePrefix + "/" + PathToUtf8(entry.path().filename());
+
+                        bool const isSymlink = entry.is_symlink(ec);
+                        if (ec)
+                        {
+                            recordUnreadable(entry.path(), relativePath, ec);
+                            ec.clear();
+                            continue;
+                        }
+                        if (isSymlink)
+                        {
+                            continue; // never follow a link during enumeration
+                        }
+
+                        // Internal directories are excluded exactly as before:
+                        // by the first relative segment, for entries of any type.
+                        std::string_view const firstSeg = std::string_view(relativePath).substr(
+                            0, relativePath.find('/'));
+                        if (IsIgnoredRelativeSegment(firstSeg))
+                        {
+                            continue;
+                        }
+
+                        bool const isDirectory = entry.is_directory(ec);
+                        if (ec)
+                        {
+                            recordUnreadable(entry.path(), relativePath, ec);
+                            ec.clear();
+                            continue;
+                        }
+                        if (isDirectory)
+                        {
+                            fs::directory_iterator child(entry.path(), ec);
+                            if (ec)
+                            {
+                                recordUnreadable(entry.path(), relativePath, ec);
+                                ec.clear();
+                                continue;
+                            }
+                            stack.push_back(PendingDirectory{
+                                std::move(child), fs::directory_iterator{}, relativePath });
+                            continue;
+                        }
+
+                        bool const isRegular = entry.is_regular_file(ec);
+                        if (ec)
+                        {
+                            recordUnreadable(entry.path(), relativePath, ec);
+                            ec.clear();
+                            continue;
+                        }
+                        if (isRegular)
+                        {
+                            targets.push_back(relativePath);
+                        }
                     }
-                    fs::path rel = fs::relative(it->path(), root, ec);
-                    if (ec) continue;
-                    std::string relStr = PathToUtf8(rel);
-                    std::replace(relStr.begin(), relStr.end(), '\\', '/');
-                    auto firstSlash = relStr.find('/');
-                    std::string_view firstSeg = (firstSlash == std::string::npos)
-                        ? std::string_view(relStr)
-                        : std::string_view(relStr).substr(0, firstSlash);
-                    if (IsIgnoredRelativeSegment(firstSeg))
+                    if (ec)
                     {
-                        if (it->is_directory(ec)) it.disable_recursion_pending();
-                        continue;
-                    }
-                    if (it->is_regular_file(ec))
-                    {
-                        targets.push_back(std::move(relStr));
+                        // Defensive: an increment that fails and lands on the
+                        // end never enters the loop body, so check once after.
+                        recordUnreadable(root, ".", ec);
+                        ec.clear();
                     }
                 }
             }
         }
 
         std::vector<ArtifactEvidence> collected;
-        collected.reserve(targets.size());
+        collected.reserve(targets.size() + enumerationFailures.size());
+        for (auto& failure : enumerationFailures)
+        {
+            collected.push_back(std::move(failure));
+        }
         for (auto const& rel : targets)
         {
             collected.push_back(CollectWorkspaceFile(
@@ -662,6 +798,7 @@ namespace mayasaba::evidence
             json << "{";
             json << "\"artifact_kind\":" << JsonEscape(a.artifactKind) << ",";
             json << "\"byte_size\":" << a.byteSize << ",";
+            json << "\"diagnostic_en\":" << JsonEscape(a.diagnosticEn) << ",";
             json << "\"evidence_id\":" << JsonEscape(a.evidenceId) << ",";
             json << "\"file_identity\":" << JsonEscape(a.fileIdentity) << ",";
             json << "\"is_observed\":" << (a.isObserved ? "true" : "false") << ",";
@@ -695,17 +832,27 @@ namespace mayasaba::evidence
         json << "\"workspace_path\":" << JsonEscape(manifest.workspacePath);
         json << "}";
 
-        auto canon = mayasaba::canonical::Canonicalize(json.str());
-        if (canon.ok())
+        canonical::Limits limits;
+        limits.maxBytes = kManifestMaxBytes;
+        limits.maxDepth = kManifestMaxDepth;
+        limits.maxCollectionMembers = kManifestMaxCollectionMembers;
+        limits.maxStringBytes = kManifestMaxBytes;
+        auto canon = mayasaba::canonical::Canonicalize(json.str(), limits);
+        if (!canon.ok())
         {
-            manifest.manifestJson = std::move(canon.bytes);
+            // Never keep the raw bytes: a manifest that is not canonical has no
+            // authoritative hash, and hashing a near-miss would certify it.
+            throw std::runtime_error("Evidence manifest could not be canonicalized as mayasaba-jcs-1: " +
+                                     std::string(mayasaba::canonical::ErrorCodeText(canon.error)) + ".");
         }
-        else
-        {
-            manifest.manifestJson = json.str();
-        }
+        manifest.manifestJson = std::move(canon.bytes);
         auto digest = mayasaba::Sha256Hex(manifest.manifestJson);
-        manifest.manifestDigest = digest.value_or("");
+        if (!digest.has_value())
+        {
+            throw std::runtime_error("Evidence manifest SHA-256 digest could not be computed; "
+                                     "the manifest is refused rather than emitted with an unverified digest.");
+        }
+        manifest.manifestDigest = std::move(*digest);
 
         std::size_t observedCount = 0;
         for (auto const& a : manifest.artifacts)

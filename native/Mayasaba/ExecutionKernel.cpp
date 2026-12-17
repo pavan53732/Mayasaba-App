@@ -1348,11 +1348,56 @@ namespace mayasaba::kernel
             }
             PSID userSid = reinterpret_cast<TOKEN_USER const*>(userBuf.data())->User.Sid;
 
-            SID_AND_ATTRIBUTES restrictSids[2]{};
-            restrictSids[0].Sid = userSid;
-            restrictSids[0].Attributes = 0;
-            restrictSids[1].Sid = rawSandboxSid;
-            restrictSids[1].Attributes = 0;
+            DWORD groupsBufLen = 0;
+            GetTokenInformation(selfToken.value, TokenGroups, nullptr, 0, &groupsBufLen);
+            std::vector<BYTE> groupsBuf(groupsBufLen);
+            PSID logonSid = nullptr;
+            if (groupsBufLen > 0 && GetTokenInformation(selfToken.value, TokenGroups, groupsBuf.data(), groupsBufLen, &groupsBufLen))
+            {
+                auto const* groups = reinterpret_cast<TOKEN_GROUPS const*>(groupsBuf.data());
+                for (DWORD i = 0; i < groups->GroupCount; ++i)
+                {
+                    if ((groups->Groups[i].Attributes & SE_GROUP_LOGON_ID) != 0 &&
+                        groups->Groups[i].Sid != nullptr &&
+                        IsValidSid(groups->Groups[i].Sid))
+                    {
+                        logonSid = groups->Groups[i].Sid;
+                        break;
+                    }
+                }
+            }
+
+            DWORD usersSidSize = SECURITY_MAX_SID_SIZE;
+            std::vector<BYTE> usersSidBuf(usersSidSize);
+            PSID usersSid = nullptr;
+            if (CreateWellKnownSid(WinBuiltinUsersSid, nullptr, usersSidBuf.data(), &usersSidSize))
+            {
+                usersSid = usersSidBuf.data();
+            }
+
+            DWORD worldSidSize = SECURITY_MAX_SID_SIZE;
+            std::vector<BYTE> worldSidBuf(worldSidSize);
+            PSID worldSid = nullptr;
+            if (CreateWellKnownSid(WinWorldSid, nullptr, worldSidBuf.data(), &worldSidSize))
+            {
+                worldSid = worldSidBuf.data();
+            }
+
+            std::vector<SID_AND_ATTRIBUTES> restrictSids;
+            restrictSids.push_back(SID_AND_ATTRIBUTES{ userSid, 0 });
+            restrictSids.push_back(SID_AND_ATTRIBUTES{ rawSandboxSid, 0 });
+            if (logonSid != nullptr)
+            {
+                restrictSids.push_back(SID_AND_ATTRIBUTES{ logonSid, 0 });
+            }
+            if (usersSid != nullptr)
+            {
+                restrictSids.push_back(SID_AND_ATTRIBUTES{ usersSid, 0 });
+            }
+            if (worldSid != nullptr)
+            {
+                restrictSids.push_back(SID_AND_ATTRIBUTES{ worldSid, 0 });
+            }
 
             HANDLE rawRestricted = nullptr;
             if (!CreateRestrictedToken(
@@ -1360,7 +1405,7 @@ namespace mayasaba::kernel
                     DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
                     0, nullptr,
                     0, nullptr,
-                    2, restrictSids,
+                    static_cast<DWORD>(restrictSids.size()), restrictSids.data(),
                     &rawRestricted))
             {
                 return fail(Error::ConfinementSetupFailed,

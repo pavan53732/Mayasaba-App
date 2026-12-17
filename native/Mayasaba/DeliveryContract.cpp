@@ -44,6 +44,7 @@ namespace mayasaba::delivery
         case EnvelopeError::RecipientTooLong:                return "SCHEMA_INVALID";
         case EnvelopeError::TooManyRecipients:               return "SCHEMA_INVALID";
         case EnvelopeError::DuplicateRecipient:              return "SCHEMA_INVALID";
+        case EnvelopeError::RecipientControlCharacter:       return "SCHEMA_INVALID";
         case EnvelopeError::PayloadExclusiveWithManagedArtifact: return "SCHEMA_INVALID";
         case EnvelopeError::PayloadMissing:                  return "SCHEMA_INVALID";
         case EnvelopeError::PayloadTooLarge:                 return "PARSER_LIMIT_EXCEEDED";
@@ -82,6 +83,16 @@ namespace mayasaba::delivery
             for (auto const& recipient : envelope.recipients)
             {
                 if (recipient.empty() || recipient.size() > 128) return EnvelopeError::RecipientTooLong;
+                // The durable encoding joins recipients with '\n', so a
+                // control character would make one recipient read back as
+                // several (or inject a separator); refuse every C0 control and
+                // DEL rather than only the separator. Bytes of a UTF-8
+                // sequence are all >= 0x80, so this check is encoding-safe.
+                for (char const c : recipient)
+                {
+                    auto const byte = static_cast<unsigned char>(c);
+                    if (byte < 0x20 || byte == 0x7F) return EnvelopeError::RecipientControlCharacter;
+                }
                 // `uniqueItems: true` in the schema. A repeated recipient is not
                 // harmless: it would deliver twice to one session and, with an
                 // ack-required envelope, collect two acks for one effect.

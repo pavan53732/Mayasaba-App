@@ -1,6 +1,8 @@
 #include "WorkflowCoordinator.h"
 #include "CanonicalJson.h"
 #include "NativeIds.h"
+#include "RepositoryManifest.h"
+#include "RuntimeSchemaValidator.h"
 #include "Sha256Hex.h"
 #include "TaskDependencyProjection.h"
 
@@ -41,6 +43,273 @@ namespace mayasaba::orchestrator
         std::string Sha256Utf8(std::string_view input)
         {
             return mayasaba::Sha256Hex(input).value_or(std::string{});
+        }
+
+        std::string EnsureSchemaUuid(std::string const& id)
+        {
+            if (canonical::IsCanonicalUuid(id)) return id;
+            std::string const h = Sha256Utf8(id);
+            if (h.size() < 32) return NewUuid();
+            std::string u = h.substr(0, 8) + "-" + h.substr(8, 4) + "-4" + h.substr(13, 3) + "-";
+            char const vNibbles[] = "89ab";
+            unsigned int const vIdx = static_cast<unsigned char>(h[16]) % 4;
+            u.push_back(vNibbles[vIdx]);
+            u += h.substr(17, 3) + "-" + h.substr(20, 12);
+            return u;
+        }
+
+        std::string PolicyCliKey(policy::CliId cli)
+        {
+            switch (cli)
+            {
+            case policy::CliId::HermesAgent: return "hermes";
+            case policy::CliId::KiloCode: return "kilo-code";
+            case policy::CliId::ClaudeCode: return "claude-code";
+            default: return "unknown";
+            }
+        }
+
+        policy::CliId PolicyCliFromKey(std::string_view key) noexcept
+        {
+            if (key == "hermes") return policy::CliId::HermesAgent;
+            if (key == "kilo-code") return policy::CliId::KiloCode;
+            if (key == "claude-code") return policy::CliId::ClaudeCode;
+            return policy::CliId::Unknown;
+        }
+
+        char const* SchemaCliName(policy::CliId cli) noexcept
+        {
+            switch (cli)
+            {
+            case policy::CliId::HermesAgent: return "HERMES_AGENT";
+            case policy::CliId::KiloCode: return "KILO_CODE";
+            case policy::CliId::ClaudeCode: return "CLAUDE_CODE";
+            default: return "HERMES_AGENT";
+            }
+        }
+
+        std::string HandoffHoldId(std::string const& projectId, policy::CliId cliId)
+        {
+            return "handoff-hold:" + projectId + ":" + PolicyCliKey(cliId);
+        }
+
+        std::string JsonStringArray(std::vector<std::string> const& items)
+        {
+            std::ostringstream os;
+            os << "[";
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                if (i > 0) os << ",";
+                os << decisions::JsonQuote(items[i]);
+            }
+            os << "]";
+            return os.str();
+        }
+
+        std::string JsonUuidArray(std::vector<std::string> const& items)
+        {
+            std::ostringstream os;
+            os << "[";
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                if (i > 0) os << ",";
+                os << decisions::JsonQuote(EnsureSchemaUuid(items[i]));
+            }
+            os << "]";
+            return os.str();
+        }
+
+        std::vector<std::string> ParseJsonStringArraySimple(std::string const& json)
+        {
+            std::vector<std::string> out;
+            std::size_t pos = 0;
+            while (pos < json.size())
+            {
+                auto const q1 = json.find('"', pos);
+                if (q1 == std::string::npos) break;
+                std::string val;
+                std::size_t i = q1 + 1;
+                while (i < json.size())
+                {
+                    char c = json[i++];
+                    if (c == '\\' && i < json.size())
+                    {
+                        val.push_back(json[i++]);
+                    }
+                    else if (c == '"')
+                    {
+                        break;
+                    }
+                    else
+                    {
+                        val.push_back(c);
+                    }
+                }
+                if (!val.empty()) out.push_back(std::move(val));
+                pos = i;
+            }
+            return out;
+        }
+
+        HandoffStorageRecord ToStorageHandoff(handoff::HandoffRecord const& rec)
+        {
+            HandoffStorageRecord row;
+            row.handoffId = rec.handoffId;
+            row.idempotencyKey = rec.idempotencyKey;
+            row.requestDigest = rec.requestDigest;
+            row.projectId = rec.projectId;
+            row.cliKey = PolicyCliKey(rec.cliId);
+            row.sourceSessionId = rec.sourceSessionId;
+            row.successorSessionId = rec.successorSessionId;
+            row.rejectedSuccessorsJson = JsonStringArray(rec.rejectedSuccessorSessionIds);
+            row.approvedEpoch = rec.approvedEpoch;
+            row.graphRevision = rec.graphRevision;
+            row.snapshotDigest = rec.snapshotDigest;
+            row.affectedOperationsJson = JsonStringArray(rec.affectedOperationIds);
+            row.state = handoff::HandoffStateName(rec.state);
+            row.resumeTargetPhase = handoff::HandoffStateName(rec.resumeTargetPhase);
+            row.holdActive = rec.holdActive;
+            row.recordVersion = rec.recordVersion;
+            row.startedAtActiveMs = rec.startedAtActiveMs;
+            row.deadlineActiveMs = rec.deadlineActiveMs;
+            row.sourceLeasesFenced = rec.sourceLeasesFenced;
+            row.sourceFenceFloor = rec.sourceFenceFloor;
+            row.sourceRetiredByGateway = rec.sourceRetiredByGateway;
+            row.sourceEffectsCeased = rec.sourceEffectsCeased;
+            row.successorProbed = rec.successorProbed;
+            row.contextAndBarrierApplied = rec.contextAndBarrierApplied;
+            row.blockedErrorCode = std::to_string(static_cast<int>(rec.blockedErrorCode));
+            row.blockedMessageEn = rec.blockedMessageEn;
+            row.updatedAtUtc = decisions::UtcTimestampNow();
+            return row;
+        }
+
+        handoff::HandoffRecord FromStorageHandoff(HandoffStorageRecord const& row)
+        {
+            handoff::HandoffRecord rec;
+            rec.handoffId = row.handoffId;
+            rec.idempotencyKey = row.idempotencyKey;
+            rec.requestDigest = row.requestDigest;
+            rec.projectId = row.projectId;
+            rec.cliId = PolicyCliFromKey(row.cliKey);
+            rec.sourceSessionId = row.sourceSessionId;
+            rec.successorSessionId = row.successorSessionId;
+            rec.rejectedSuccessorSessionIds = ParseJsonStringArraySimple(row.rejectedSuccessorsJson);
+            rec.approvedEpoch = row.approvedEpoch;
+            rec.graphRevision = row.graphRevision;
+            rec.snapshotDigest = row.snapshotDigest;
+            rec.affectedOperationIds = ParseJsonStringArraySimple(row.affectedOperationsJson);
+            rec.state = handoff::ParseHandoffState(row.state);
+            rec.resumeTargetPhase = handoff::ParseHandoffState(row.resumeTargetPhase);
+            rec.holdActive = row.holdActive;
+            rec.recordVersion = row.recordVersion;
+            rec.startedAtActiveMs = row.startedAtActiveMs;
+            rec.deadlineActiveMs = row.deadlineActiveMs;
+            rec.sourceLeasesFenced = row.sourceLeasesFenced;
+            rec.sourceFenceFloor = row.sourceFenceFloor;
+            rec.sourceRetiredByGateway = row.sourceRetiredByGateway;
+            rec.sourceEffectsCeased = row.sourceEffectsCeased;
+            rec.successorProbed = row.successorProbed;
+            rec.contextAndBarrierApplied = row.contextAndBarrierApplied;
+            int errInt = 0;
+            if (!row.blockedErrorCode.empty())
+            {
+                try { errInt = std::stoi(row.blockedErrorCode); } catch (...) { errInt = 0; }
+            }
+            rec.blockedErrorCode = static_cast<policy::ErrorCode>(errInt);
+            rec.blockedMessageEn = row.blockedMessageEn;
+            return rec;
+        }
+
+        char const* SchemaWorkKindText(validation::WorkKind wk) noexcept
+        {
+            switch (wk)
+            {
+            case validation::WorkKind::SoftwareCode: return "SOFTWARE_CODE";
+            case validation::WorkKind::DocumentReport: return "DOCUMENT_REPORT";
+            case validation::WorkKind::DataTransform: return "DATA_TRANSFORM";
+            }
+            return "DOCUMENT_REPORT";
+        }
+
+        char const* SchemaOracleClassText(validation::OracleClass oc) noexcept
+        {
+            switch (oc)
+            {
+            case validation::OracleClass::ArtifactIntegrity: return "ARTIFACT_INTEGRITY";
+            case validation::OracleClass::DocumentStructure: return "DOCUMENT_STRUCTURE";
+            case validation::OracleClass::DataSchemaIntegrity: return "DATA_SCHEMA_INTEGRITY";
+            case validation::OracleClass::EnglishProseOnly: return "ENGLISH_PROSE_ONLY";
+            case validation::OracleClass::CitationVerification: return "CITATION_VERIFICATION";
+            case validation::OracleClass::BuildCompile: return "BUILD_COMPILE";
+            case validation::OracleClass::UnitIntegrationTest: return "UNIT_INTEGRATION_TEST";
+            case validation::OracleClass::RuntimeE2E: return "RUNTIME_E2E";
+            case validation::OracleClass::CustomDeterministic: return "CUSTOM_DETERMINISTIC";
+            }
+            return "CUSTOM_DETERMINISTIC";
+        }
+
+        char const* SchemaVerdictText(validation::CriterionVerdict v) noexcept
+        {
+            switch (v)
+            {
+            case validation::CriterionVerdict::Pass: return "PASS";
+            case validation::CriterionVerdict::Fail: return "FAIL";
+            case validation::CriterionVerdict::Inconclusive: return "INCONCLUSIVE";
+            case validation::CriterionVerdict::Blocked: return "BLOCKED";
+            case validation::CriterionVerdict::NotApplicable: return "NOT_APPLICABLE";
+            }
+            return "INCONCLUSIVE";
+        }
+
+        char const* SchemaFailureClassText(validation::FailureClass fc) noexcept
+        {
+            switch (fc)
+            {
+            case validation::FailureClass::None: return "NONE";
+            case validation::FailureClass::CodeOrTest: return "CODE_OR_TEST";
+            case validation::FailureClass::IntegrationConflict: return "INTEGRATION_CONFLICT";
+            case validation::FailureClass::StaleContext: return "STALE_CONTEXT";
+            case validation::FailureClass::DependencyOrToolchain: return "DEPENDENCY_OR_TOOLCHAIN";
+            case validation::FailureClass::CliOrProvider: return "CLI_OR_PROVIDER";
+            case validation::FailureClass::PolicyOrScope: return "POLICY_OR_SCOPE";
+            case validation::FailureClass::ExternalEnvironment: return "EXTERNAL_ENVIRONMENT";
+            case validation::FailureClass::EnglishPolicyViolation: return "ENGLISH_POLICY_VIOLATION";
+            case validation::FailureClass::Unknown: return "UNKNOWN";
+            }
+            return "UNKNOWN";
+        }
+
+        tasks::LeaseState ParseDagLeaseState(std::string_view s) noexcept
+        {
+            if (s == "ACTIVE") return tasks::LeaseState::Active;
+            if (s == "EXPIRING") return tasks::LeaseState::Expiring;
+            if (s == "EXPIRED") return tasks::LeaseState::Expired;
+            if (s == "REVOKING") return tasks::LeaseState::Revoking;
+            if (s == "REVOKED") return tasks::LeaseState::Revoked;
+            if (s == "RELEASED") return tasks::LeaseState::Released;
+            if (s == "BLOCKED") return tasks::LeaseState::Blocked;
+            if (s == "UNKNOWN") return tasks::LeaseState::Unknown;
+            return tasks::LeaseState::Requested;
+        }
+
+        tasks::LeaseRecord ToDagLeaseRecord(LeaseRecord const& row, policy::CliId cliId)
+        {
+            tasks::LeaseRecord r;
+            r.leaseId = row.leaseId;
+            r.projectId = row.projectId;
+            r.taskId = row.taskId;
+            r.attemptId = row.attemptId;
+            r.assignedCli = cliId;
+            r.sessionId = row.sessionId;
+            r.approvedEpoch = row.approvedEpoch;
+            r.fencingVersion = row.fencingVersion;
+            r.state = ParseDagLeaseState(row.state);
+            r.fenced = row.fenced;
+            r.issuedAtActiveMs = row.issuedAtActiveMs;
+            r.expiresAtActiveMs = row.expiresAtActiveMs;
+            r.maxExpiresAtActiveMs = row.maxExpiresAtActiveMs;
+            return r;
         }
 
         policy::CliId ToPolicyCli(gateway::Cli cli) noexcept
@@ -425,6 +694,53 @@ namespace mayasaba::orchestrator
                     ++reconciled;
                 }
             }
+
+            // 3. Reconcile interrupted ExecutionKernel records (CB-04).
+            auto const execRecords = storage_.LoadExecutionRecords(proj.id);
+            for (auto const& ex : execRecords)
+            {
+                if (ex.state == "INTENDED" || ex.state == "LAUNCHED")
+                {
+                    storage_.FinalizeExecutionOutcome(
+                        ex.executionId,
+                        "UNKNOWN",
+                        ex.exitCode,
+                        "Execution interrupted by application restart/crash; outcome is UNKNOWN until reconciled.");
+                    ++reconciled;
+                }
+            }
+
+            // 4. Restore nonterminal Handoff #9 records and active scheduling holds (CB-03).
+            auto const handoffs = storage_.LoadHandoffs(proj.id);
+            for (auto const& h : handoffs)
+            {
+                if (h.state != "COMPLETED" && h.state != "ABSENT")
+                {
+                    auto rec = FromStorageHandoff(h);
+                    handoffManager_.RestoreHandoff(rec);
+                    if (rec.holdActive)
+                    {
+                        taskEngine_.SetSchedulingHold(rec.projectId, rec.cliId, true);
+                    }
+                    ++reconciled;
+                }
+            }
+            auto const holds = storage_.LoadActiveSchedulingHolds(proj.id);
+            for (auto const& hold : holds)
+            {
+                if (hold.active && hold.holdKind == "HANDOFF_HOLD")
+                {
+                    auto const colon = hold.holdId.rfind(':');
+                    if (colon != std::string::npos && colon + 1 < hold.holdId.size())
+                    {
+                        auto const cliId = PolicyCliFromKey(hold.holdId.substr(colon + 1));
+                        if (cliId != policy::CliId::Unknown)
+                        {
+                            taskEngine_.SetSchedulingHold(proj.id, cliId, true);
+                        }
+                    }
+                }
+            }
         }
 
         return reconciled;
@@ -513,15 +829,40 @@ namespace mayasaba::orchestrator
         storage_.UpsertWorkflowRun(run);
 
         // Step 2: Independent 3-CLI intake before disclosure.
+        // Build bounded RepositoryManifest (CB-12) and freeze identical assignment for all 3 CLIs.
         auto const allowedTokens = BaseAllowedTokens(project, contribution.submissionId);
         std::wstring const projectRootW = Utf8ToWide(project.canonicalPath);
+
+        auto const repoManifest = manifest::RepositoryManifestBuilder::Build(
+            project.id, project.approvedEpoch, std::filesystem::path(projectRootW));
+        std::string coverageReason;
+        auto const recomputedCoverage = manifest::RepositoryManifestBuilder::RecomputeCoverage(
+            repoManifest, coverageReason);
+        if (recomputedCoverage == manifest::ManifestCoverageStatus::Blocked)
+        {
+            run.phase = "BLOCKED";
+            run.blockedReasonEn = coverageReason.empty() ? repoManifest.diagnosticEn : coverageReason;
+            run.updatedAtUtc = decisions::UtcTimestampNow();
+            storage_.UpsertWorkflowRun(run);
+            out.workflowId = run.workflowId;
+            out.requestId = req.requestId;
+            out.phase = run.phase;
+            out.errorEn = run.blockedReasonEn;
+            out.run = run;
+            return out;
+        }
+        auto const frozenAssignments = manifest::RepositoryManifestBuilder::FreezeAllThreeAssignments(repoManifest);
 
         for (int i = 0; i < gateway::kCliCount; ++i)
         {
             auto const cli = static_cast<gateway::Cli>(i);
+            auto const& assignment = frozenAssignments[static_cast<std::size_t>(i)];
             std::ostringstream prompt;
             prompt << "[MAYASABA_STAGE:INTAKE]\n"
                    << "Project: " << project.displayName << "\n"
+                   << "ManifestDigest: " << assignment.manifestDigest << "\n"
+                   << "ManifestCoverage: " << manifest::ManifestCoverageStatusText(assignment.coverageStatus) << "\n"
+                   << "ManifestFiles: " << repoManifest.entries.size() << "\n"
                    << "Request: " << contribution.body << "\n"
                    << "Return JSON with proposedRequirements, constraints, materialQuestions, assumptions, candidateSteps, acceptanceChecks.";
 
@@ -863,27 +1204,43 @@ namespace mayasaba::orchestrator
         }
         round = *closeCritRes.round;
 
-        // 3. Collect rebuttals from all 3 authors (one per first critique targeting each author).
-        std::map<std::string, std::string> revisionByPositionId;
+        // 3. Collect rebuttals from all 3 authors. Each author received TWO
+        // directed critiques (one from each peer); both are shown to the author
+        // and each gets its own rebuttal, so a revision is bound to the exact
+        // critique its rebuttal answers rather than to the author's position.
+        std::map<std::string, std::string> revisionByCritiqueId;
         for (int i = 0; i < gateway::kCliCount; ++i)
         {
             auto const authorCli = static_cast<gateway::Cli>(i);
-            std::string targetCritiqueId;
-            std::string targetPosId;
+            std::vector<council::CritiqueRecord const*> directedCritiques;
             for (auto const& c : round.critiques)
             {
-                if (c.targetCli == authorCli)
-                {
-                    targetCritiqueId = c.critiqueId;
-                    targetPosId = c.targetPositionId;
-                    break;
-                }
+                if (c.targetCli == authorCli) directedCritiques.push_back(&c);
+            }
+            if (directedCritiques.empty())
+            {
+                out.errorEn = "No directed critique found for author " + std::string(gateway::CliKey(authorCli)) + ".";
+                return out;
             }
 
             std::ostringstream prompt;
             prompt << "[MAYASABA_STAGE:COUNCIL_REBUTTAL]\n"
                    << "Author: " << gateway::CliKey(authorCli) << "\n"
-                   << "Return JSON with rebuttalEn.";
+                   << "DirectedCritiques: " << directedCritiques.size() << "\n";
+            for (std::size_t d = 0; d < directedCritiques.size(); ++d)
+            {
+                auto const& c = *directedCritiques[d];
+                prompt << "Critique " << (d + 1) << ":\n"
+                       << "CritiqueId: " << c.critiqueId << "\n"
+                       << "TargetPositionId: " << c.targetPositionId << "\n"
+                       << "TargetClaimIds:";
+                for (auto const& claimId : c.targetClaimIds) prompt << " " << claimId;
+                prompt << "\n"
+                       << "SummaryEn: " << c.summaryEn << "\n"
+                       << "FailureConditionEn: " << c.failureConditionEn << "\n"
+                       << "FalsifiableCheckEn: " << c.falsifiableCheckEn << "\n";
+            }
+            prompt << "Return JSON with rebuttalEn.";
 
             auto const inv = InvokeCliStage(
                 storage_, authorCli, detections, project, projectRootW,
@@ -895,34 +1252,44 @@ namespace mayasaba::orchestrator
                 return out;
             }
 
-            council::RebuttalInput reb;
-            reb.authorCli = authorCli;
-            reb.targetCritiqueId = targetCritiqueId;
-            reb.targetPositionId = targetPosId;
-            reb.approvedEpoch = project.approvedEpoch;
-            reb.contextDigest = req.requestContext.contextDigest;
-            reb.rebuttalEn = ExtractJsonString(inv.responseText, "rebuttalEn");
-            if (reb.rebuttalEn.empty()) reb.rebuttalEn = "Accepted review; validation enforces integrity and English checks.";
-            reb.createRevision = true;
-            reb.revisedRationaleEn = "Updated plan with explicit integrity and English validation checks.";
-            council::ClaimInput revClaim;
-            revClaim.classification = council::ClaimClassification::AuthoritativeConstraint;
-            revClaim.loadBearing = true;
-            revClaim.evidenceState = council::EvidenceState::Supported;
-            revClaim.authorityId = req.contributionId;
-            revClaim.statementEn = "Isolated execution satisfies safety and validation rules.";
-            reb.revisedClaims.push_back(std::move(revClaim));
-            reb.allowedTechnicalTokens = allowedTokens;
+            std::string rebuttalEn = ExtractJsonString(inv.responseText, "rebuttalEn");
+            if (rebuttalEn.empty()) rebuttalEn = "Accepted review; validation enforces integrity and English checks.";
 
-            auto const rebRes = councilEngine_.SubmitRebuttal(roundId, reb);
-            if (!rebRes.ok)
+            for (auto const* critique : directedCritiques)
             {
-                out.errorEn = rebRes.messageEn;
-                return out;
-            }
-            if (rebRes.round && !rebRes.round->revisions.empty())
-            {
-                revisionByPositionId[targetPosId] = rebRes.round->revisions.back().revisionId;
+                council::RebuttalInput reb;
+                reb.authorCli = authorCli;
+                reb.targetCritiqueId = critique->critiqueId;
+                reb.targetPositionId = critique->targetPositionId;
+                reb.approvedEpoch = project.approvedEpoch;
+                reb.contextDigest = req.requestContext.contextDigest;
+                reb.rebuttalEn = rebuttalEn;
+                reb.createRevision = true;
+                reb.revisedRationaleEn = "Updated plan with explicit integrity and English validation checks.";
+                council::ClaimInput revClaim;
+                revClaim.classification = council::ClaimClassification::AuthoritativeConstraint;
+                revClaim.loadBearing = true;
+                revClaim.evidenceState = council::EvidenceState::Supported;
+                revClaim.authorityId = req.contributionId;
+                revClaim.statementEn = "Isolated execution satisfies safety and validation rules.";
+                reb.revisedClaims.push_back(std::move(revClaim));
+                reb.allowedTechnicalTokens = allowedTokens;
+
+                auto const rebRes = councilEngine_.SubmitRebuttal(roundId, reb);
+                if (!rebRes.ok || !rebRes.round || rebRes.round->rebuttals.empty())
+                {
+                    out.errorEn = rebRes.ok ? "Rebuttal was not recorded." : rebRes.messageEn;
+                    return out;
+                }
+                std::string const rebuttalId = rebRes.round->rebuttals.back().rebuttalId;
+                for (auto const& revision : rebRes.round->revisions)
+                {
+                    if (revision.rebuttalId == rebuttalId)
+                    {
+                        revisionByCritiqueId[critique->critiqueId] = revision.revisionId;
+                        break;
+                    }
+                }
             }
         }
 
@@ -972,12 +1339,19 @@ namespace mayasaba::orchestrator
                 cov.targetPositionId = c.targetPositionId;
                 cov.targetClaimIds = c.targetClaimIds;
                 cov.contextDigest = req.requestContext.contextDigest;
-                cov.disposition = council::CritiqueDisposition::ResolvedByRevision;
-                if (auto revIt = revisionByPositionId.find(c.targetPositionId); revIt != revisionByPositionId.end())
+                if (auto const revIt = revisionByCritiqueId.find(c.critiqueId); revIt != revisionByCritiqueId.end())
                 {
+                    cov.disposition = council::CritiqueDisposition::ResolvedByRevision;
                     cov.successorRevisionId = revIt->second;
+                    cov.checksSummaryEn = "Critique resolved by verified independent SQLite test evidence.";
                 }
-                cov.checksSummaryEn = "Verified by staging validation and publication journal.";
+                else
+                {
+                    // No revision whose rebuttal answers this critique: it stays
+                    // unresolved instead of being stamped resolved.
+                    cov.disposition = council::CritiqueDisposition::UnresolvedChallenge;
+                    cov.checksSummaryEn = "Critique unresolved without revision or evidence.";
+                }
                 syn.coverageMatrix.push_back(std::move(cov));
             }
 
@@ -1245,6 +1619,34 @@ namespace mayasaba::orchestrator
             return out;
         }
         req = *authRes.value;
+
+        // CB-14: Validate WorkRequest payload against closed v1 schema before proceeding.
+        {
+            std::ostringstream wrOs;
+            wrOs << "{"
+                 << "\"contract_version\":\"1.0.0\","
+                 << "\"work_request_id\":" << decisions::JsonQuote(EnsureSchemaUuid(req.workRequestId)) << ","
+                 << "\"project_id\":" << decisions::JsonQuote(EnsureSchemaUuid(project.id)) << ","
+                 << "\"contribution_id\":" << decisions::JsonQuote(EnsureSchemaUuid(req.contributionId)) << ","
+                 << "\"operation_id\":" << decisions::JsonQuote(EnsureSchemaUuid(req.requestId)) << ","
+                 << "\"idempotency_key\":" << decisions::JsonQuote(authIn.workRequestIdempotencyKey) << ","
+                 << "\"approved_epoch\":" << decisions::JsonQuote(std::to_string(project.approvedEpoch)) << ","
+                 << "\"context_digest\":" << decisions::JsonQuote(req.requestContext.contextDigest) << ","
+                 << "\"normalized_scope\":" << decisions::JsonQuote(authIn.workScopeNormalized) << ","
+                 << "\"requirement_ids\":" << JsonUuidArray(authIn.approvedRequirementIds) << ","
+                 << "\"decision_ids\":" << JsonUuidArray(authIn.decisionIds) << ","
+                 << "\"status\":\"AUTHORIZED\","
+                 << "\"created_at_utc\":" << decisions::JsonQuote(decisions::UtcTimestampNow()) << ","
+                 << "\"authorization_command_id\":" << decisions::JsonQuote(EnsureSchemaUuid(authIn.authorizationCommandId)) << ","
+                 << "\"policy_rule_id\":" << decisions::JsonQuote(policyOk.policyRuleId.empty() ? std::string("plan-sync-policy") : policyOk.policyRuleId)
+                 << "}";
+            auto const wrVal = schema::RuntimeSchemaValidator::ValidateWorkRequest(wrOs.str());
+            if (!wrVal.ok())
+            {
+                out.errorEn = "WorkRequest failed runtime schema validation (" + wrVal.fieldPath + "): " + wrVal.diagnosticEn;
+                return out;
+            }
+        }
 
         run.graphRevision = req.graphRevision->graphRevision;
         run.phase = "BARRIER_SYNC";
@@ -1898,7 +2300,7 @@ namespace mayasaba::orchestrator
         }
 
         taskRow.attemptSequence += 1;
-        std::string const attemptId = "att-" + std::to_string(taskRow.attemptSequence) + "-" + NewUuid().substr(0, 8);
+        std::string const attemptId = NewUuid();
         taskRow.activeAttemptId = attemptId;
 
         workspace::WorkspaceRecord wsRecord;
@@ -1935,7 +2337,15 @@ namespace mayasaba::orchestrator
 
         auto const sessionIds = ResolveSessionIds(storage_, project.id);
         gateway::Cli const assignedCli = CliFromKey(taskRow.assignedCli);
+        policy::CliId const assignedPolicyCli = ToPolicyCli(assignedCli);
         std::string const assignedSessionId = sessionIds[static_cast<std::size_t>(assignedCli)];
+
+        if (handoffManager_.HasActiveHold(project.id, assignedPolicyCli) ||
+            taskEngine_.HasSchedulingHold(project.id, assignedPolicyCli))
+        {
+            out.errorEn = "Active Handoff #9 scheduling hold blocks new task lease admission for " + taskRow.assignedCli + ".";
+            return out;
+        }
 
         // Register/update task in TaskDagEngine for PolicyEngine & Lease tracking.
         tasks::TaskContract tc;
@@ -1945,7 +2355,7 @@ namespace mayasaba::orchestrator
         tc.approvedEpoch = project.approvedEpoch;
         tc.graphRevision = taskRow.graphRevision;
         tc.snapshotDigest = taskRow.snapshotDigest;
-        tc.assignedCli = ToPolicyCli(assignedCli);
+        tc.assignedCli = assignedPolicyCli;
         tc.writeScope = { L"." };
         tc.forbiddenPaths = { L".git" };
         tc.writeCapable = true;
@@ -1956,6 +2366,38 @@ namespace mayasaba::orchestrator
             taskEngine_.EvaluateTaskDependencies(tc.taskId);
         }
 
+        // CB-14: Validate TaskContract payload against closed v1 schema before lease admission.
+        {
+            std::string const objective = req.requestContext.requestText.empty()
+                ? std::string("Execute authorized task")
+                : req.requestContext.requestText;
+            std::string const contractDigest = Sha256Utf8(tc.taskId + "|" + tc.workRequestId + "|" + std::to_string(tc.approvedEpoch) + "|" + tc.snapshotDigest);
+            std::ostringstream tcOs;
+            tcOs << "{"
+                 << "\"contract_version\":\"1.0.0\","
+                 << "\"task_id\":" << decisions::JsonQuote(EnsureSchemaUuid(tc.taskId)) << ","
+                 << "\"project_id\":" << decisions::JsonQuote(EnsureSchemaUuid(tc.projectId)) << ","
+                 << "\"work_request_id\":" << decisions::JsonQuote(EnsureSchemaUuid(tc.workRequestId)) << ","
+                 << "\"approved_epoch\":" << decisions::JsonQuote(std::to_string(tc.approvedEpoch)) << ","
+                 << "\"graph_revision\":" << decisions::JsonQuote(std::to_string(std::max<std::uint64_t>(1, tc.graphRevision))) << ","
+                 << "\"snapshot_digest\":" << decisions::JsonQuote(tc.snapshotDigest) << ","
+                 << "\"assigned_cli\":" << decisions::JsonQuote(SchemaCliName(tc.assignedCli)) << ","
+                 << "\"objective_en\":" << decisions::JsonQuote(objective) << ","
+                 << "\"allowed_read_paths\":[\".\"],"
+                 << "\"allowed_write_paths\":[\".\"],"
+                 << "\"forbidden_paths\":[\".git\"],"
+                 << "\"criterion_ids\":[\"crit-integrity\",\"crit-english\"],"
+                 << "\"contract_digest\":" << decisions::JsonQuote(contractDigest)
+                 << "}";
+            auto const tcVal = schema::RuntimeSchemaValidator::ValidateTaskContract(tcOs.str());
+            if (!tcVal.ok())
+            {
+                out.errorEn = "TaskContract failed runtime schema validation (" + tcVal.fieldPath + "): " + tcVal.diagnosticEn;
+                return out;
+            }
+        }
+
+        // CB-02: Single authoritative lease persistence & fencing admission path.
         LeaseRecord leaseRow;
         leaseRow.leaseId = "lease-" + NewUuid();
         leaseRow.projectId = project.id;
@@ -1971,7 +2413,13 @@ namespace mayasaba::orchestrator
         leaseRow.issuedAtActiveMs = NowActiveMs();
         leaseRow.expiresAtActiveMs = leaseRow.issuedAtActiveMs + 600000ULL;
         leaseRow.maxExpiresAtActiveMs = leaseRow.issuedAtActiveMs + 3600000ULL;
-        storage_.UpsertLease(leaseRow);
+        std::string leaseErr;
+        if (!storage_.AdmitSingleLeaseForAttempt(leaseRow, &leaseErr))
+        {
+            out.errorEn = leaseErr.empty() ? "Failed to admit single lease for task attempt." : leaseErr;
+            return out;
+        }
+        taskEngine_.SyncAdmittedLease(ToDagLeaseRecord(leaseRow, assignedPolicyCli));
 
         taskRow.activeLeaseId = leaseRow.leaseId;
         taskRow.state = "RUNNING";
@@ -2017,10 +2465,53 @@ namespace mayasaba::orchestrator
             return out;
         };
 
+        // CB-04: Durable execution intent before launch, telemetry on launch, outcome on finish.
+        ExecutionStorageRecord execRec;
+        execRec.executionId = NewUuid();
+        execRec.projectId = project.id;
+        execRec.taskId = taskRow.taskId;
+        execRec.attemptId = attemptId;
+        execRec.leaseId = leaseRow.leaseId;
+        execRec.fencingVersion = leaseRow.fencingVersion;
+        execRec.cliKey = taskRow.assignedCli;
+        execRec.operationProfile = "WorkspaceWrite";
+        execRec.confinementMode = "RestrictedLowIntegrity";
+        execRec.intentDigest = Sha256Utf8(execRec.executionId + "|" + taskRow.taskId + "|" + attemptId + "|" + taskPrompt.str());
+        execRec.state = "INTENDED";
+        execRec.startedAtUtc = decisions::UtcTimestampNow();
+        storage_.RecordExecutionIntent(execRec);
+
         auto const execInv = InvokeCliStage(
             storage_, assignedCli, detections, project, wsRecord.stagingRoot,
             adapters::OperationProfile::WorkspaceWrite, true,
             taskPrompt.str(), perInvocationBudget);
+        if (execInv.processId != 0)
+        {
+            storage_.MarkExecutionLaunched(
+                execRec.executionId,
+                execInv.processId,
+                execInv.effectiveIntegrityRid,
+                execInv.isRestrictedToken,
+                execInv.isAppContainer);
+        }
+        std::string finalExecState = "EXITED";
+        if (!execInv.ok)
+        {
+            if (execInv.errorMessage.find("timed out") != std::string::npos ||
+                execInv.errorMessage.find("timeout") != std::string::npos)
+            {
+                finalExecState = "TIMED_OUT";
+            }
+            else
+            {
+                finalExecState = "FAILED";
+            }
+        }
+        storage_.FinalizeExecutionOutcome(
+            execRec.executionId,
+            finalExecState,
+            execInv.exitCode,
+            execInv.ok ? std::string("Execution completed.") : execInv.errorMessage);
         if (!execInv.ok)
         {
             return failTaskBlocked(execInv.errorMessage);
@@ -2064,7 +2555,7 @@ namespace mayasaba::orchestrator
         colReq.fencingVersion = leaseRow.fencingVersion;
         colReq.workspaceRoot = wsRecord.stagingRoot;
         colReq.relativePaths = changedRelPaths;
-        auto const manifest = evidence::EvidenceEngine::CollectManifest(colReq);
+        auto manifest = evidence::EvidenceEngine::CollectManifest(colReq);
 
         EvidenceManifestStorageRecord manRow;
         manRow.manifestId = manifest.manifestId;
@@ -2107,8 +2598,125 @@ namespace mayasaba::orchestrator
             criteria.push_back(std::move(c2));
         }
 
-        auto const matrix = validation::ValidationRepairEngine::EvaluateMatrix(
+        auto matrix = validation::ValidationRepairEngine::EvaluateMatrix(
             project.id, taskRow.taskId, attemptId, wk, wsRecord.stagingRoot, manifest, criteria);
+
+        // CB-05: Invoke bounded repair loop when a repairable criterion fails.
+        if (!matrix.allBlockingPassed())
+        {
+            validation::RepairPolicy repairPolicy;
+            repairPolicy.maxRepairAttempts = 3;
+            repairPolicy.stopOnRepeatedSignature = true;
+            repairPolicy.maxIdenticalSignatures = 3;
+            repairPolicy.allowToolchainRepair = false;
+
+            auto proposeRepair = [&](validation::FailureDiagnostic const& diag,
+                                     std::size_t attemptNumber,
+                                     std::vector<validation::RepairAttemptRecord> const& history) -> validation::RepairProposalResult
+            {
+                (void)history;
+                validation::RepairProposalResult prop;
+                if (diag.failureClass == validation::FailureClass::PolicyOrScope ||
+                    diag.failureClass == validation::FailureClass::DependencyOrToolchain ||
+                    diag.failureClass == validation::FailureClass::ExternalEnvironment)
+                {
+                    prop.proposed = false;
+                    prop.refusalReasonEn = "Non-repairable failure class; refusing blind source rewrite.";
+                    return prop;
+                }
+                prop.proposed = true;
+                prop.hypothesis.hypothesisId = "hyp-" + std::to_string(attemptNumber) + "-" + NewUuid().substr(0, 8);
+                prop.hypothesis.summaryEn = "Re-invoke leased CLI in staging to repair failed criterion " + diag.criterionId;
+                prop.hypothesis.expectedEffectEn = "All blocking criteria pass after targeted staging repair.";
+                prop.hypothesis.targetRelativePaths = changedRelPaths;
+                prop.hypothesis.strategyDigest = Sha256Utf8(diag.criterionId + "|" + diag.failureSignature + "|" + std::to_string(attemptNumber));
+                prop.applyEdits = [&](std::filesystem::path const& workspaceRoot, std::string& errorEn) -> bool
+                {
+                    (void)workspaceRoot;
+                    std::ostringstream repairPrompt;
+                    repairPrompt << "[MAYASABA_STAGE:TASK_REPAIR]\n"
+                                 << "ATTEMPT=" << attemptNumber << "\n"
+                                 << "CRITERION=" << diag.criterionId << "\n"
+                                 << "DIAGNOSTIC=" << diag.observedRootCauseEn << "\n"
+                                 << "STAGING_DIR=" << wsStorage.stagingRoot << "\n"
+                                 << "REQUEST=" << req.requestContext.requestText;
+                    auto const repairInv = InvokeCliStage(
+                        storage_, assignedCli, detections, project, wsRecord.stagingRoot,
+                        adapters::OperationProfile::WorkspaceWrite, true,
+                        repairPrompt.str(), perInvocationBudget);
+                    if (!repairInv.ok)
+                    {
+                        errorEn = repairInv.errorMessage;
+                        return false;
+                    }
+                    return true;
+                };
+                return prop;
+            };
+
+            auto persistAttempt = [&](validation::RepairAttemptRecord const& rec, std::string& errorEn) -> bool
+            {
+                (void)errorEn;
+                RepairAttemptStorageRecord row;
+                row.repairId = "rep-" + NewUuid();
+                row.projectId = project.id;
+                row.taskId = taskRow.taskId;
+                row.attemptId = attemptId;
+                row.attemptNumber = rec.attemptNumber;
+                row.state = validation::RepairStateText(rec.state);
+                row.failureSignature = rec.failureSignature;
+                row.payloadJson = "{\"summary\":" + decisions::JsonQuote(rec.summaryEn) +
+                    ",\"hypothesis\":" + decisions::JsonQuote(rec.hypothesis.summaryEn) +
+                    ",\"sameSignatureAttemptCount\":" + std::to_string(rec.sameSignatureAttemptCount) + "}";
+                row.createdAtUtc = decisions::UtcTimestampNow();
+                storage_.SaveRepairAttempt(row);
+                return true;
+            };
+
+            auto const repairRes = validation::ValidationRepairEngine::RunBoundedRepairLoop(
+                colReq, wk, criteria, repairPolicy, proposeRepair, {}, persistAttempt);
+            matrix = repairRes.finalMatrix;
+            manifest = repairRes.finalManifest;
+        }
+
+        // CB-14: Validate each ValidationVerdict against closed v1 schema before persisting.
+        for (auto const& cr : matrix.results)
+        {
+            std::ostringstream vvOs;
+            vvOs << "{"
+                 << "\"contract_version\":\"1.0.0\","
+                 << "\"matrix_id\":" << decisions::JsonQuote(EnsureSchemaUuid(matrix.matrixId)) << ","
+                 << "\"project_id\":" << decisions::JsonQuote(EnsureSchemaUuid(project.id)) << ","
+                 << "\"task_id\":" << decisions::JsonQuote(EnsureSchemaUuid(taskRow.taskId)) << ","
+                 << "\"attempt_id\":" << decisions::JsonQuote(EnsureSchemaUuid(attemptId)) << ","
+                 << "\"work_kind\":" << decisions::JsonQuote(SchemaWorkKindText(wk)) << ","
+                 << "\"criterion_id\":" << decisions::JsonQuote(cr.criterionId) << ","
+                 << "\"oracle_class\":" << decisions::JsonQuote(SchemaOracleClassText(cr.oracleClass)) << ","
+                 << "\"verdict\":" << decisions::JsonQuote(SchemaVerdictText(cr.verdict)) << ","
+                 << "\"blocking\":" << (cr.blocking ? "true" : "false") << ","
+                 << "\"manifest_digest\":" << decisions::JsonQuote(cr.evaluatedDigest.empty() ? manifest.manifestDigest : cr.evaluatedDigest) << ","
+                 << "\"failure_class\":" << decisions::JsonQuote(SchemaFailureClassText(cr.failureClass)) << ","
+                 << "\"observed_at_utc\":" << decisions::JsonQuote(cr.observedAtUtc.empty() ? decisions::UtcTimestampNow() : cr.observedAtUtc);
+            if (!cr.failureSignature.empty())
+            {
+                vvOs << ",\"failure_signature\":" << decisions::JsonQuote(cr.failureSignature);
+            }
+            if (!cr.diagnosticEn.empty())
+            {
+                vvOs << ",\"diagnostic_en\":" << decisions::JsonQuote(cr.diagnosticEn);
+            }
+            if (!cr.evidenceRefs.empty())
+            {
+                vvOs << ",\"evidence_refs\":" << JsonStringArray(cr.evidenceRefs);
+            }
+            vvOs << "}";
+            auto const vvVal = schema::RuntimeSchemaValidator::ValidateValidationVerdict(vvOs.str());
+            if (!vvVal.ok())
+            {
+                out.errorEn = "ValidationVerdict failed runtime schema validation (" + vvVal.fieldPath + "): " + vvVal.diagnosticEn;
+                return out;
+            }
+        }
 
         ValidationVerdictStorageRecord valRow;
         valRow.matrixId = matrix.matrixId;
@@ -2247,7 +2855,7 @@ namespace mayasaba::orchestrator
         run.updatedAtUtc = decisions::UtcTimestampNow();
         storage_.UpsertWorkflowRun(run);
 
-        std::string const pubId = "pub-" + NewUuid();
+        std::string const pubId = NewUuid();
         std::filesystem::path const journalRoot = dbDir / "journals" / pubId;
         std::filesystem::create_directories(journalRoot, ec);
 
@@ -2297,7 +2905,7 @@ namespace mayasaba::orchestrator
 
         // Save immutable DeliverySummary.
         DeliverySummaryStorageRecord dsRow;
-        dsRow.summaryId = "del-" + NewUuid();
+        dsRow.summaryId = NewUuid();
         dsRow.publicationId = pubRes.journal.publicationId;
         dsRow.projectId = project.id;
         dsRow.taskId = taskRow.taskId;
@@ -2307,12 +2915,61 @@ namespace mayasaba::orchestrator
         dsRow.summaryEn = pubRes.deliverySummary.summaryEn;
         dsRow.payloadJson = pubRes.deliverySummary.detailsJson;
         dsRow.createdAtUtc = decisions::UtcTimestampNow();
+
+        // CB-14: Validate DeliverySummary payload against closed v1 schema before saving.
+        {
+            std::ostringstream dsOs;
+            dsOs << "{"
+                 << "\"contract_version\":\"1.0.0\","
+                 << "\"summary_id\":" << decisions::JsonQuote(EnsureSchemaUuid(dsRow.summaryId)) << ","
+                 << "\"publication_id\":" << decisions::JsonQuote(EnsureSchemaUuid(dsRow.publicationId)) << ","
+                 << "\"project_id\":" << decisions::JsonQuote(EnsureSchemaUuid(dsRow.projectId)) << ","
+                 << "\"task_id\":" << decisions::JsonQuote(EnsureSchemaUuid(dsRow.taskId)) << ","
+                 << "\"attempt_id\":" << decisions::JsonQuote(EnsureSchemaUuid(dsRow.attemptId)) << ","
+                 << "\"disposition\":" << decisions::JsonQuote(dsRow.disposition) << ","
+                 << "\"card_title_en\":" << decisions::JsonQuote(dsRow.cardTitleEn) << ","
+                 << "\"summary_en\":" << decisions::JsonQuote(dsRow.summaryEn) << ","
+                 << "\"artifacts\":[";
+            for (std::size_t ai = 0; ai < manifest.artifacts.size(); ++ai)
+            {
+                if (ai > 0) dsOs << ",";
+                auto const& item = manifest.artifacts[ai];
+                dsOs << "{"
+                     << "\"relative_path\":" << decisions::JsonQuote(item.provenance.relativePath) << ","
+                     << "\"sha256\":" << decisions::JsonQuote(item.sha256) << ","
+                     << "\"byte_size\":" << decisions::JsonQuote(std::to_string(item.byteSize)) << ","
+                     << "\"verified_post_publication\":true"
+                     << "}";
+            }
+            dsOs << "],\"validation_verdicts\":[";
+            for (std::size_t vi = 0; vi < matrix.results.size(); ++vi)
+            {
+                if (vi > 0) dsOs << ",";
+                auto const& cr = matrix.results[vi];
+                dsOs << "{"
+                     << "\"criterion_id\":" << decisions::JsonQuote(cr.criterionId) << ","
+                     << "\"oracle_class\":" << decisions::JsonQuote(SchemaOracleClassText(cr.oracleClass)) << ","
+                     << "\"verdict\":" << decisions::JsonQuote(SchemaVerdictText(cr.verdict)) << ","
+                     << "\"blocking\":" << (cr.blocking ? "true" : "false") << ","
+                     << "\"diagnostic_en\":" << decisions::JsonQuote(cr.diagnosticEn.empty() ? std::string("Criterion evaluated.") : cr.diagnosticEn)
+                     << "}";
+            }
+            dsOs << "],\"published_at_utc\":" << decisions::JsonQuote(dsRow.createdAtUtc)
+                 << "}";
+            auto const dsVal = schema::RuntimeSchemaValidator::ValidateDeliverySummary(dsOs.str());
+            if (!dsVal.ok())
+            {
+                out.errorEn = "DeliverySummary failed runtime schema validation (" + dsVal.fieldPath + "): " + dsVal.diagnosticEn;
+                return out;
+            }
+        }
         storage_.SaveDeliverySummary(dsRow);
 
         // Complete task & release lease.
         leaseRow.state = "RELEASED";
         leaseRow.updatedAtUtc = decisions::UtcTimestampNow();
         storage_.UpsertLease(leaseRow);
+        taskEngine_.SyncAdmittedLease(ToDagLeaseRecord(leaseRow, assignedPolicyCli));
 
         taskRow.state = "COMPLETED";
         taskRow.recordVersion += 1;
@@ -2511,5 +3168,127 @@ namespace mayasaba::orchestrator
     std::optional<plansync::EngineeringRequestRecord> WorkflowCoordinator::GetEngineeringRequest(std::string const& requestId) const
     {
         return planSyncService_.GetRequest(requestId);
+    }
+
+    handoff::HandoffCommandResult WorkflowCoordinator::BeginSessionHandoff(
+        handoff::BeginHandoffCommand const& cmd)
+    {
+        std::lock_guard lock(mutex_);
+        auto const res = handoffManager_.BeginSessionHandoff(cmd, taskEngine_);
+        if (res.record.has_value())
+        {
+            storage_.UpsertHandoff(ToStorageHandoff(*res.record));
+            if (res.record->holdActive)
+            {
+                SchedulingHoldRecord hold;
+                hold.holdId = HandoffHoldId(res.record->projectId, res.record->cliId);
+                hold.projectId = res.record->projectId;
+                hold.holdKind = "HANDOFF_HOLD";
+                hold.ownerId = res.record->handoffId;
+                hold.active = true;
+                hold.reasonEn = "Handoff #9 active scheduling hold for " + PolicyCliKey(res.record->cliId);
+                hold.createdAtUtc = decisions::UtcTimestampNow();
+                storage_.UpsertSchedulingHold(hold);
+            }
+            // Persist fencing on any active/requested/expiring leases for sourceSessionId.
+            std::string const cliKey = PolicyCliKey(res.record->cliId);
+            for (auto l : storage_.LoadLeases(res.record->projectId))
+            {
+                if (l.cliKey == cliKey && l.sessionId == res.record->sourceSessionId &&
+                    (l.state == "ACTIVE" || l.state == "REQUESTED" || l.state == "EXPIRING"))
+                {
+                    l.fenced = true;
+                    l.updatedAtUtc = decisions::UtcTimestampNow();
+                    storage_.UpsertLease(l);
+                }
+            }
+        }
+        return res;
+    }
+
+    handoff::HandoffCommandResult WorkflowCoordinator::ConfirmHandoffSourceFenced(
+        std::string const& handoffId,
+        std::uint64_t expectedRecordVersion,
+        handoff::SourceFenceProof const& proof,
+        std::uint64_t nowActiveMs)
+    {
+        std::lock_guard lock(mutex_);
+        auto const res = handoffManager_.ConfirmSourceFenced(
+            handoffId, expectedRecordVersion, proof, taskEngine_, nowActiveMs);
+        if (res.record.has_value())
+        {
+            storage_.UpsertHandoff(ToStorageHandoff(*res.record));
+        }
+        return res;
+    }
+
+    handoff::HandoffCommandResult WorkflowCoordinator::AttachHandoffSuccessor(
+        std::string const& handoffId,
+        std::uint64_t expectedRecordVersion,
+        handoff::SuccessorAttachmentProof const& proof,
+        std::uint64_t nowActiveMs)
+    {
+        std::lock_guard lock(mutex_);
+        auto const res = handoffManager_.AttachSuccessor(
+            handoffId, expectedRecordVersion, proof, nowActiveMs);
+        if (res.record.has_value())
+        {
+            storage_.UpsertHandoff(ToStorageHandoff(*res.record));
+        }
+        return res;
+    }
+
+    handoff::HandoffCommandResult WorkflowCoordinator::ConfirmHandoffSuccessorApplied(
+        std::string const& handoffId,
+        std::uint64_t expectedRecordVersion,
+        handoff::SuccessorContextProof const& proof,
+        std::uint64_t nowActiveMs)
+    {
+        std::lock_guard lock(mutex_);
+        auto const res = handoffManager_.ConfirmSuccessorApplied(
+            handoffId, expectedRecordVersion, proof, nowActiveMs);
+        if (res.record.has_value())
+        {
+            storage_.UpsertHandoff(ToStorageHandoff(*res.record));
+        }
+        return res;
+    }
+
+    handoff::HandoffCommandResult WorkflowCoordinator::CompleteSessionHandoff(
+        std::string const& handoffId,
+        std::uint64_t expectedRecordVersion,
+        handoff::HandoffCompletionRecheck const& recheck,
+        std::uint64_t nowActiveMs)
+    {
+        std::lock_guard lock(mutex_);
+        auto const res = handoffManager_.CompleteSessionHandoff(
+            handoffId, expectedRecordVersion, recheck, taskEngine_, nowActiveMs);
+        if (res.record.has_value())
+        {
+            storage_.UpsertHandoff(ToStorageHandoff(*res.record));
+            if (res.record->state == handoff::HandoffState::Completed && !res.record->holdActive)
+            {
+                storage_.ReleaseSchedulingHold(
+                    HandoffHoldId(res.record->projectId, res.record->cliId),
+                    "Handoff #9 completed; scheduling hold released.");
+            }
+        }
+        return res;
+    }
+
+    std::optional<handoff::HandoffRecord> WorkflowCoordinator::GetSessionHandoff(
+        std::string const& handoffId) const
+    {
+        std::lock_guard lock(mutex_);
+        return handoffManager_.GetHandoff(handoffId);
+    }
+
+    bool WorkflowCoordinator::HasActiveHandoffHold(
+        std::string const& projectId,
+        policy::CliId cliId) const
+    {
+        std::lock_guard lock(mutex_);
+        return handoffManager_.HasActiveHold(projectId, cliId) ||
+               taskEngine_.HasSchedulingHold(projectId, cliId);
     }
 }

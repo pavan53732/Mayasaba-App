@@ -3,6 +3,7 @@
 #include "Fixtures.h"
 #include "ThemeBrushes.h"
 #include "NavigationRecovery.h"
+#include "MotionPreference.h"
 #include "HeaderLayoutBudget.h"
 #include "RetentionPolicy.h"
 #include "CouncilComparisonProjection.h"
@@ -21,6 +22,10 @@
 #endif
 #include <microsoft.ui.xaml.window.h>
 #include <shobjidl_core.h>
+#include <commctrl.h>
+// SetWindowSubclass/DefSubclassProc live in comctl32. The library is declared
+// here rather than in the project file so this observation stays self-contained.
+#pragma comment(lib, "comctl32.lib")
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Microsoft.UI.Input.h>
@@ -357,6 +362,27 @@ namespace winrt::Mayasaba::implementation
         ShowNotice(L"Opening the local project store…");
         ChooseFolderButton().IsEnabled(false);
         CreateNewProjectButton().IsEnabled(false);
+        // Reduced motion must apply to a live preference change, not only to the
+        // next launch. The WinRT UISettings.AnimationsEnabledChanged event is not
+        // delivered for the animation setting in this environment (measured; see
+        // native/LOCAL-VALIDATION.md), while UISettings.AnimationsEnabled() reads
+        // the current value live. WM_SETTINGCHANGE is the broadcast the OS still
+        // sends for that change, so the window observes it directly.
+        try
+        {
+            Microsoft::UI::Xaml::Window window = *this;
+            HWND hwnd{};
+            if (SUCCEEDED(window.as<IWindowNative>()->get_WindowHandle(&hwnd)) && hwnd)
+            {
+                SetWindowSubclass(hwnd, &MainWindow::SettingChangeSubclassProc, 1,
+                                  reinterpret_cast<DWORD_PTR>(this));
+            }
+        }
+        catch (...)
+        {
+            // Without the subclass the window still honors the preference at
+            // startup, and through the WinRT event wherever that is delivered.
+        }
         ApplyMotionPreference();
 
         std::wstring const triggerName = GetAcTestEventName(L"TriggerRefresh");
@@ -773,6 +799,45 @@ namespace winrt::Mayasaba::implementation
         // resting state whenever the animation permission is re-read.
         motion_.Cancel(MessageSearchPanel());
         ResetSearchOverlayPresentation();
+    }
+
+    // Static subclass procedure for the main window. WM_SETTINGCHANGE arrives on
+    // the thread that owns the window, so the motion controller is always touched
+    // from its own thread. The reference data is the window itself; on
+    // WM_NCDESTROY it is deliberately not dereferenced, because the object may
+    // already be in teardown by then.
+    LRESULT CALLBACK MainWindow::SettingChangeSubclassProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR refData)
+    {
+        if (message == WM_SETTINGCHANGE)
+        {
+            auto const* section = reinterpret_cast<wchar_t const*>(lParam);
+            auto const name = section ? std::wstring_view{section} : std::wstring_view{};
+            if (mayasaba::ui::ShouldReapplyMotionPreference(name))
+            {
+                if (auto* self = reinterpret_cast<MainWindow*>(refData))
+                {
+                    auto const weak = self->get_weak();
+                    if (auto const queue = self->DispatcherQueue())
+                    {
+                        // Deferred: the setting is authoritative once the sender
+                        // has finished changing it, and ApplyMotionPreference
+                        // re-reads it rather than trusting the message payload.
+                        queue.TryEnqueue([weak]()
+                        {
+                            if (auto const window = weak.get())
+                            {
+                                window->ApplyMotionPreference();
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        else if (message == WM_NCDESTROY)
+        {
+            RemoveWindowSubclass(window, &MainWindow::SettingChangeSubclassProc, id);
+        }
+        return DefSubclassProc(window, message, wParam, lParam);
     }
 
     // Reads the current Windows high-contrast setting and registers a live handler.

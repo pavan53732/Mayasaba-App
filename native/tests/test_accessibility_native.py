@@ -1542,18 +1542,19 @@ def get_client_area_animation():
 
 
 def set_client_area_animation(enabled, flags=0):
-    """Only the documented pointer form is attempted.
+    """Sets the animation preference with the documented value form.
 
-    The alternative marshalling (passing the BOOL as pvParam itself) would pass
-    a small integer where the API may dereference a pointer, so guessing it
-    could fault the process. With flags 0 the change is session-only and the
-    read-back can keep reporting the old value; SPIF_UPDATEINIFILE |
-    SPIF_SENDCHANGE (0x3) makes it observable, and the caller restores the
-    original value in a finally block. If the pointer form still does not change
-    the observed value, the harness records INCONCLUSIVE instead of guessing."""
-    value = wintypes.BOOL(bool(enabled))
+    Measured 2026-12-17: SPI_SETCLIENTAREAANIMATION takes the BOOL value as
+    pvParam, not a pointer to it. A probe passing c_void_p(0) disabled the
+    setting (SPI_GETCLIENTAREAANIMATION read back 0) and passing the original
+    value restored it, while the previous pointer form (byref(BOOL)) passes a
+    non-null pointer that the API reads as TRUE - so the old "disable" step
+    actually enabled animation and the read-back could never agree.
+    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE (0x3) makes the change observable; the
+    caller restores the original value in a finally block."""
+    value = 1 if enabled else 0
     return bool(user32.SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0,
-                                             ctypes.byref(value), flags))
+                                             ctypes.c_void_p(value), flags))
 
 
 def parse_overlay_status(status):

@@ -3,6 +3,7 @@
 #include "../Mayasaba/AttachmentIngestionCoordinator.h"
 #include "../Mayasaba/ActionCenterPresenter.h"
 #include "../Mayasaba/NavigationRecovery.h"
+#include "../Mayasaba/MotionPreference.h"
 #include <chrono>
 #include <thread>
 #include <mutex>
@@ -2520,6 +2521,24 @@ int main()
             if (record.id == "proj-nav" && record.draft == "recovered draft") foundRecovered = true;
         EXPECT(foundRecovered);
 
+        CASES_END();
+
+        // Test 16: WM_SETTINGCHANGE section filtering for live reduced motion.
+        //
+        // The window follows the Windows animation preference. UISettings.
+        // AnimationsEnabled reads the current value live, but its changed event
+        // was measured not to be delivered in this environment, so the window
+        // re-reads the preference on the OS broadcast instead. This decision is
+        // what keeps an unrelated broadcast from cancelling and resetting the
+        // search overlay presentation.
+        CASES_BEGIN("Test 16: Motion preference is re-read only for relevant WM_SETTINGCHANGE sections");
+        EXPECT(mayasaba::ui::ShouldReapplyMotionPreference(L""));
+        EXPECT(mayasaba::ui::ShouldReapplyMotionPreference(L"VisualEffects"));
+        EXPECT(!mayasaba::ui::ShouldReapplyMotionPreference(L"ImmersiveColorSet"));
+        EXPECT(!mayasaba::ui::ShouldReapplyMotionPreference(L"Policy"));
+        // The section is a registered identity, not prose: a different spelling
+        // is a different section and must not re-read the preference.
+        EXPECT(!mayasaba::ui::ShouldReapplyMotionPreference(L"visualeffects"));
         CASES_END();
     }
 

@@ -2030,7 +2030,8 @@ namespace mayasaba::validation
         std::vector<ValidationCriterion> const& criteria,
         RepairPolicy const& policy,
         RepairProposalCallback const& proposeRepair,
-        std::vector<std::string> const& externalDisagreements)
+        std::vector<std::string> const& externalDisagreements,
+        RepairAttemptPersistCallback const& persistAttempt)
     {
         RepairLoopResult result;
 
@@ -2073,6 +2074,30 @@ namespace mayasaba::validation
         std::string lastSignature = ComputeMatrixFailureSignature(currentMatrix);
         std::size_t lastFailingCount = CountFailingBlocking(currentMatrix);
         std::unordered_set<std::string> seenSignatureStrategyPairs;
+        std::size_t consecutiveSameSignature = 0;
+        std::size_t const maxSameSig = policy.maxIdenticalSignatures == 0 ? 1 : policy.maxIdenticalSignatures;
+
+        auto persistRecord = [&](RepairAttemptRecord& rec) -> bool
+        {
+            if (!persistAttempt)
+            {
+                rec.persisted = false;
+                return true;
+            }
+            std::string persistErr;
+            if (!persistAttempt(rec, persistErr))
+            {
+                rec.persisted = false;
+                result.attempts.push_back(rec);
+                result.attemptsExecuted = result.attempts.size();
+                result.finalState = RepairState::Blocked;
+                result.finalReasonEn = "Repair halted: failed to persist attempt record (" +
+                    (persistErr.empty() ? "storage refusal" : persistErr) + ").";
+                return false;
+            }
+            rec.persisted = true;
+            return true;
+        };
 
         for (std::size_t attemptNum = 1; attemptNum <= policy.maxRepairAttempts; ++attemptNum)
         {
@@ -2129,6 +2154,7 @@ namespace mayasaba::validation
                 rec.summaryEn = proposal.refusalReasonEn.empty()
                     ? "Repair attempt cancelled by controller authority."
                     : proposal.refusalReasonEn;
+                if (!persistRecord(rec)) return result;
                 result.attempts.push_back(std::move(rec));
                 result.attemptsExecuted = result.attempts.size();
                 result.finalState = RepairState::Cancelled;
@@ -2148,6 +2174,7 @@ namespace mayasaba::validation
                 rec.summaryEn = proposal.refusalReasonEn.empty()
                     ? "No falsifiable repair hypothesis proposed."
                     : proposal.refusalReasonEn;
+                if (!persistRecord(rec)) return result;
                 result.attempts.push_back(std::move(rec));
                 result.attemptsExecuted = result.attempts.size();
                 result.finalState = RepairState::Blocked;
@@ -2183,6 +2210,7 @@ namespace mayasaba::validation
                 rec.editsApplied = false;
                 rec.failureSignature = lastSignature;
                 rec.summaryEn = "Repair edit application failed: " + applyErr;
+                if (!persistRecord(rec)) return result;
                 result.attempts.push_back(std::move(rec));
                 result.attemptsExecuted = result.attempts.size();
                 continue;
@@ -2210,11 +2238,17 @@ namespace mayasaba::validation
             rec.postRepairMatrix = currentMatrix;
             rec.failureSignature = newSig;
             rec.improved = (newFailCount < lastFailingCount) || (newSig != lastSignature);
+            if (!rec.improved)
+                ++consecutiveSameSignature;
+            else
+                consecutiveSameSignature = 0;
+            rec.sameSignatureAttemptCount = consecutiveSameSignature;
 
             if (currentMatrix.allBlockingPassed())
             {
                 rec.state = RepairState::Succeeded;
                 rec.summaryEn = "Repair attempt " + std::to_string(attemptNum) + " passed all blocking and regression checks.";
+                if (!persistRecord(rec)) return result;
                 result.attempts.push_back(std::move(rec));
                 result.attemptsExecuted = result.attempts.size();
                 result.finalState = RepairState::Succeeded;
@@ -2226,14 +2260,16 @@ namespace mayasaba::validation
             rec.summaryEn = "Repair attempt " + std::to_string(attemptNum) +
                             (rec.improved ? " changed failure state but did not pass all criteria."
                                           : " produced no objective improvement over prior signature.");
+            if (!persistRecord(rec)) return result;
             result.attempts.push_back(std::move(rec));
             result.attemptsExecuted = result.attempts.size();
 
-            if (policy.stopOnRepeatedSignature && !rec.improved)
+            if (policy.stopOnRepeatedSignature && !rec.improved && consecutiveSameSignature >= maxSameSig)
             {
                 result.finalState = RepairState::Blocked;
                 result.finalReasonEn = "Halted after attempt " + std::to_string(attemptNum) +
-                    ": failure signature remained identical with zero objective progress.";
+                    ": identical failure signature repeated " + std::to_string(consecutiveSameSignature) +
+                    " time(s) without objective progress.";
                 return result;
             }
 

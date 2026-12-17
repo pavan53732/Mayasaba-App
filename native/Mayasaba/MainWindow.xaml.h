@@ -702,6 +702,12 @@ namespace winrt::Mayasaba::implementation
         std::atomic_uint64_t selectorGeneration_{0};
 
         void ApplyMotionPreference();
+        // Observes WM_SETTINGCHANGE on the main window. UISettings.AnimationsEnabled
+        // reads the current preference live, but its changed event was measured not
+        // to be delivered for the animation setting in this environment, so the OS
+        // broadcast is the signal the window can actually observe. MotionPreference.h
+        // decides which sections may re-read it.
+        static LRESULT CALLBACK SettingChangeSubclassProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR refData);
         void ApplyHeroMotion(bool running);
         void ApplyChatHeroMotion(bool running);
         // Removes the stage perspective and the sculpted rotations in high contrast.

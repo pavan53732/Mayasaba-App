@@ -80,6 +80,17 @@ namespace mayasaba::handoff
         return "UNKNOWN";
     }
 
+    HandoffState ParseHandoffState(std::string_view text) noexcept
+    {
+        if (text == "FENCING_SOURCE") return HandoffState::FencingSource;
+        if (text == "AWAITING_SUCCESSOR") return HandoffState::AwaitingSuccessor;
+        if (text == "SYNCHRONIZING") return HandoffState::Synchronizing;
+        if (text == "READY_TO_RELEASE") return HandoffState::ReadyToRelease;
+        if (text == "COMPLETED") return HandoffState::Completed;
+        if (text == "BLOCKED") return HandoffState::Blocked;
+        return HandoffState::Absent;
+    }
+
     HandoffCommandResult HandoffManager::BlockInternalLocked(
         HandoffRecord& rec,
         policy::ErrorCode code,
@@ -587,6 +598,17 @@ namespace mayasaba::handoff
                 rec.recordVersion += 1;
             }
         }
+    }
+
+    void HandoffManager::RestoreHandoff(HandoffRecord const& record)
+    {
+        if (record.handoffId.empty()) return;
+        handoffs_[record.handoffId] = record;
+        if (!record.idempotencyKey.empty())
+        {
+            idempotencyIndex_[record.idempotencyKey] = record.handoffId;
+        }
+        ++nextOrdinal_;
     }
 
     std::optional<HandoffRecord> HandoffManager::GetHandoff(std::string const& handoffId) const

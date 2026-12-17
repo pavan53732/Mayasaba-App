@@ -85,6 +85,12 @@ namespace mayasaba::delivery
         RecipientTooLong,
         TooManyRecipients,
         DuplicateRecipient,
+        // A recipient carrying an ASCII control character. The durable encoding
+        // joins recipients with '\n', so a recipient containing one would be
+        // split back into several on read: one recipient would round-trip as
+        // more than it was, and a duplicate check would see different items
+        // than were written.
+        RecipientControlCharacter,
         PayloadExclusiveWithManagedArtifact,
         PayloadMissing,
         PayloadTooLarge,

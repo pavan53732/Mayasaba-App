@@ -193,6 +193,11 @@ namespace mayasaba::policy
         std::uint64_t minimumAcceptedFencingVersion{ 1 };
         bool fenced{ false };
         std::uint64_t expiresAtActiveMs{ 0 };
+        // A zero deadline is not an implicit no-expiry fact. An active lease
+        // with no active-time expiry must state that explicitly; PolicyEngine
+        // refuses a zero deadline otherwise. A non-zero deadline always
+        // governs, whatever this says.
+        bool noActiveExpiry{ false };
     };
 
     struct PolicyStateSnapshot

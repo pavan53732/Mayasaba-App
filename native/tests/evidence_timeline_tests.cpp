@@ -3,12 +3,17 @@
 #include "../Mayasaba/EvidenceTimelineProjection.h"
 
 #include <iostream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace
 {
     int g_checks = 0;
     int g_failures = 0;
+
+    using mayasaba::ui::EvidenceTimelineInputs;
+    using mayasaba::ui::EvidenceTimelineView;
 
     void Expect(bool condition, std::string const& what)
     {
@@ -20,8 +25,47 @@ namespace
         }
     }
 
-    using mayasaba::ui::EvidenceTimelineInputs;
-    using mayasaba::ui::EvidenceTimelineView;
+    // A strict UTF-8 check: every sequence complete, no lone lead or
+    // continuation byte. Truncation must leave the prefix valid.
+    bool IsValidUtf8(std::string const& text)
+    {
+        std::size_t index = 0;
+        while (index < text.size())
+        {
+            unsigned char const lead = static_cast<unsigned char>(text[index]);
+            std::size_t extra = 0;
+            if (lead < 0x80) extra = 0;
+            else if ((lead & 0xE0) == 0xC0) extra = 1;
+            else if ((lead & 0xF0) == 0xE0) extra = 2;
+            else if ((lead & 0xF8) == 0xF0) extra = 3;
+            else return false;
+            if (index + extra >= text.size()) return false;
+            for (std::size_t offset = 1; offset <= extra; ++offset)
+            {
+                if ((static_cast<unsigned char>(text[index + offset]) & 0xC0) != 0x80) return false;
+            }
+            index += extra + 1;
+        }
+        return true;
+    }
+
+    // Every projected field, so determinism is measured over the whole
+    // structure rather than over a summary string and a size.
+    std::string SerializeView(EvidenceTimelineView const& view)
+    {
+        std::ostringstream out;
+        out << view.projectId << '\x1f' << view.subjectId << '\x1f' << view.summaryEn << '\x1f'
+            << (view.complete ? '1' : '0') << '\x1f' << view.blockedAtStep << '\x1f'
+            << view.steps.size() << '\x1f';
+        for (auto const& step : view.steps)
+        {
+            out << step.ordinal << '\x1f' << step.name << '\x1f' << step.state << '\x1f'
+                << step.owner << '\x1f' << step.recordId << '\x1f' << step.detail << '\x1f'
+                << step.eventTimeUtc << '\x1f' << step.observedTimeUtc << '\x1f'
+                << step.commitTimeUtc << '\x1f' << (step.sourceLinked ? '1' : '0') << '\x1f';
+        }
+        return out.str();
+    }
 
     mayasaba::ui::EvidenceTimelineStep const* Step(EvidenceTimelineView const& view, int ordinal)
     {
@@ -169,11 +213,48 @@ int main()
         Expect(Step(view, 7)->detail.find("[truncated]") != std::string::npos, "truncation is explicit");
     }
 
-    // 8. Determinism.
+    // 8. Determinism over every projected field, not just the summary.
     {
         auto const a = ProjectEvidenceTimeline(fixture.All());
         auto const b = ProjectEvidenceTimeline(fixture.All());
-        Expect(a.summaryEn == b.summaryEn && a.steps.size() == b.steps.size(), "the same input gives the same view");
+        Expect(SerializeView(a) == SerializeView(b), "the same input gives the same view");
+
+        // The comparison must observe fields the old summary-and-size check
+        // ignored; otherwise a green determinism check proves nothing.
+        auto mutated = a;
+        mutated.steps.back().commitTimeUtc = "different";
+        Expect(SerializeView(mutated) != SerializeView(a),
+               "the comparison observes a field outside summaryEn and steps.size()");
+        Expect(mutated.summaryEn == a.summaryEn && mutated.steps.size() == a.steps.size(),
+               "the old summary-and-size check cannot see this difference");
+    }
+
+    // 9. Truncation cuts at a code-point boundary, never inside a sequence.
+    {
+        struct TruncationCase
+        {
+            std::string text;
+            std::string what;
+        };
+        std::vector<TruncationCase> const cases{
+            { std::string(598, 'x') + "\xE2\x82\xAC" + std::string(4000, 'y'),
+              "three-byte sequence straddling the 600-byte bound" },
+            { std::string(599, 'x') + "\xF0\x9F\x98\x80" + std::string(4000, 'y'),
+              "four-byte sequence straddling the 600-byte bound" },
+            { std::string(600, 'x') + std::string(4000, 'y'),
+              "ASCII text at the bound" },
+        };
+        for (auto const& c : cases)
+        {
+            auto in = fixture.All();
+            in.blockingReasonEn = c.text;
+            auto const view = ProjectEvidenceTimeline(in);
+            std::string const& detail = Step(view, 7)->detail;
+            auto const marker = detail.find("... [truncated]");
+            Expect(marker != std::string::npos, "truncation is marked: " + c.what);
+            Expect(marker != std::string::npos && IsValidUtf8(detail.substr(0, marker)),
+                   "the truncated prefix is valid UTF-8: " + c.what);
+        }
     }
 
     std::cout << "\n" << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_checks

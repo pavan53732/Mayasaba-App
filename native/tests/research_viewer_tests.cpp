@@ -633,6 +633,100 @@ namespace
         Expect(projection.totals.findings == 1, "a finding id repeated across claims counts once");
         Expect(projection.totals.sources == 2, "the two distinct sources are both counted");
     }
+
+    // ------------------------------------------------------------------
+    // 17. A healthy projection carries no blocked reason, and an empty
+    // project record still states that no session is recorded.
+    // ------------------------------------------------------------------
+    void HealthyProjectionHasNoBlockedReason()
+    {
+        std::vector<ResearchFindingStorageRecord> findings{
+            Finding("f-hermes", "hermes", "The policy is recorded.",
+                    { Source("repository", Sha('a'), "docs/policy.md", true) }),
+            Finding("f-kilo", "kilo-code", "The policy is recorded.",
+                    { Source("web", Sha('b'), "https://example.test/policy") }),
+            Finding("f-claude", "claude-code", "The policy is recorded.",
+                    { Source("document", Sha('c'), "C:/Docs/policy.pdf") }),
+        };
+        auto const projection = Project({ Session() }, findings);
+        Expect(projection.groups.size() == 1, "one question group is projected");
+        Expect(projection.complete, "a healthy complete session projects as complete");
+        Expect(projection.blockedReasonEn.empty(),
+               "a healthy projection does not announce that no research session exists");
+
+        auto const empty = Project({}, {});
+        Expect(empty.blockedReasonEn.find("No authorized research session") != std::string::npos,
+               "an empty project record still states that no session is recorded");
+    }
+
+    // ------------------------------------------------------------------
+    // 18. Truncated output can never be reported as complete.
+    // ------------------------------------------------------------------
+    void TruncatedOutputCannotBeComplete()
+    {
+        std::vector<ResearchSourceCitation> many;
+        for (int i = 0; i < 65; ++i)
+        {
+            auto citation = Source("repository", Sha('a'), "docs/s" + std::to_string(i) + ".md");
+            citation.sha256[63] = static_cast<char>('a' + (i % 26));
+            citation.sha256[62] = static_cast<char>('0' + (i / 26));
+            many.push_back(std::move(citation));
+        }
+        std::vector<ResearchFindingStorageRecord> findings{
+            Finding("f-many", "hermes", "The source list is long.", many),
+            Finding("f-kilo", "kilo-code", "The policy is recorded.",
+                    { Source("web", Sha('b'), "https://example.test/policy") }),
+            Finding("f-claude", "claude-code", "The policy is recorded.",
+                    { Source("document", Sha('c'), "C:/Docs/policy.pdf") }),
+        };
+        auto const projection = Project({ Session() }, findings);
+        if (projection.groups.empty()) { Expect(false, "a question group is present"); return; }
+        Expect(projection.groups[0].truncated, "the cut source list marks the group truncated");
+        Expect(!projection.complete, "a truncated group cannot make the projection complete");
+
+        std::vector<ResearchSessionStorageRecord> sessions;
+        for (int i = 0; i < 65; ++i)
+        {
+            auto session = Session();
+            session.sessionId = "session-" + std::to_string(i);
+            session.questionId = "question-" + std::to_string(i);
+            sessions.push_back(session);
+        }
+        auto const manyGroups = Project(sessions, {});
+        Expect(manyGroups.truncated, "the group list is truncated at the bounded maximum");
+        Expect(!manyGroups.complete, "a projection truncated as a whole is not complete");
+    }
+
+    // ------------------------------------------------------------------
+    // 19. Orphaned findings and contradictions respect the bounded maximum.
+    // ------------------------------------------------------------------
+    void OrphanAndContradictionListsAreBounded()
+    {
+        std::vector<ResearchFindingStorageRecord> orphans;
+        for (int i = 0; i < 70; ++i)
+        {
+            auto orphan = Finding("f-orphan-" + std::to_string(i), "hermes", "Orphan claim.", {});
+            orphan.sessionId = "session-absent";
+            orphans.push_back(std::move(orphan));
+        }
+        auto const orphanProjection = Project({ Session() }, orphans);
+        Expect(orphanProjection.orphanedFindingIds.size() == mayasaba::ui::kMaxResearchViewerListEntries,
+               "the orphaned finding list is bounded");
+        Expect(orphanProjection.truncated, "cutting the orphaned finding list reports truncation");
+
+        std::vector<ResearchFindingStorageRecord> findings;
+        for (int i = 0; i < 70; ++i)
+            findings.push_back(Finding("f-" + std::to_string(i), "hermes",
+                                       "Contradicting claim " + std::to_string(i), {}, "VERIFIED",
+                                       "g-" + std::to_string(i)));
+        auto const contradictionProjection = Project({ Session({ "hermes" }) }, findings);
+        if (contradictionProjection.groups.empty()) { Expect(false, "a question group is present"); return; }
+        Expect(contradictionProjection.groups[0].contradictions.size() ==
+                   mayasaba::ui::kMaxResearchViewerListEntries,
+               "the contradiction list is bounded");
+        Expect(contradictionProjection.groups[0].truncated,
+               "cutting the contradiction list reports truncation");
+    }
 }
 
 int main()
@@ -653,6 +747,9 @@ int main()
     Run("14 contradiction totals and producers", &ContradictionTotalsAndProducers);
     Run("15 silent participants sum across groups", &SilentParticipantsSumAcrossGroups);
     Run("16 finding id repeated across claims counts once", &FindingIdRepeatedAcrossClaimsCountsOnce);
+    Run("17 healthy projection has no blocked reason", &HealthyProjectionHasNoBlockedReason);
+    Run("18 truncated output cannot be complete", &TruncatedOutputCannotBeComplete);
+    Run("19 orphan and contradiction lists are bounded", &OrphanAndContradictionListsAreBounded);
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_cases << " groups executed, "
               << g_checks << " checks, " << g_failures << " failure(s)\n";

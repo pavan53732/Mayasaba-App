@@ -5549,7 +5549,7 @@ namespace mayasaba
                 Statement version(db_, "PRAGMA user_version;");
                 Check(sqlite3_step(version.value), db_);
                 schemaVersion = sqlite3_column_int(version.value, 0);
-                if (schemaVersion > 8) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
+                if (schemaVersion > 9) throw std::runtime_error("Store schema is newer than this application; no migration was attempted");
             }
             Exec("PRAGMA foreign_keys=ON;");
             Exec("PRAGMA journal_mode=WAL;");
@@ -5592,7 +5592,7 @@ namespace mayasaba
 
             // If migration is needed, perform consistent verified pre-migration online backup first
             std::wstring backupPathForManifest;
-            if (hasProjectsTable && schemaVersion < 8)
+            if (hasProjectsTable && schemaVersion < 9)
             {
                 auto backupPath = file.wstring() + L".pre_migration.bak";
                 if (std::filesystem::exists(backupPath)) backupPath += L".v2." + Utf8ToWide(NewUuid());
@@ -6137,6 +6137,11 @@ namespace mayasaba
             }
             if (!hasColumn("projects", "admission_fence_generation"))
                 Exec("ALTER TABLE projects ADD COLUMN admission_fence_generation INTEGER NOT NULL DEFAULT 0;");
+            if (!hasColumn("projects", "lifecycle_phase"))
+            {
+                Exec("ALTER TABLE projects ADD COLUMN lifecycle_phase TEXT NOT NULL DEFAULT 'OPEN_IDLE';");
+                Exec("UPDATE projects SET lifecycle_phase='CLOSED' WHERE closed != 0;");
+            }
 
             if (!hasColumn("contributions", "is_control_only"))
                 Exec("ALTER TABLE contributions ADD COLUMN is_control_only INTEGER NOT NULL DEFAULT 0;");
@@ -6966,7 +6971,33 @@ namespace mayasaba
                  "UNIQUE(project_id, question_id, approved_epoch));");
             Exec("CREATE INDEX IF NOT EXISTS research_assignments_project_state ON research_assignments(project_id, state);");
 
-            Exec("PRAGMA user_version=8;");
+            // ------------------------------------------------------------------
+            // Schema v9: durable execution intent and outcome records (CB-04).
+            // ------------------------------------------------------------------
+            Exec("CREATE TABLE IF NOT EXISTS execution_records("
+                 "execution_id TEXT PRIMARY KEY,"
+                 "project_id TEXT NOT NULL,"
+                 "task_id TEXT NOT NULL DEFAULT '',"
+                 "attempt_id TEXT NOT NULL DEFAULT '',"
+                 "lease_id TEXT NOT NULL DEFAULT '',"
+                 "fencing_version INTEGER NOT NULL DEFAULT 0,"
+                 "cli_key TEXT NOT NULL,"
+                 "operation_profile TEXT NOT NULL,"
+                 "confinement_mode TEXT NOT NULL,"
+                 "intent_digest TEXT NOT NULL,"
+                 "state TEXT NOT NULL,"
+                 "process_id INTEGER NOT NULL DEFAULT 0,"
+                 "exit_code INTEGER NOT NULL DEFAULT 0,"
+                 "effective_integrity_rid INTEGER NOT NULL DEFAULT 0,"
+                 "is_restricted_token INTEGER NOT NULL DEFAULT 0,"
+                 "is_app_container INTEGER NOT NULL DEFAULT 0,"
+                 "started_at_utc TEXT NOT NULL,"
+                 "completed_at_utc TEXT NOT NULL DEFAULT '',"
+                 "diagnostic_en TEXT NOT NULL DEFAULT '');");
+            Exec("CREATE INDEX IF NOT EXISTS execution_records_project ON execution_records(project_id, started_at_utc);");
+            Exec("CREATE INDEX IF NOT EXISTS execution_records_state ON execution_records(state);");
+
+            Exec("PRAGMA user_version=9;");
             Exec("COMMIT;");
             if (!backupPathForManifest.empty())
             {
@@ -7020,8 +7051,8 @@ namespace mayasaba
                 }
             }
 
-            Statement p(db_, "INSERT INTO projects(id, display_name, canonical_path, last_opened_at, filesystem_identity, domain_id) "
-                             "VALUES(?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?4, ?5) "
+            Statement p(db_, "INSERT INTO projects(id, display_name, canonical_path, last_opened_at, filesystem_identity, domain_id, lifecycle_phase) "
+                             "VALUES(?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?4, ?5, 'OPEN_IDLE') "
                              "ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,"
                              "canonical_path=excluded.canonical_path,"
                              "last_opened_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
@@ -7051,7 +7082,8 @@ namespace mayasaba
     {
         std::lock_guard lock(mutex_);
         Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at,''), coalesce(filesystem_identity,''), domain_id, "
-                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation FROM projects WHERE id=?1;");
+                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation, "
+                         "coalesce(lifecycle_phase, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) FROM projects WHERE id=?1;");
         Bind(q.value, 1, id);
         int rc = sqlite3_step(q.value);
         if (rc == SQLITE_DONE) return std::nullopt;
@@ -7059,13 +7091,14 @@ namespace mayasaba
         return ProjectRecord{Text(q.value, 0), Text(q.value, 1), Text(q.value, 2), ReadDraft(Text(q.value, 3)),
             sqlite3_column_int(q.value, 4) != 0, sqlite3_column_int(q.value, 5), Text(q.value, 6), Text(q.value, 7), Text(q.value, 8),
             static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)), Text(q.value, 10),
-            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))};
+            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11)), ParseProjectLifecyclePhase(Text(q.value, 12))};
     }
     std::optional<ProjectRecord> Storage::ProjectByFilesystemIdentity(std::string const& fsId)
     {
         std::lock_guard lock(mutex_);
         Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at,''), coalesce(filesystem_identity,''), domain_id, "
-                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation FROM projects WHERE filesystem_identity=?1 OR id=?1;");
+                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation, "
+                         "coalesce(lifecycle_phase, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) FROM projects WHERE filesystem_identity=?1 OR id=?1;");
         Bind(q.value, 1, fsId);
         int rc = sqlite3_step(q.value);
         if (rc == SQLITE_DONE) return std::nullopt;
@@ -7073,7 +7106,7 @@ namespace mayasaba
         return ProjectRecord{Text(q.value, 0), Text(q.value, 1), Text(q.value, 2), ReadDraft(Text(q.value, 3)),
             sqlite3_column_int(q.value, 4) != 0, sqlite3_column_int(q.value, 5), Text(q.value, 6), Text(q.value, 7), Text(q.value, 8),
             static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)), Text(q.value, 10),
-            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))};
+            static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11)), ParseProjectLifecyclePhase(Text(q.value, 12))};
     }
     bool Storage::HasAnyProjects()
     {
@@ -7087,7 +7120,8 @@ namespace mayasaba
     {
         std::lock_guard lock(mutex_);
         Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, coalesce(last_opened_at, ''), coalesce(filesystem_identity, ''), domain_id, "
-                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation "
+                         "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation, "
+                         "coalesce(lifecycle_phase, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) "
                          "FROM projects "
                          "ORDER BY (CASE WHEN last_opened_at IS NOT NULL AND last_opened_at != '' THEN 0 ELSE 1 END), "
                          "last_opened_at DESC, id ASC LIMIT ?1;");
@@ -7106,7 +7140,8 @@ namespace mayasaba
                 Text(q.value, 7), Text(q.value, 8),
                 static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)),
                 Text(q.value, 10),
-                static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))
+                static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11)),
+                ParseProjectLifecyclePhase(Text(q.value, 12))
             });
         }
         return result;
@@ -7155,7 +7190,8 @@ namespace mayasaba
             // 2. Data query with deterministic ordering and bounded pagination
             Statement q(db_, "SELECT id, display_name, canonical_path, draft, closed, version, "
                              "coalesce(last_opened_at, ''), coalesce(filesystem_identity, ''), domain_id, "
-                             "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation "
+                             "approved_epoch, coalesce(closure_status, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END), admission_fence_generation, "
+                             "coalesce(lifecycle_phase, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) "
                              "FROM projects "
                              "WHERE (?1 = '' OR (display_name LIKE ?2 ESCAPE '\\' OR canonical_path LIKE ?2 ESCAPE '\\')) "
                              "  AND (?3 = 0 OR (?3 = 1 AND closed = 0) OR (?3 = 2 AND closed != 0)) "
@@ -7180,7 +7216,8 @@ namespace mayasaba
                     Text(q.value, 7), Text(q.value, 8),
                     static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 9)),
                     Text(q.value, 10),
-                    static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11))
+                    static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 11)),
+                    ParseProjectLifecyclePhase(Text(q.value, 12))
                 });
             }
             Check(rc, db_);
@@ -7217,13 +7254,15 @@ namespace mayasaba
         auto read = [&](std::string const& key) -> ProjectRecord
         {
             Statement q(db_, "SELECT id,display_name,canonical_path,draft,closed,version,coalesce(last_opened_at,''),filesystem_identity,domain_id,"
-                             "approved_epoch,coalesce(closure_status,CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END),admission_fence_generation FROM projects WHERE id=?1;");
+                             "approved_epoch,coalesce(closure_status,CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN' END),admission_fence_generation,"
+                             "coalesce(lifecycle_phase,CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) FROM projects WHERE id=?1;");
             Bind(q.value, 1, key);
             if (sqlite3_step(q.value) != SQLITE_ROW) throw std::runtime_error("Project record unavailable");
             return {Text(q.value,0),Text(q.value,1),Text(q.value,2),ReadDraft(Text(q.value,3)),sqlite3_column_int(q.value,4)!=0,
                 sqlite3_column_int(q.value,5),Text(q.value,6),Text(q.value,7),Text(q.value,8),
                 static_cast<std::uint64_t>(sqlite3_column_int64(q.value,9)),Text(q.value,10),
-                static_cast<std::uint64_t>(sqlite3_column_int64(q.value,11))};
+                static_cast<std::uint64_t>(sqlite3_column_int64(q.value,11)),
+                ParseProjectLifecyclePhase(Text(q.value,12))};
         };
         Exec("BEGIN IMMEDIATE;");
         try
@@ -9451,6 +9490,14 @@ namespace mayasaba
                  "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
                  "WHERE active=1;");
 
+            // 7. Execution records in INTENDED or LAUNCHED from a prior process cannot
+            // continue or have their outcome inferred: reconcile to UNKNOWN.
+            Exec("UPDATE execution_records SET "
+                 "state='UNKNOWN', "
+                 "completed_at_utc=CASE WHEN completed_at_utc='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE completed_at_utc END, "
+                 "diagnostic_en='Process exited or crashed before execution outcome was finalized.' "
+                 "WHERE state IN ('INTENDED', 'LAUNCHED');");
+
             Exec("COMMIT;");
         }
         catch (...)
@@ -9611,7 +9658,8 @@ namespace mayasaba
     {
         std::lock_guard lock(mutex_);
         AdmitWrite_locked();
-        Statement q(db_, "UPDATE projects SET closed=?3,version=version+1 WHERE id=?1 AND version=?2;");
+        Statement q(db_, "UPDATE projects SET closed=?3, closure_status=CASE WHEN ?3!=0 THEN 'CLOSED' ELSE 'OPEN' END, "
+                         "lifecycle_phase=CASE WHEN ?3!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END, version=version+1 WHERE id=?1 AND version=?2;");
         Bind(q.value,1,id);
         Check(sqlite3_bind_int(q.value,2,version),db_);
         Check(sqlite3_bind_int(q.value,3,closed?1:0),db_);
@@ -10006,13 +10054,14 @@ namespace mayasaba
                 Check(sqlite3_step(q.value), db_);
             }
             {
-                Statement q(db_, "UPDATE projects SET closed=?3, closure_status=?4, version=version+1, "
-                                 "admission_fence_generation=?5 WHERE id=?1 AND version=?2;");
+                Statement q(db_, "UPDATE projects SET closed=?3, closure_status=?4, lifecycle_phase=?5, version=version+1, "
+                                 "admission_fence_generation=?6 WHERE id=?1 AND version=?2;");
                 Bind(q.value, 1, projectId);
                 Check(sqlite3_bind_int(q.value, 2, version), db_);
                 Check(sqlite3_bind_int(q.value, 3, close ? 1 : 0), db_);
                 Bind(q.value, 4, close ? "CLOSED" : "OPEN");
-                sqlite3_bind_int64(q.value, 5, static_cast<sqlite3_int64>(fenceGeneration));
+                Bind(q.value, 5, close ? "CLOSED" : "OPEN_IDLE");
+                sqlite3_bind_int64(q.value, 6, static_cast<sqlite3_int64>(fenceGeneration));
                 Check(sqlite3_step(q.value), db_);
                 if (sqlite3_changes(db_) != 1)
                     throw std::runtime_error("Project version changed during closure");
@@ -13545,6 +13594,146 @@ namespace mayasaba
         catch (...) { RollbackAfterFailure_locked(); throw; }
     }
 
+    bool Storage::AdmitSingleLeaseForAttempt(LeaseRecord const& lease, std::string* errorEn)
+    {
+        auto fail = [&](std::string const& msg) -> bool
+        {
+            if (errorEn) *errorEn = msg;
+            return false;
+        };
+        if (lease.leaseId.empty() || lease.projectId.empty() || lease.taskId.empty() ||
+            lease.attemptId.empty() || lease.cliKey.empty())
+        {
+            return fail("Invalid LeaseRecord: leaseId, projectId, taskId, attemptId, and cliKey are required.");
+        }
+        if (lease.state != "ACTIVE" && lease.state != "REQUESTED")
+        {
+            return fail("AdmitSingleLeaseForAttempt only admits REQUESTED or ACTIVE leases.");
+        }
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            std::string const scopeKey = TaskFencingScopeKey(lease.projectId, lease.taskId);
+            std::uint64_t minValid = 1;
+            {
+                Statement qt(db_, "SELECT minimum_valid_fencing_version FROM tasks WHERE task_id=?1;");
+                Bind(qt.value, 1, lease.taskId);
+                if (sqlite3_step(qt.value) == SQLITE_ROW)
+                    minValid = std::max(minValid, static_cast<std::uint64_t>(sqlite3_column_int64(qt.value, 0)));
+            }
+            {
+                Statement qw(db_, "SELECT COALESCE(MAX(min_valid_fencing_version), 1) FROM fencing_watermarks "
+                                  "WHERE task_id=?1 OR scope_key=?2;");
+                Bind(qw.value, 1, lease.taskId);
+                Bind(qw.value, 2, scopeKey);
+                if (sqlite3_step(qw.value) == SQLITE_ROW)
+                    minValid = std::max(minValid, static_cast<std::uint64_t>(sqlite3_column_int64(qw.value, 0)));
+            }
+            if (lease.fencingVersion < minValid)
+            {
+                Exec("ROLLBACK;");
+                return fail("Stale fencingVersion rejected (" + std::to_string(lease.fencingVersion) +
+                            " < " + std::to_string(minValid) + ").");
+            }
+
+            {
+                Statement dup(db_,
+                    "SELECT lease_id, state FROM leases "
+                    "WHERE task_id=?1 AND attempt_id=?2 "
+                    "AND state IN ('REQUESTED', 'ACTIVE', 'EXPIRING', 'REVOKING') "
+                    "AND lease_id<>?3 LIMIT 1;");
+                Bind(dup.value, 1, lease.taskId);
+                Bind(dup.value, 2, lease.attemptId);
+                Bind(dup.value, 3, lease.leaseId);
+                int const rc = sqlite3_step(dup.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    std::string const existingId = Text(dup.value, 0);
+                    std::string const existingState = Text(dup.value, 1);
+                    Exec("ROLLBACK;");
+                    return fail("Duplicate active lease rejected for task '" + lease.taskId +
+                                "' attempt '" + lease.attemptId + "' (existing lease '" +
+                                existingId + "' in state " + existingState + ").");
+                }
+            }
+
+            {
+                Statement selfCheck(db_, "SELECT state FROM leases WHERE lease_id=?1 LIMIT 1;");
+                Bind(selfCheck.value, 1, lease.leaseId);
+                int const rc = sqlite3_step(selfCheck.value);
+                Check(rc, db_);
+                if (rc == SQLITE_ROW)
+                {
+                    std::string const curState = Text(selfCheck.value, 0);
+                    if (curState != "REQUESTED" && curState != "ACTIVE")
+                    {
+                        Exec("ROLLBACK;");
+                        return fail("Cannot admit lease '" + lease.leaseId + "' already in terminal state " + curState + ".");
+                    }
+                }
+            }
+
+            Statement q(db_,
+                "INSERT INTO leases(lease_id, project_id, task_id, attempt_id, cli_key, session_id, "
+                "approved_epoch, fencing_version, state, consumed_active_ms, created_at_utc, updated_at_utc, "
+                "record_version, renew_count, fenced, issued_at_active_ms, expires_at_active_ms, "
+                "max_expires_at_active_ms, last_error_en) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,"
+                "CASE WHEN ?11='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?11 END,"
+                "strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+                "?12,?13,?14,?15,?16,?17,?18) "
+                "ON CONFLICT(lease_id) DO UPDATE SET "
+                "session_id=excluded.session_id, approved_epoch=excluded.approved_epoch, "
+                "fencing_version=excluded.fencing_version, state=excluded.state, "
+                "consumed_active_ms=excluded.consumed_active_ms, "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
+                "record_version=excluded.record_version, renew_count=excluded.renew_count, "
+                "fenced=excluded.fenced, issued_at_active_ms=excluded.issued_at_active_ms, "
+                "expires_at_active_ms=excluded.expires_at_active_ms, "
+                "max_expires_at_active_ms=excluded.max_expires_at_active_ms, "
+                "last_error_en=excluded.last_error_en;");
+            Bind(q.value, 1, lease.leaseId);
+            Bind(q.value, 2, lease.projectId);
+            Bind(q.value, 3, lease.taskId);
+            Bind(q.value, 4, lease.attemptId);
+            Bind(q.value, 5, lease.cliKey);
+            Bind(q.value, 6, lease.sessionId);
+            sqlite3_bind_int64(q.value, 7, static_cast<sqlite3_int64>(lease.approvedEpoch));
+            sqlite3_bind_int64(q.value, 8, static_cast<sqlite3_int64>(lease.fencingVersion));
+            Bind(q.value, 9, lease.state);
+            sqlite3_bind_int64(q.value, 10, static_cast<sqlite3_int64>(lease.consumedActiveMs));
+            Bind(q.value, 11, lease.createdAtUtc);
+            sqlite3_bind_int64(q.value, 12, static_cast<sqlite3_int64>(lease.recordVersion));
+            sqlite3_bind_int64(q.value, 13, static_cast<sqlite3_int64>(lease.renewCount));
+            sqlite3_bind_int(q.value, 14, lease.fenced ? 1 : 0);
+            sqlite3_bind_int64(q.value, 15, static_cast<sqlite3_int64>(lease.issuedAtActiveMs));
+            sqlite3_bind_int64(q.value, 16, static_cast<sqlite3_int64>(lease.expiresAtActiveMs));
+            sqlite3_bind_int64(q.value, 17, static_cast<sqlite3_int64>(lease.maxExpiresAtActiveMs));
+            Bind(q.value, 18, lease.lastErrorEn);
+            Check(sqlite3_step(q.value), db_);
+
+            Statement wm(db_,
+                "INSERT INTO fencing_watermarks(scope_key, project_id, task_id, min_valid_fencing_version, next_fencing_version) "
+                "VALUES(?1,?2,?3,1,?4) "
+                "ON CONFLICT(scope_key) DO UPDATE SET "
+                "next_fencing_version=MAX(fencing_watermarks.next_fencing_version, excluded.next_fencing_version), "
+                "updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now');");
+            Bind(wm.value, 1, scopeKey);
+            Bind(wm.value, 2, lease.projectId);
+            Bind(wm.value, 3, lease.taskId);
+            sqlite3_bind_int64(wm.value, 4, static_cast<sqlite3_int64>(lease.fencingVersion + 1));
+            Check(sqlite3_step(wm.value), db_);
+
+            Exec("COMMIT;");
+            return true;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
     std::optional<LeaseRecord> Storage::GetLease(std::string const& leaseId)
     {
         std::lock_guard lock(mutex_);
@@ -13960,6 +14149,11 @@ namespace mayasaba
         }
         Check(rc, db_);
         return out;
+    }
+
+    std::vector<SchedulingHoldRecord> Storage::LoadActiveSchedulingHolds(std::string const& projectId)
+    {
+        return LoadSchedulingHolds(projectId, true);
     }
 
     bool Storage::ReleaseSchedulingHold(std::string const& holdId, std::string const& reasonEn)
@@ -19473,5 +19667,425 @@ namespace mayasaba
             result.reasonEn = std::string("The backup was not restored: ") + error.what();
             return result;
         }
+    }
+
+    // ----------------------------------------------------------------------
+    // Schema v9: Project Lifecycle Phase Machine #1 (CB-11) &
+    // Durable Execution Intent / Outcome Records (CB-04).
+    // ----------------------------------------------------------------------
+
+    char const* ProjectLifecyclePhaseName(ProjectLifecyclePhase phase) noexcept
+    {
+        switch (phase)
+        {
+        case ProjectLifecyclePhase::UNBOUND:     return "UNBOUND";
+        case ProjectLifecyclePhase::BINDING:     return "BINDING";
+        case ProjectLifecyclePhase::OPEN_IDLE:   return "OPEN_IDLE";
+        case ProjectLifecyclePhase::OPEN_ACTIVE: return "OPEN_ACTIVE";
+        case ProjectLifecyclePhase::PAUSED:      return "PAUSED";
+        case ProjectLifecyclePhase::CLOSING:     return "CLOSING";
+        case ProjectLifecyclePhase::CLOSED:      return "CLOSED";
+        case ProjectLifecyclePhase::REOPENING:   return "REOPENING";
+        case ProjectLifecyclePhase::BLOCKED:     return "BLOCKED";
+        }
+        return "UNBOUND";
+    }
+
+    ProjectLifecyclePhase ParseProjectLifecyclePhase(std::string const& text)
+    {
+        if (text == "UNBOUND")     return ProjectLifecyclePhase::UNBOUND;
+        if (text == "BINDING")     return ProjectLifecyclePhase::BINDING;
+        if (text == "OPEN_IDLE")   return ProjectLifecyclePhase::OPEN_IDLE;
+        if (text == "OPEN_ACTIVE") return ProjectLifecyclePhase::OPEN_ACTIVE;
+        if (text == "PAUSED")      return ProjectLifecyclePhase::PAUSED;
+        if (text == "CLOSING")     return ProjectLifecyclePhase::CLOSING;
+        if (text == "CLOSED")      return ProjectLifecyclePhase::CLOSED;
+        if (text == "REOPENING")   return ProjectLifecyclePhase::REOPENING;
+        if (text == "BLOCKED")     return ProjectLifecyclePhase::BLOCKED;
+        return ProjectLifecyclePhase::UNBOUND;
+    }
+
+    namespace
+    {
+        bool IsValidProjectLifecycleTransition(ProjectLifecyclePhase from, ProjectLifecyclePhase to) noexcept
+        {
+            if (from == to) return false;
+            switch (from)
+            {
+            case ProjectLifecyclePhase::UNBOUND:
+                return to == ProjectLifecyclePhase::BINDING ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::BINDING:
+                return to == ProjectLifecyclePhase::OPEN_IDLE ||
+                       to == ProjectLifecyclePhase::UNBOUND ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::OPEN_IDLE:
+                return to == ProjectLifecyclePhase::OPEN_ACTIVE ||
+                       to == ProjectLifecyclePhase::PAUSED ||
+                       to == ProjectLifecyclePhase::CLOSING ||
+                       to == ProjectLifecyclePhase::CLOSED ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::OPEN_ACTIVE:
+                return to == ProjectLifecyclePhase::OPEN_IDLE ||
+                       to == ProjectLifecyclePhase::PAUSED ||
+                       to == ProjectLifecyclePhase::CLOSING ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::PAUSED:
+                return to == ProjectLifecyclePhase::OPEN_IDLE ||
+                       to == ProjectLifecyclePhase::OPEN_ACTIVE ||
+                       to == ProjectLifecyclePhase::CLOSING ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::CLOSING:
+                return to == ProjectLifecyclePhase::CLOSED ||
+                       to == ProjectLifecyclePhase::OPEN_IDLE ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::CLOSED:
+                return to == ProjectLifecyclePhase::REOPENING ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::REOPENING:
+                return to == ProjectLifecyclePhase::OPEN_IDLE ||
+                       to == ProjectLifecyclePhase::CLOSED ||
+                       to == ProjectLifecyclePhase::BLOCKED;
+            case ProjectLifecyclePhase::BLOCKED:
+                return to == ProjectLifecyclePhase::OPEN_IDLE ||
+                       to == ProjectLifecyclePhase::CLOSED ||
+                       to == ProjectLifecyclePhase::REOPENING;
+            }
+            return false;
+        }
+
+        ExecutionStorageRecord ReadExecutionRow(sqlite3_stmt* s)
+        {
+            auto col = [&](int idx) -> std::string {
+                auto const* ptr = reinterpret_cast<char const*>(sqlite3_column_text(s, idx));
+                int const len = sqlite3_column_bytes(s, idx);
+                return (!ptr || len <= 0) ? std::string{} : std::string(ptr, static_cast<std::size_t>(len));
+            };
+            ExecutionStorageRecord r;
+            r.executionId = col(0);
+            r.projectId = col(1);
+            r.taskId = col(2);
+            r.attemptId = col(3);
+            r.leaseId = col(4);
+            r.fencingVersion = static_cast<std::uint64_t>(sqlite3_column_int64(s, 5));
+            r.cliKey = col(6);
+            r.operationProfile = col(7);
+            r.confinementMode = col(8);
+            r.intentDigest = col(9);
+            r.state = col(10);
+            r.processId = static_cast<std::uint32_t>(sqlite3_column_int64(s, 11));
+            r.exitCode = static_cast<std::uint32_t>(sqlite3_column_int64(s, 12));
+            r.effectiveIntegrityRid = static_cast<std::uint32_t>(sqlite3_column_int64(s, 13));
+            r.isRestrictedToken = sqlite3_column_int(s, 14) != 0;
+            r.isAppContainer = sqlite3_column_int(s, 15) != 0;
+            r.startedAtUtc = col(16);
+            r.completedAtUtc = col(17);
+            r.diagnosticEn = col(18);
+            return r;
+        }
+    }
+
+    bool Storage::TransitionProjectLifecycle(std::string const& projectId,
+                                             int expectedVersion,
+                                             ProjectLifecyclePhase targetPhase,
+                                             std::string const& reasonEn,
+                                             std::string* errorEn)
+    {
+        auto fail = [&](std::string const& msg) -> bool
+        {
+            if (errorEn) *errorEn = msg;
+            return false;
+        };
+        if (projectId.empty())
+            return fail("TransitionProjectLifecycle requires a non-empty projectId.");
+        if (reasonEn.empty())
+            return fail("TransitionProjectLifecycle requires a non-empty English reason.");
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            int version = 0;
+            ProjectLifecyclePhase currentPhase = ProjectLifecyclePhase::UNBOUND;
+            {
+                Statement q(db_,
+                    "SELECT version, coalesce(lifecycle_phase, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) "
+                    "FROM projects WHERE id=?1;");
+                Bind(q.value, 1, projectId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc != SQLITE_ROW)
+                {
+                    Exec("ROLLBACK;");
+                    return fail("Project '" + projectId + "' was not found.");
+                }
+                version = sqlite3_column_int(q.value, 0);
+                currentPhase = ParseProjectLifecyclePhase(Text(q.value, 1));
+            }
+
+            if (version != expectedVersion)
+            {
+                Exec("ROLLBACK;");
+                return fail("Stale project version (" + std::to_string(expectedVersion) +
+                            " != " + std::to_string(version) + ").");
+            }
+
+            if (!IsValidProjectLifecycleTransition(currentPhase, targetPhase))
+            {
+                Exec("ROLLBACK;");
+                return fail(std::string("Invalid project lifecycle transition from ") +
+                            ProjectLifecyclePhaseName(currentPhase) + " to " +
+                            ProjectLifecyclePhaseName(targetPhase) + ".");
+            }
+
+            int const nextClosed = (targetPhase == ProjectLifecyclePhase::CLOSED) ? 1 : 0;
+            char const* nextClosureStatus = "OPEN";
+            if (targetPhase == ProjectLifecyclePhase::CLOSED) nextClosureStatus = "CLOSED";
+            else if (targetPhase == ProjectLifecyclePhase::CLOSING) nextClosureStatus = "CLOSING";
+            else if (targetPhase == ProjectLifecyclePhase::REOPENING) nextClosureStatus = "REOPENING";
+
+            Statement upd(db_,
+                "UPDATE projects SET lifecycle_phase=?3, closed=?4, closure_status=?5, version=version+1 "
+                "WHERE id=?1 AND version=?2;");
+            Bind(upd.value, 1, projectId);
+            Check(sqlite3_bind_int(upd.value, 2, expectedVersion), db_);
+            Bind(upd.value, 3, ProjectLifecyclePhaseName(targetPhase));
+            Check(sqlite3_bind_int(upd.value, 4, nextClosed), db_);
+            Bind(upd.value, 5, nextClosureStatus);
+            Check(sqlite3_step(upd.value), db_);
+            if (sqlite3_changes(db_) != 1)
+            {
+                Exec("ROLLBACK;");
+                return fail("Project version changed concurrently during lifecycle transition.");
+            }
+
+            Exec("COMMIT;");
+            return true;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<std::uint64_t> Storage::AdvanceApprovedEpoch(std::string const& projectId,
+                                                               int expectedVersion,
+                                                               std::string const& authorizationId,
+                                                               std::string const& reasonEn,
+                                                               std::string* errorEn)
+    {
+        auto fail = [&](std::string const& msg) -> std::optional<std::uint64_t>
+        {
+            if (errorEn) *errorEn = msg;
+            return std::nullopt;
+        };
+        if (projectId.empty() || authorizationId.empty())
+            return fail("AdvanceApprovedEpoch requires non-empty projectId and authorizationId.");
+        (void)reasonEn;
+
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            int version = 0;
+            bool closed = false;
+            std::uint64_t currentEpoch = 0;
+            ProjectLifecyclePhase phase = ProjectLifecyclePhase::UNBOUND;
+            {
+                Statement q(db_,
+                    "SELECT version, closed, approved_epoch, "
+                    "coalesce(lifecycle_phase, CASE WHEN closed!=0 THEN 'CLOSED' ELSE 'OPEN_IDLE' END) "
+                    "FROM projects WHERE id=?1;");
+                Bind(q.value, 1, projectId);
+                int const rc = sqlite3_step(q.value);
+                Check(rc, db_);
+                if (rc != SQLITE_ROW)
+                {
+                    Exec("ROLLBACK;");
+                    return fail("Project '" + projectId + "' was not found.");
+                }
+                version = sqlite3_column_int(q.value, 0);
+                closed = sqlite3_column_int(q.value, 1) != 0;
+                currentEpoch = static_cast<std::uint64_t>(sqlite3_column_int64(q.value, 2));
+                phase = ParseProjectLifecyclePhase(Text(q.value, 3));
+            }
+
+            if (version != expectedVersion)
+            {
+                Exec("ROLLBACK;");
+                return fail("Stale project version (" + std::to_string(expectedVersion) +
+                            " != " + std::to_string(version) + ") on AdvanceApprovedEpoch.");
+            }
+            if (closed ||
+                (phase != ProjectLifecyclePhase::OPEN_IDLE &&
+                 phase != ProjectLifecyclePhase::OPEN_ACTIVE &&
+                 phase != ProjectLifecyclePhase::PAUSED))
+            {
+                Exec("ROLLBACK;");
+                return fail(std::string("Cannot advance approved_epoch while project is in phase ") +
+                            ProjectLifecyclePhaseName(phase) + ".");
+            }
+
+            std::uint64_t const nextEpoch = currentEpoch + 1;
+            Statement upd(db_,
+                "UPDATE projects SET approved_epoch=?3, version=version+1 WHERE id=?1 AND version=?2;");
+            Bind(upd.value, 1, projectId);
+            Check(sqlite3_bind_int(upd.value, 2, expectedVersion), db_);
+            sqlite3_bind_int64(upd.value, 3, static_cast<sqlite3_int64>(nextEpoch));
+            Check(sqlite3_step(upd.value), db_);
+            if (sqlite3_changes(db_) != 1)
+            {
+                Exec("ROLLBACK;");
+                return fail("Project version changed concurrently during AdvanceApprovedEpoch.");
+            }
+
+            Exec("COMMIT;");
+            return nextEpoch;
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::RecordExecutionIntent(ExecutionStorageRecord const& record)
+    {
+        if (record.executionId.empty() || record.projectId.empty() ||
+            record.cliKey.empty() || record.operationProfile.empty() ||
+            record.confinementMode.empty() || record.intentDigest.empty())
+        {
+            throw std::runtime_error("Invalid ExecutionStorageRecord: executionId, projectId, cliKey, operationProfile, confinementMode, and intentDigest are required.");
+        }
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "INSERT INTO execution_records("
+                "execution_id, project_id, task_id, attempt_id, lease_id, fencing_version, "
+                "cli_key, operation_profile, confinement_mode, intent_digest, state, "
+                "process_id, exit_code, effective_integrity_rid, is_restricted_token, is_app_container, "
+                "started_at_utc, completed_at_utc, diagnostic_en) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'INTENDED',0,0,0,0,0,"
+                "CASE WHEN ?11='' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?11 END,'',?12);");
+            Bind(q.value, 1, record.executionId);
+            Bind(q.value, 2, record.projectId);
+            Bind(q.value, 3, record.taskId);
+            Bind(q.value, 4, record.attemptId);
+            Bind(q.value, 5, record.leaseId);
+            sqlite3_bind_int64(q.value, 6, static_cast<sqlite3_int64>(record.fencingVersion));
+            Bind(q.value, 7, record.cliKey);
+            Bind(q.value, 8, record.operationProfile);
+            Bind(q.value, 9, record.confinementMode);
+            Bind(q.value, 10, record.intentDigest);
+            Bind(q.value, 11, record.startedAtUtc);
+            Bind(q.value, 12, record.diagnosticEn);
+            Check(sqlite3_step(q.value), db_);
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::MarkExecutionLaunched(std::string const& executionId,
+                                        std::uint32_t processId,
+                                        std::uint32_t effectiveIntegrityRid,
+                                        bool isRestrictedToken,
+                                        bool isAppContainer)
+    {
+        if (executionId.empty())
+            throw std::runtime_error("MarkExecutionLaunched requires non-empty executionId.");
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "UPDATE execution_records SET "
+                "state='LAUNCHED', process_id=?2, effective_integrity_rid=?3, "
+                "is_restricted_token=?4, is_app_container=?5 "
+                "WHERE execution_id=?1 AND state='INTENDED';");
+            Bind(q.value, 1, executionId);
+            sqlite3_bind_int64(q.value, 2, static_cast<sqlite3_int64>(processId));
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(effectiveIntegrityRid));
+            sqlite3_bind_int(q.value, 4, isRestrictedToken ? 1 : 0);
+            sqlite3_bind_int(q.value, 5, isAppContainer ? 1 : 0);
+            Check(sqlite3_step(q.value), db_);
+            if (sqlite3_changes(db_) != 1)
+                throw std::runtime_error("Execution record not found in INTENDED state for MarkExecutionLaunched.");
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    void Storage::FinalizeExecutionOutcome(std::string const& executionId,
+                                           std::string const& finalState,
+                                           std::uint32_t exitCode,
+                                           std::string const& diagnosticEn)
+    {
+        if (executionId.empty())
+            throw std::runtime_error("FinalizeExecutionOutcome requires non-empty executionId.");
+        if (finalState != "EXITED" && finalState != "TIMED_OUT" &&
+            finalState != "CANCELLED" && finalState != "FAILED" && finalState != "UNKNOWN")
+        {
+            throw std::runtime_error("Invalid finalState for FinalizeExecutionOutcome: " + finalState);
+        }
+        std::lock_guard lock(mutex_);
+        AdmitWrite_locked();
+        Exec("BEGIN IMMEDIATE;");
+        try
+        {
+            Statement q(db_,
+                "UPDATE execution_records SET "
+                "state=?2, exit_code=?3, diagnostic_en=?4, "
+                "completed_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                "WHERE execution_id=?1 AND state IN ('INTENDED', 'LAUNCHED');");
+            Bind(q.value, 1, executionId);
+            Bind(q.value, 2, finalState);
+            sqlite3_bind_int64(q.value, 3, static_cast<sqlite3_int64>(exitCode));
+            Bind(q.value, 4, diagnosticEn);
+            Check(sqlite3_step(q.value), db_);
+            if (sqlite3_changes(db_) != 1)
+                throw std::runtime_error("Execution record not found in INTENDED/LAUNCHED state for FinalizeExecutionOutcome.");
+            Exec("COMMIT;");
+        }
+        catch (...) { RollbackAfterFailure_locked(); throw; }
+    }
+
+    std::optional<ExecutionStorageRecord> Storage::GetExecutionRecord(std::string const& executionId)
+    {
+        std::lock_guard lock(mutex_);
+        Statement q(db_,
+            "SELECT execution_id, project_id, task_id, attempt_id, lease_id, fencing_version, "
+            "cli_key, operation_profile, confinement_mode, intent_digest, state, "
+            "process_id, exit_code, effective_integrity_rid, is_restricted_token, is_app_container, "
+            "started_at_utc, completed_at_utc, diagnostic_en "
+            "FROM execution_records WHERE execution_id=?1;");
+        Bind(q.value, 1, executionId);
+        int const rc = sqlite3_step(q.value);
+        if (rc == SQLITE_DONE) return std::nullopt;
+        Check(rc, db_);
+        return ReadExecutionRow(q.value);
+    }
+
+    std::vector<ExecutionStorageRecord> Storage::LoadExecutionRecords(std::string const& projectId,
+                                                                      std::string const& taskId)
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<ExecutionStorageRecord> out;
+        Statement q(db_, taskId.empty()
+            ? "SELECT execution_id, project_id, task_id, attempt_id, lease_id, fencing_version, "
+              "cli_key, operation_profile, confinement_mode, intent_digest, state, "
+              "process_id, exit_code, effective_integrity_rid, is_restricted_token, is_app_container, "
+              "started_at_utc, completed_at_utc, diagnostic_en "
+              "FROM execution_records WHERE project_id=?1 ORDER BY started_at_utc ASC, execution_id ASC;"
+            : "SELECT execution_id, project_id, task_id, attempt_id, lease_id, fencing_version, "
+              "cli_key, operation_profile, confinement_mode, intent_digest, state, "
+              "process_id, exit_code, effective_integrity_rid, is_restricted_token, is_app_container, "
+              "started_at_utc, completed_at_utc, diagnostic_en "
+              "FROM execution_records WHERE project_id=?1 AND task_id=?2 ORDER BY started_at_utc ASC, execution_id ASC;");
+        Bind(q.value, 1, projectId);
+        if (!taskId.empty()) Bind(q.value, 2, taskId);
+        int rc{};
+        while ((rc = sqlite3_step(q.value)) == SQLITE_ROW)
+            out.push_back(ReadExecutionRow(q.value));
+        Check(rc, db_);
+        return out;
     }
 }

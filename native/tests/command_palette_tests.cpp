@@ -132,14 +132,17 @@ int main()
         Expect(!Find(catalog, CommandId::OpenSearch)->enabled, "Search is refused while its overlay is open");
     }
 
-    // 9. Invariant: every entry is enabled XOR carries a reason, and ids are unique.
+    // 9. Invariant: every entry is enabled XOR carries a reason, and ids are unique
+    //    within each catalog. The set is fresh per catalog and the insert result is
+    //    the assertion, so a command id emitted twice fails.
     {
-        std::set<CommandId> ids;
         for (auto const& state : { CommandPaletteState{}, BoundOpen() })
         {
+            std::set<CommandId> ids;
             for (auto const& entry : BuildCommandCatalog(state))
             {
-                Expect(ids.insert(entry.id).second || true, "ids are stable within one catalog");
+                Expect(ids.insert(entry.id).second,
+                       "each command id appears exactly once in one catalog: " + entry.labelEn);
                 Expect(entry.enabled != !entry.unavailableReasonEn.empty(),
                        "every command is enabled exactly when it has no reason: " + entry.labelEn);
                 Expect(!entry.labelEn.empty(), "every command has an English label");
@@ -168,16 +171,21 @@ int main()
         Expect(startMatched, "an uppercase subsequence matches Start case-insensitively");
 
         auto const ordered = FilterCommands(catalog, "s");
+        Expect(ordered.size() >= 2, "the order check has at least two filtered entries to compare");
+        // Order is catalog order, not label order: each filtered entry's index in
+        // the catalog must be strictly greater than the previous entry's. A swap
+        // of any two entries (adjacent or not) breaks strict increase.
         bool preservesOrder = true;
-        for (std::size_t i = 1; i < ordered.size(); ++i)
-            if (ordered[i - 1].labelEn > ordered[i].labelEn) { /* labels are not sorted; order is catalog order */ }
+        std::size_t previousIndex = 0;
         for (std::size_t i = 0; i < ordered.size(); ++i)
         {
             std::size_t catalogIndex = 0;
             while (catalogIndex < catalog.size() && catalog[catalogIndex].id != ordered[i].id) ++catalogIndex;
-            if (i > 0 && catalogIndex == 0) preservesOrder = false;
+            if (catalogIndex == catalog.size()) { preservesOrder = false; break; }
+            if (i > 0 && catalogIndex <= previousIndex) preservesOrder = false;
+            previousIndex = catalogIndex;
         }
-        Expect(preservesOrder, "filtering preserves catalog order");
+        Expect(preservesOrder, "filtering preserves catalog order (catalog indices strictly increase)");
 
         Expect(FilterCommands(catalog, "zzzz-no-such-command").empty(), "an unmatched query yields no entries");
     }

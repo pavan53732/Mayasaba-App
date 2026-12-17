@@ -4154,12 +4154,13 @@ def main():
                         log("PASS: With reduced motion the overlay opens flat, opaque and unrotated.")
                         criterion_overlay_reduced_motion = "PASS"
         finally:
-            # pvParam carries the BOOL value itself. The previous restore passed None,
-            # which is FALSE, so it re-applied "animations off" instead of putting the
-            # user's setting back.
-            user32.SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION,
+            # pvParam carries the BOOL value itself (measured 2026-12-17: the
+            # value form changes the setting and the pointer form reads as
+            # TRUE). The previous restore passed the original value as uiParam
+            # and NULL as pvParam, so it re-applied FALSE and left the user's
+            # animation setting off; uiParam is unused for this action.
+            user32.SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0,
                                          ctypes.c_void_p(original_animations.value),
-                                         None,
                                          SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
             broadcast_setting_change("VisualEffects")
             restored_readback = ctypes.c_int()

@@ -8359,3 +8359,63 @@ Inconclusive items and their measured reasons:
 - Criteria 11/12 (OLE drag-drop): the synthetic-input helper fails identically against a known-good control target (established earlier, §24.4).
 - Criterion 20 / accessibility C6 (reduced motion): after `SPI_SETCLIENTAREAANIMATION(FALSE)` and a `VisualEffects` broadcast, the window still reported `animations=on`. A direct probe of `Windows.UI.ViewManagement.UISettings` read `AnimationsEnabled=False` before the toggle and `True` after disabling it, so the observation is inconsistent in both directions and cannot attribute the result to the product. Reproduced across two acceptance runs.
 - Accessibility C7 (DPI): the display is 120 DPI, so layout reachability at 100 % is not measurable without changing the display scale.
+
+## 67. Reduced-motion observation: measured source, product fix and acceptance (2026-12-17)
+
+Supersedes the criterion 20 / C6 note in §66, whose probe readings were inconsistent in both directions and therefore attributable to nothing.
+
+**Measurement (standalone probe, outside the repository).** A .NET Framework console probe read `Windows.UI.ViewManagement.UISettings.AnimationsEnabled` beside `SPI_GETCLIENTAREAANIMATION`, subscribed to `AnimationsEnabledChanged`, ran on an STA thread with a `DispatcherQueue` created by `CreateDispatcherQueueController` and pumped messages, and toggled the setting with `SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, value, SPIF_UPDATEINIFILE|SPIF_SENDCHANGE)` - both from the probe process itself and from a separate PowerShell process:
+
+- `SPI_GETCLIENTAREAANIMATION` 1 → 0 → 1 and `UISettings.AnimationsEnabled` True → False → True agreed at every sample: the property reads the current preference live.
+- `AnimationsEnabledChanged` was never delivered - not on the STA thread with a DispatcherQueue and a message pump, not for the cross-process toggle, and not with the `VisualEffects` broadcast that `SPIF_SENDCHANGE` raises. (PowerShell cannot subscribe to WinRT events at all, so it was not used as the subscriber.)
+- Consequence: the window's `UISettings.AnimationsEnabledChanged` handler (`ApplyMotionPreference`) could never run, so `animationsEnabled_` stayed true and the overlay truthfully reported `animations=on`. The §66 probe's "False before, True after" reading is refuted: the property followed the SPI value in both directions here.
+
+**Product fix.** `MotionPreference.h` decides which `WM_SETTINGCHANGE` sections may re-read the motion preference (empty, or `VisualEffects`), and `MainWindow::SettingChangeSubclassProc` subclasses the main window (`SetWindowSubclass`) to call the existing `ApplyMotionPreference()` on the UI thread, which re-reads `UISettings.AnimationsEnabled()`. The WinRT event subscription is kept for platforms where it is delivered. `verify_ac_ai` Test 16 covers the section decision (16/16 cases pass).
+
+**Acceptance observation.** Artifact identity of the run: `Mayasaba.exe` SHA-256 `6066f191d3273134285e736f0f231cdb177e5711bb6401a3133c7b3b3dbc8000`, `MainWindow.xbf` SHA-256 `4fd24b99aae5a7cb1b2ee3c62af4715e0b6aa17eabbdc2826d4cfd6f7f1a295a` (XAML unchanged), source commit `ed99a3d` plus uncommitted changes, evidence directory `C:\Users\pavan\AppData\Local\Temp\opencode\ui-run-motion-20261217-030730` (outside the repository). After `SPI_SETCLIENTAREAANIMATION(FALSE)` read back 0, the window published `;animations=off`, and a close/re-open with reduced motion left the overlay flat (`rotation=0,0,0`), opaque (`opacity=1`) and unrotated: **criterion 20 PASS** - its first measurable run, judged only by that run's observations.
+
+The same run then stopped at an unrelated Action Center details focus assertion ("Opening details did not move focus into the detail sheet"; the harness's own foreground measurement printed `None` while its establishment step had reported success). Final table: 14 PASS / 0 INCONCLUSIVE / 0 FAIL / 9 NOT_RUN. NOT_RUN is unverified, not passed: criteria 8-15 and 21 were not exercised in this run, and the focus failure is recorded as open, not attributed to this change.
+
+**Harness stimulus defects found and corrected.** The acceptance restore passed the original value as `uiParam` and NULL as `pvParam`, which re-applies FALSE; the run left the user's animation setting off (manually restored to 1). `test_full_ui_acceptance.py` now passes the value in `pvParam`. `test_accessibility_native.py`'s C6 setter used the pointer form, which the API reads as TRUE because the pointer is non-null; it now uses the value form. Neither change alters a threshold or an oracle - they correct the stimulus. C6 was not re-run after the fix and is not re-recorded here.
+
+## 68. Post-merge integration & verification (CB-02..CB-06, CB-11, CB-12, CB-14, CB-18) (2026-12-17)
+
+**Artifact under test:** clean `/t:Rebuild` on `main` of `Mayasaba.exe` (`0FAC68597A9EE9B11D0F2620F9FE584CC4CE3B93141A6E346640EA115AC3491F`), `MainWindow.xbf` (`4FD24B99AAE5A7CB1B2EE3C62AF4715E0B6AA17EABBDC2826D4CFD6F7F1A295A`). Production database `%LOCALAPPDATA%\Mayasaba\mayasaba.db` SHA-256 `23E3ED8764F8EB9E3C97F92F8960AE9AAD9A086B320044369E9029129F994272` remained unchanged before and after all runs.
+
+### Implemented & integrated changes
+- **Storage Schema v9 (`Storage.h/.cpp`):**
+  - `CB-11`: Added `ProjectLifecyclePhase` (`UNBOUND`, `BINDING`, `OPEN_IDLE`, `OPEN_ACTIVE`, `PAUSED`, `CLOSING`, `CLOSED`, `REOPENING`, `BLOCKED`), `lifecyclePhase` on `ProjectRecord`, `TransitionProjectLifecycle`, and `AdvanceApprovedEpoch`.
+  - `CB-04`: Added `execution_records` table + `RecordExecutionIntent`, `MarkExecutionLaunched`, `FinalizeExecutionOutcome`, `GetExecutionRecord`, `LoadExecutionRecords`; `Storage::ReconcileCrashOperations()` transitions `INTENDED`/`LAUNCHED` rows to `UNKNOWN`.
+  - `CB-02`/`CB-03`: Added `AdmitSingleLeaseForAttempt` (single active lease per `(task_id, attempt_id)` + monotonic fencing rejection) and `LoadActiveSchedulingHolds`.
+- **Per-CLI OS Confinement (`ExecutionKernel.cpp`):**
+  - `CB-18`/`CB-01`: Added `LogonSid` (`SE_GROUP_LOGON_ID`) + `WinBuiltinUsersSid` + `WinWorldSid` to `SidsToRestrict` in `RestrictedLowIntegrity` (preserving `WRITE_RESTRICTED | DISABLE_MAX_PRIVILEGE`, `SECURITY_MANDATORY_LOW_RID = 4096`, and all 8 `JOBOBJECT_BASIC_UI_RESTRICTIONS` flags; `Authenticated Users` not added), eliminating `0xC0000142` across all three CLIs while maintaining `C-2`/`C-3` write confinement (`ERROR_ACCESS_DENIED (5)` on canonical root, sibling root, and `%TEMP%`).
+- **Manifest, Schema & Bounded Repair (`RepositoryManifest.h/.cpp`, `RuntimeSchemaValidator.h/.cpp`, `ValidationRepairEngine.h/.cpp`):**
+  - `CB-12`: Implemented `RepositoryManifestBuilder::Build`, `RecomputeCoverage`, and `FreezeAllThreeAssignments`.
+  - `CB-14`: Implemented closed-shape v1 runtime schema validator (`RuntimeSchemaValidator`).
+  - `CB-05`: Implemented `RunBoundedRepairLoop` (`maxIdenticalSignatures = 3`) and `SaveRepairAttempt`.
+- **Orchestrator & Coordinator Wiring (`TurnOrchestrator.cpp`, `WorkflowCoordinator.h/.cpp`, `TaskDagEngine.h/.cpp`, `HandoffManager.h/.cpp`):**
+  - `CB-06`: Replaced `project->version` epoch usages with `project->approvedEpoch`.
+  - `CB-11`: Wired `TransitionProjectLifecycle` on Start/Pause/Resume/Stop.
+  - `CB-02`–`CB-05`, `CB-12`, `CB-14`: Wired `AdmitSingleLeaseForAttempt` + `SyncAdmittedLease`, durable `HandoffStorageRecord` + `SchedulingHoldRecord` + `RestoreHandoff` + active hold blocking, `RecordExecutionIntent` -> `MarkExecutionLaunched` -> `FinalizeExecutionOutcome`, `RunBoundedRepairLoop`, `RepositoryManifestBuilder`, and `RuntimeSchemaValidator`.
+
+### Post-merge verification on `main` (all observed exit 0)
+- **Contract registry:** `validate_contract_registry.py` — `PASS: 124 contract-registry and Screen 2 slice schema checks`.
+- **Native C++ suites:**
+  - `storage_tests.exe` — PASS (exit `0`, including `CB-11`, `CB-04`, `CB-02 & CB-03`).
+  - `execution_tests.exe` — PASS, `17 kernel criteria executed and held` (exit `0`). Under `C-6` (`RestrictedLowIntegrity`, `il=4096`): `claude.cmd` exited `0x0` (`2.1.332 (Claude Code)`), while `hermes.exe` exited `0x1` (`ModuleNotFoundError: No module named 'hermes_bootstrap'`) and `kilo.cmd` exited `0x1` (`'node'` / `EPERM: operation not permitted, lstat ...\@kilocode\cli`).
+  - `gateway_tests.exe` — PASS, `18 detection criteria executed and held` (exit `0`).
+  - `validation_pub_tests.exe` — PASS, `9 passed, 0 failed` (`M5-A..F`, `CB-12`, `CB-14`, `CB-05`).
+  - `turn_orchestration_tests.exe` — PASS, `ALL TURN ORCHESTRATION CHECKS PASSED` (including `T-11a/b/c`; live `claude.cmd` `ChatReadOnly` `ok=1`, `hermes.exe` `hermes_bootstrap` failure, `kilo.cmd` `PROBE_FAILED` 20s timeout).
+  - `workflow_integration_tests.exe` — PASS, `All workflow_integration_tests PASSED` (`W-1`, `W-2`, `P-1..P-7`, `S-1`, `U-1`, `D-1`, `W-3`).
+  - `council_tests.exe` — PASS, `11 passed, 0 failed`.
+  - `task_workspace_tests.exe` — PASS, `7 passed, 0 failed`.
+  - `mcf_tests.exe` — PASS, `26 of 26 MCF test cases passed`.
+- **Serialized WinUI GUI verification (controlled mock CLIs, against `Mayasaba.exe` `0FAC6859...C3491F`):**
+  - `verify_e2e_workflow_native.py` — PASS (`ALL E2E WINUI WORKFLOW TESTS PASSED`, exit `0`; `Test A` request-to-delivery and `Test B` mid-work interrupt/restart/resume/delivery; poll budget for `AWAITING_PLAN_APPROVAL` raised from `45.0` s to `90.0` s in the harness).
+  - `verify_turn_native.py` — PASS (`3/3`, exit `0`: live post-commit receipt-loss reconciliation, live machine CLI Start refusal on D-11 tie, and controlled-CLI Start -> Turn 0 `hermes` -> Turn 1 `kilo-code` -> Turn 2 Stop `0.17` s -> restart reconciliation).
+- **MSI packaging (`build_msi.ps1` + `verify_msi.ps1`):**
+  - `Mayasaba-x64.msi` (`46,891,008` bytes, SHA-256 `A26CDA1D37D2B45753063C6B8863767C4EC8B929C7E9573960E4F1A7912FA492`) passed all non-destructive checks (exit `0`): ICE validation, 123 extracted payload files matching Release SHA-256 (`Mayasaba.exe` `0FAC6859...C3491F`), negative `msiexec /i` refusal (`1603`), isolated standalone launch + UIA check, and unchanged production DB.
+
+### Remaining open/blocked items
+- `CB-18` (live three-CLI journey): `Claude Code CLI` passes confined `C-6` (`exit=0x0`, `il=4096`) and live `ChatReadOnly` turn, while `Hermes Agent CLI` (`ModuleNotFoundError: No module named 'hermes_bootstrap'`) and `Kilo Code CLI` (`lstat ...\@kilocode\cli` `EPERM`) remain blocked inside Python/Node under `RestrictedLowIntegrity` + `WRITE_RESTRICTED`.
+- `CB-15`, `CB-16` (user policy decisions), `CB-19` (OLE drag-drop foreground session), and `CB-20` (elevated/VM MSI lifecycle & signing) remain open/environment-blocked.

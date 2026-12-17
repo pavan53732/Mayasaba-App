@@ -45,6 +45,8 @@ Note: `ProductName` in `HKLM\...\CurrentVersion` is intentionally NOT checked be
    ```
    Pass `-ExecuteLiveInstall` from an elevated Administrator shell to execute full per-machine `msiexec /i` → `/fa` → `1.0.1.0` upgrade → `/x` uninstall verification.
 
+Both verification scripts retain their raw `msiexec`/WiX logs under `native\Installer\out\verify-msi-<timestamp>-*` and `out\lifecycle-<timestamp>-*` before deleting their staging tree (override the parent directory with `-LogDir <path>`), so a printed PASS can be re-checked afterwards. The packaged payload excludes `*.pdb`, `*.lib`, `*.exp` and `*.map`. `verify_msi.ps1` prints its all-pass line only when every check actually ran: if `wix.exe` is absent (ICE validation `NOT_RUN`) or the UI Automation probe is `INCONCLUSIVE`, it reports those states explicitly and exits non-zero.
+
 ## ICE Validation Note
 
 - `wix msi validate` exits `0` with `0` ICE errors. Two `WIX1076` `ICE03` warnings (`Table: File, Column: Language`) appear for `Microsoft.ui.xaml.dll` and `Microsoft.UI.Xaml.Phone.dll` because those signed Microsoft Windows App SDK binaries embed 86 LCIDs (430 characters) in `VarFileInfo\Translation`. Those signed DLLs are intentionally left unmodified and `ICE03` is not globally suppressed.
@@ -54,3 +56,8 @@ Note: `ProductName` in `HKLM\...\CurrentVersion` is intentionally NOT checked be
 - Non-destructive verification (`verify_msi.ps1` and `verify_msi_lifecycle.ps1`) tests ICE rules, MSI tables, SHA-256 sidecar binding, Authenticode / `WinVerifyTrust` rejection of unsigned MSIs (`0x800B0100`, `NotSigned`) alongside a Microsoft-signed control DLL (`0x00000000`, `Valid`), in-memory `OpenPackage` condition logic across 11 negative matrix vectors and `1.0.0.0 ↔ 1.0.1.0` upgrade/downgrade vectors, real `msiexec /i` pre-install rejections, clean `msiexec /a` layout extraction, and standalone `Mayasaba.exe` launch in an isolated temp store.
 - Live interactive UAC/elevation install, repair, major upgrade, and uninstall in `ProgramFiles64Folder` require an elevated Administrator shell (`-ExecuteLiveInstall`), and real negative installs on unsupported OS/SKU/architecture targets require separate physical/VM hosts (Win10, Win11 24H2/26H2, Server, S-mode, ARM64).
 - Authenticode signing (`signtool.exe`) of `Mayasaba.exe` and `Mayasaba-x64.msi` requires a trusted CA code-signing certificate provisioned outside this developer environment.
+
+## Open Verification Items
+
+- `MajorUpgrade` scheduling is unresolved: the package currently uses `Schedule="afterInstallInitialize"` (`Package.wxs`), not `beforeInstall`. Which schedule is correct needs full lifecycle testing (install → repair → upgrade → downgrade rejection → uninstall) on a disposable VM. It is deliberately unchanged here.
+- The Start Menu shortcut component (`MayasabaStartMenuShortcut`) uses an `HKCU\Software\Mayasaba` keypath inside a per-machine package. That satisfies ICE38/ICE43/ICE57, but keys the component's installed state to one user hive (see `INSTALLER-TEST-PLAN.md` O3). Multi-user repair and uninstall of the all-users shortcut need an explicit lifecycle test before the keypath is considered settled.

@@ -26,6 +26,16 @@ namespace
 {
     int g_failures = 0;
     int g_checks = 0;
+    // Security cases that could not run in this session. A skipped case is
+    // neither a pass nor a failure: the summary reports it and the exit code is
+    // distinct from a clean pass so it cannot be mistaken for coverage.
+    std::vector<std::string> g_skipped;
+
+    void Skip(std::string const& id, std::string const& why)
+    {
+        g_skipped.push_back(id);
+        std::cout << "  skip [" << id << "]: " << why << "\n";
+    }
 
     void Check(bool condition, std::string const& what)
     {
@@ -143,7 +153,8 @@ int main()
         }
         else
         {
-            std::cout << "  skip: no short-name alias is available for this volume\n";
+            Skip("short-name-alias-identity",
+                 "no 8.3 short-name alias is available for this volume; alias identity is unverified");
         }
     }
 
@@ -167,7 +178,8 @@ int main()
         }
         else
         {
-            std::cout << "  skip: junction creation is not available in this session\n";
+            Skip("junction-reparse-refusals",
+                 "junction creation is not available in this session; reparse-point refusals are unverified");
         }
     }
 
@@ -219,7 +231,21 @@ int main()
         Check(removedAfter && !ec, "the directory can be removed after the observation is released");
     }
 
-    std::cout << "\n" << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_checks
-              << " root-isolation checks executed, " << g_failures << " failed\n";
-    return g_failures == 0 ? 0 : 1;
+    if (g_skipped.empty())
+    {
+        std::cout << "\n" << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_checks
+                  << " root-isolation checks executed, " << g_failures << " failed\n";
+    }
+    else
+    {
+        std::cout << "\n" << (g_failures == 0 ? "PASS WITH SKIPS (INCOMPLETE)" : "FAIL") << ": "
+                  << g_checks << " root-isolation checks executed, " << g_failures << " failed, "
+                  << g_skipped.size() << " security case(s) did not run:";
+        for (auto const& id : g_skipped) std::cout << " " << id;
+        std::cout << "\n";
+    }
+    if (g_failures != 0) return 1;
+    // 0 = every security case ran; 2 = the suite passed but claimed coverage is
+    // incomplete, which must not read as a clean pass to a caller.
+    return g_skipped.empty() ? 0 : 2;
 }

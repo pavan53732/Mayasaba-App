@@ -9563,14 +9563,14 @@ fs::remove(bigManaged);
 
         // 118. Schema v8 migration from empty & v6 stores (PRAGMA user_version=8)
         {
-            CASES_BEGIN("118. Schema v8 migration from empty & v6 stores");
-            EXPECT(mayasaba::Storage::SchemaVersion() == 8);
+            CASES_BEGIN("118. Schema v9 migration from empty & v6 stores");
+            EXPECT(mayasaba::Storage::SchemaVersion() == 9);
 
-            // Empty store initializes directly to user_version=8 with every expected table
+            // Empty store initializes directly to user_version=9 with every expected table
             auto freshDb = folder / "case118_fresh_v8.db";
             {
                 mayasaba::Storage store(freshDb);
-                EXPECT(store.SchemaVersion() == 8);
+                EXPECT(store.SchemaVersion() == 9);
             }
             {
                 sqlite3* raw = nullptr;
@@ -9578,7 +9578,7 @@ fs::remove(bigManaged);
                 sqlite3_stmt* st = nullptr;
                 EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
                 EXPECT(sqlite3_step(st) == SQLITE_ROW);
-                EXPECT(sqlite3_column_int(st, 0) == 8);
+                EXPECT(sqlite3_column_int(st, 0) == 9);
                 sqlite3_finalize(st);
 
                 for (char const* tbl : {
@@ -9588,7 +9588,7 @@ fs::remove(bigManaged);
                     "plan_graph_revisions", "task_contract_drafts", "synchronization_barriers", "cli_plan_applications",
                     "fencing_watermarks", "scheduling_holds", "handoffs", "workflow_runs", "task_workspaces",
                     "evidence_manifests", "validation_verdicts", "repair_attempts", "publication_journals", "delivery_summaries",
-                    "research_assignments"
+                    "research_assignments", "execution_records"
                 })
                 {
                     std::string sql = std::string("SELECT name FROM sqlite_master WHERE type='table' AND name='") + tbl + "';";
@@ -9658,7 +9658,7 @@ fs::remove(bigManaged);
                 sqlite3_stmt* st = nullptr;
                 EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
                 EXPECT(sqlite3_step(st) == SQLITE_ROW);
-                EXPECT(sqlite3_column_int(st, 0) == 8);
+                EXPECT(sqlite3_column_int(st, 0) == 9);
                 sqlite3_finalize(st);
                 sqlite3_close(raw);
             }
@@ -11887,8 +11887,8 @@ fs::remove(bigManaged);
                 }
                 {
                     mayasaba::Storage migrated(v7Db);
-                    EXPECT(mayasaba::Storage::SchemaVersion() == 8);
-                    EXPECT(migrated.SchemaVersion() == 8);
+                    EXPECT(mayasaba::Storage::SchemaVersion() == 9);
+                    EXPECT(migrated.SchemaVersion() == 9);
                     auto const p = migrated.Project("proj-v7");
                     EXPECT(p.has_value());
                     EXPECT(p->draft == "preserved v7 draft");
@@ -11905,7 +11905,7 @@ fs::remove(bigManaged);
                     sqlite3_stmt* st = nullptr;
                     EXPECT(sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
                     EXPECT(sqlite3_step(st) == SQLITE_ROW);
-                    EXPECT(sqlite3_column_int(st, 0) == 8);
+                    EXPECT(sqlite3_column_int(st, 0) == 9);
                     sqlite3_finalize(st);
                     sqlite3_stmt* qt = nullptr;
                     EXPECT(sqlite3_prepare_v2(raw,
@@ -11920,16 +11920,16 @@ fs::remove(bigManaged);
 
             // A store newer than this application is still refused.
             {
-                auto const v9Db = folder / "case137_v9_refused.db";
-                { mayasaba::Storage seed(v9Db); }
+                auto const v10Db = folder / "case137_v10_refused.db";
+                { mayasaba::Storage seed(v10Db); }
                 {
                     sqlite3* raw = nullptr;
-                    EXPECT(sqlite3_open16(v9Db.wstring().c_str(), &raw) == SQLITE_OK);
-                    EXPECT(sqlite3_exec(raw, "PRAGMA user_version=9;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                    EXPECT(sqlite3_open16(v10Db.wstring().c_str(), &raw) == SQLITE_OK);
+                    EXPECT(sqlite3_exec(raw, "PRAGMA user_version=10;", nullptr, nullptr, nullptr) == SQLITE_OK);
                     sqlite3_close(raw);
                 }
                 bool refused = false;
-                try { mayasaba::Storage newer(v9Db); }
+                try { mayasaba::Storage newer(v10Db); }
                 catch (std::exception const&) { refused = true; }
                 EXPECT(refused);
             }
@@ -12409,6 +12409,227 @@ fs::remove(bigManaged);
             // The original window is what governs eligibility.
             store.BackdateOperationalLogCompletionForTesting("log-clock", 31);
             EXPECT(store.EvaluateCleanup("EXPLICIT").candidates == 1);
+            CASES_END();
+        }
+
+        // CB-11: Project lifecycle phase machine #1 & authorized epoch increment
+        {
+            CASES_BEGIN("CB-11. Project lifecycle phase transitions and authorized epoch commit");
+            auto dbPath = folder / "cb11_lifecycle.db";
+            {
+                mayasaba::Storage store(dbPath);
+                store.BindProject("proj-cb11", "CB11 Project", "C:/Projects/CB11");
+                auto p = store.Project("proj-cb11");
+                EXPECT(p.has_value());
+                EXPECT(p->lifecyclePhase == mayasaba::ProjectLifecyclePhase::OPEN_IDLE);
+                EXPECT(p->approvedEpoch == 0);
+
+                // Valid transitions: OPEN_IDLE -> OPEN_ACTIVE -> PAUSED -> OPEN_IDLE
+                std::string err;
+                EXPECT(store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::OPEN_ACTIVE, "Start authorized.", &err));
+                p = store.Project("proj-cb11");
+                EXPECT(p->lifecyclePhase == mayasaba::ProjectLifecyclePhase::OPEN_ACTIVE);
+
+                // Invalid direct jump OPEN_ACTIVE -> CLOSED must be refused
+                EXPECT(!store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::CLOSED, "Cannot close active directly.", &err));
+                EXPECT(!err.empty());
+                p = store.Project("proj-cb11");
+                EXPECT(p->lifecyclePhase == mayasaba::ProjectLifecyclePhase::OPEN_ACTIVE);
+
+                // Stale expectedVersion must be refused
+                EXPECT(!store.TransitionProjectLifecycle("proj-cb11", p->version - 1, mayasaba::ProjectLifecyclePhase::PAUSED, "Stale version.", &err));
+
+                // Authorized epoch increment only with valid authorizationId and expectedVersion
+                EXPECT(!store.AdvanceApprovedEpoch("proj-cb11", p->version, "", "Missing auth", &err).has_value());
+                EXPECT(!store.AdvanceApprovedEpoch("proj-cb11", p->version - 1, "auth-1", "Stale version", &err).has_value());
+                auto epoch1 = store.AdvanceApprovedEpoch("proj-cb11", p->version, "auth-1", "Initial plan approval", &err);
+                EXPECT(epoch1.has_value() && *epoch1 == 1);
+                p = store.Project("proj-cb11");
+                EXPECT(p->approvedEpoch == 1);
+
+                // Close via CLOSING -> CLOSED
+                EXPECT(store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::CLOSING, "Closing project.", &err));
+                p = store.Project("proj-cb11");
+                EXPECT(store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::CLOSED, "Closed project.", &err));
+                p = store.Project("proj-cb11");
+                EXPECT(p->lifecyclePhase == mayasaba::ProjectLifecyclePhase::CLOSED);
+                EXPECT(p->closed);
+
+                // Cannot advance epoch or jump directly CLOSED -> OPEN_IDLE without REOPENING
+                EXPECT(!store.AdvanceApprovedEpoch("proj-cb11", p->version, "auth-2", "Closed project", &err).has_value());
+                EXPECT(!store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::OPEN_IDLE, "Must reopen first.", &err));
+                EXPECT(store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::REOPENING, "Reopen requested.", &err));
+                p = store.Project("proj-cb11");
+                EXPECT(store.TransitionProjectLifecycle("proj-cb11", p->version, mayasaba::ProjectLifecyclePhase::OPEN_IDLE, "Reopened.", &err));
+            }
+            // Persists across Storage reopen
+            {
+                mayasaba::Storage reopened(dbPath);
+                auto p = reopened.Project("proj-cb11");
+                EXPECT(p.has_value());
+                EXPECT(p->lifecyclePhase == mayasaba::ProjectLifecyclePhase::OPEN_IDLE);
+                EXPECT(p->approvedEpoch == 1);
+                EXPECT(!p->closed);
+            }
+            CASES_END();
+        }
+
+        // CB-04: Durable execution intent & outcome records + crash reconciliation
+        {
+            CASES_BEGIN("CB-04. Execution intent/outcome durability and crash reconciliation to UNKNOWN");
+            auto dbPath = folder / "cb04_execution.db";
+            {
+                mayasaba::Storage store(dbPath);
+                store.BindProject("proj-cb04", "CB04 Project", "C:/Projects/CB04");
+
+                mayasaba::ExecutionStorageRecord okRec;
+                okRec.executionId = "exec-ok-1";
+                okRec.projectId = "proj-cb04";
+                okRec.taskId = "task-1";
+                okRec.attemptId = "att-1";
+                okRec.leaseId = "lease-1";
+                okRec.fencingVersion = 1;
+                okRec.cliKey = "hermes";
+                okRec.operationProfile = "IMPLEMENT";
+                okRec.confinementMode = "AppContainer";
+                okRec.intentDigest = "sha256:abc";
+                store.RecordExecutionIntent(okRec);
+                store.MarkExecutionLaunched("exec-ok-1", 4242, 0x1000, true, true);
+                store.FinalizeExecutionOutcome("exec-ok-1", "EXITED", 0, "Clean exit.");
+
+                mayasaba::ExecutionStorageRecord crashedLaunched;
+                crashedLaunched.executionId = "exec-crash-launched";
+                crashedLaunched.projectId = "proj-cb04";
+                crashedLaunched.taskId = "task-2";
+                crashedLaunched.attemptId = "att-2";
+                crashedLaunched.leaseId = "lease-2";
+                crashedLaunched.fencingVersion = 2;
+                crashedLaunched.cliKey = "kilo";
+                crashedLaunched.operationProfile = "VERIFY";
+                crashedLaunched.confinementMode = "RestrictedLowIntegrity";
+                crashedLaunched.intentDigest = "sha256:def";
+                store.RecordExecutionIntent(crashedLaunched);
+                store.MarkExecutionLaunched("exec-crash-launched", 9999, 0x1000, true, false);
+
+                mayasaba::ExecutionStorageRecord crashedIntended;
+                crashedIntended.executionId = "exec-crash-intended";
+                crashedIntended.projectId = "proj-cb04";
+                crashedIntended.taskId = "task-3";
+                crashedIntended.attemptId = "att-3";
+                crashedIntended.leaseId = "lease-3";
+                crashedIntended.fencingVersion = 3;
+                crashedIntended.cliKey = "claude";
+                crashedIntended.operationProfile = "RESEARCH";
+                crashedIntended.confinementMode = "AppContainer";
+                crashedIntended.intentDigest = "sha256:ghi";
+                store.RecordExecutionIntent(crashedIntended);
+            }
+            {
+                // Reopening invokes ReconcileCrashOperations()
+                mayasaba::Storage reopened(dbPath);
+                auto ok = reopened.GetExecutionRecord("exec-ok-1");
+                EXPECT(ok.has_value());
+                EXPECT(ok->state == "EXITED");
+                EXPECT(ok->processId == 4242);
+                EXPECT(ok->isAppContainer);
+
+                auto c1 = reopened.GetExecutionRecord("exec-crash-launched");
+                EXPECT(c1.has_value());
+                EXPECT(c1->state == "UNKNOWN");
+                EXPECT(c1->diagnosticEn == "Process exited or crashed before execution outcome was finalized.");
+                EXPECT(!c1->completedAtUtc.empty());
+
+                auto c2 = reopened.GetExecutionRecord("exec-crash-intended");
+                EXPECT(c2.has_value());
+                EXPECT(c2->state == "UNKNOWN");
+                EXPECT(c2->diagnosticEn == "Process exited or crashed before execution outcome was finalized.");
+
+                auto all = reopened.LoadExecutionRecords("proj-cb04");
+                EXPECT(all.size() == 3);
+            }
+            CASES_END();
+        }
+
+        // CB-02 & CB-03: Single authoritative lease per attempt, fencing rejection, and Handoff #9 / holds
+        {
+            CASES_BEGIN("CB-02 & CB-03. Single lease per attempt, fencing rejection, and handoff/hold durability");
+            auto dbPath = folder / "cb02_cb03.db";
+            {
+                mayasaba::Storage store(dbPath);
+                store.BindProject("proj-cb02", "CB02 Project", "C:/Projects/CB02");
+
+                mayasaba::TaskRecord task;
+                task.taskId = "task-lease-1";
+                task.projectId = "proj-cb02";
+                task.state = "READY";
+                task.minimumValidFencingVersion = 2;
+                store.UpsertTask(task);
+
+                mayasaba::FencingWatermarkRecord wm;
+                wm.scopeKey = mayasaba::Storage::TaskFencingScopeKey("proj-cb02", "task-lease-1");
+                wm.projectId = "proj-cb02";
+                wm.taskId = "task-lease-1";
+                wm.minValidFencingVersion = 3;
+                wm.nextFencingVersion = 3;
+                store.UpsertFencingWatermark(wm);
+
+                // Stale fencingVersion (2 < 3) must be rejected
+                mayasaba::LeaseRecord staleLease;
+                staleLease.leaseId = "lease-stale";
+                staleLease.projectId = "proj-cb02";
+                staleLease.taskId = "task-lease-1";
+                staleLease.attemptId = "attempt-1";
+                staleLease.cliKey = "hermes";
+                staleLease.state = "ACTIVE";
+                staleLease.fencingVersion = 2;
+                std::string err;
+                EXPECT(!store.AdmitSingleLeaseForAttempt(staleLease, &err));
+                EXPECT(!err.empty());
+
+                // Valid fencingVersion (3 >= 3) admitted
+                mayasaba::LeaseRecord activeLease = staleLease;
+                activeLease.leaseId = "lease-active-1";
+                activeLease.fencingVersion = 3;
+                EXPECT(store.AdmitSingleLeaseForAttempt(activeLease, &err));
+
+                // Duplicate active lease for same (task_id, attempt_id) must be rejected
+                mayasaba::LeaseRecord dupLease = activeLease;
+                dupLease.leaseId = "lease-dup-1";
+                dupLease.fencingVersion = 4;
+                EXPECT(!store.AdmitSingleLeaseForAttempt(dupLease, &err));
+                EXPECT(!err.empty());
+
+                // Handoff #9 and SchedulingHold durability
+                mayasaba::HandoffStorageRecord handoff;
+                handoff.handoffId = "handoff-cb03-1";
+                handoff.idempotencyKey = "idem-cb03-1";
+                handoff.requestDigest = "digest-1";
+                handoff.projectId = "proj-cb02";
+                handoff.cliKey = "hermes";
+                handoff.sourceSessionId = "sess-old";
+                handoff.state = "AWAITING_SUCCESSOR";
+                handoff.holdActive = true;
+                handoff.sourceLeasesFenced = true;
+                handoff.sourceFenceFloor = 3;
+                store.UpsertHandoff(handoff);
+
+                auto holds = store.LoadActiveSchedulingHolds("proj-cb02");
+                EXPECT(holds.size() == 1);
+                EXPECT(holds[0].holdId == "handoff:handoff-cb03-1");
+            }
+            {
+                // Reopen triggers ReconcileCrashOperations()
+                mayasaba::Storage reopened(dbPath);
+                auto handoffs = reopened.LoadHandoffs("proj-cb02");
+                EXPECT(handoffs.size() == 1);
+                EXPECT(handoffs[0].state == "AWAITING_SUCCESSOR");
+                EXPECT(handoffs[0].holdActive);
+
+                auto holds = reopened.LoadActiveSchedulingHolds("proj-cb02");
+                EXPECT(holds.size() == 1);
+                EXPECT(reopened.ReleaseSchedulingHold(holds[0].holdId, "Completed recovery."));
+                EXPECT(reopened.LoadActiveSchedulingHolds("proj-cb02").empty());
+            }
             CASES_END();
         }
         }

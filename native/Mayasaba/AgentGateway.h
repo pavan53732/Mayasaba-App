@@ -311,7 +311,8 @@ namespace mayasaba::gateway
     // compared against the current file by stable identity *and* digest; a
     // mismatch means the binary was replaced or retargeted, which per D-11 moves
     // readiness to CHECKING and demands a fresh probe rather than a silent
-    // switch to another installation.
+    // switch to another installation. A pin with no recorded digest is treated
+    // the same way: an unverifiable pin is not a verified one.
     struct SelectionInput
     {
         Cli cli;
@@ -320,6 +321,10 @@ namespace mayasaba::gateway
         bool probeRan{ false };
         ProbeResult probe;
         std::wstring diagnostic;
+        // PATH directories discovery could not examine. An empty candidate set
+        // drawn over an unreadable directory is not evidence of absence, so
+        // `Select` must not project MISSING while this is non-empty.
+        std::vector<std::wstring> unreadableDirectories;
     };
 
     Detection Select(SelectionInput const&);

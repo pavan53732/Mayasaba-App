@@ -16,12 +16,15 @@
 #include "DeliveryContract.h"
 #include "HandoffManager.h"
 #include "NativeIds.h"
+#include "RepositoryManifest.h"
+#include "RuntimeSchemaValidator.h"
 #include "Sha256Hex.h"
 #include "TaskDagEngine.h"
 #include "TaskDependencyProjection.h"
 #include "TurnOrchestrator.h"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
@@ -191,6 +194,45 @@ namespace
         if (!condition) throw std::runtime_error(message);
     }
 
+    // Restores an environment variable on scope exit so a failing run cannot
+    // leak test configuration into later groups in the same process.
+    struct ScopedEnvVar
+    {
+        char const* name;
+        ScopedEnvVar(char const* n, std::string const& value) : name(n)
+        {
+            SetEnvironmentVariableA(name, value.c_str());
+        }
+        ~ScopedEnvVar() { SetEnvironmentVariableA(name, nullptr); }
+    };
+
+    // The workflow launches CLIs with a restricted Low-IL token, which cannot
+    // write up to an ordinary Medium-IL file. Lower the log file's mandatory
+    // label (same prerequisite turn_orchestration_tests applies to its trace).
+    void AllowLowIntegrityWrite(fs::path const& file)
+    {
+        HANDLE const handle = CreateFileW(file.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Require(handle != INVALID_HANDLE_VALUE, "create prompt log file");
+        CloseHandle(handle);
+
+        SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+        PSID lowSid = nullptr;
+        Require(AllocateAndInitializeSid(&mlAuth, 1, SECURITY_MANDATORY_LOW_RID,
+            0, 0, 0, 0, 0, 0, 0, &lowSid) != FALSE, "allocate Low-IL SID");
+        DWORD const aclBytes = static_cast<DWORD>(sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) -
+            sizeof(DWORD) + GetLengthSid(lowSid));
+        std::vector<BYTE> saclBuf(aclBytes, 0);
+        PACL sacl = reinterpret_cast<PACL>(saclBuf.data());
+        Require(InitializeAcl(sacl, aclBytes, ACL_REVISION) != FALSE, "init prompt log SACL");
+        Require(AddMandatoryAce(sacl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, lowSid) != FALSE,
+            "add Low-IL ACE to prompt log");
+        DWORD const rc = SetNamedSecurityInfoW(const_cast<LPWSTR>(file.c_str()), SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
+        FreeSid(lowSid);
+        Require(rc == ERROR_SUCCESS, "apply Low-IL label to prompt log");
+    }
+
     // Deterministic canonical UUIDv4-shaped identity (version and variant
     // nibbles set), so contract validators are exercised rather than bypassed.
     std::string Uuid(char const* seed)
@@ -272,6 +314,9 @@ namespace
         Storage storage(env.dbPath);
         auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
         auto const project = CreateAndBindProject(storage, env.projectDir, "Workflow W1 Project");
+        fs::path const cliLogPath = env.root / "mock-cli.log";
+        AllowLowIntegrityWrite(cliLogPath);
+        ScopedEnvVar const cliLogEnv("MAYASABA_MOCK_CLI_LOG", cliLogPath.string());
 
         TurnOrchestrator orch(storage);
         orch.ReconcileOnLaunch();
@@ -294,6 +339,40 @@ namespace
         {
             throw std::runtime_error("StartWorkflowFromContribution failed: phase=" + planOut.phase +
                 " err=" + planOut.errorEn + " msg=" + planOut.messageEn);
+        }
+
+        // Rebuttal prompts are observable through mock_cli's invocation log.
+        // Each author must receive BOTH critiques directed at them, with the
+        // critique's own summary, failure condition and falsifiable check; the
+        // defect showed only the first critique and none of its text.
+        {
+            std::ifstream log(cliLogPath, std::ios::binary);
+            Require(log.good(), "mock CLI prompt log was not written: " + cliLogPath.string());
+            std::ostringstream logBuf;
+            logBuf << log.rdbuf();
+            std::string const logText = logBuf.str();
+            std::string const marker = "[MAYASABA_STAGE:COUNCIL_REBUTTAL]";
+            auto countIn = [](std::string const& text, std::string const& needle) {
+                int n = 0;
+                for (std::size_t at = 0; (at = text.find(needle, at)) != std::string::npos; at += needle.size()) ++n;
+                return n;
+            };
+            int rebuttalPrompts = 0;
+            for (std::size_t pos = 0; (pos = logText.find(marker, pos)) != std::string::npos; pos += marker.size())
+            {
+                std::size_t const lineEnd = logText.find('\n', pos);
+                std::string const segment = logText.substr(pos, lineEnd == std::string::npos ? std::string::npos : lineEnd - pos);
+                Require(countIn(segment, "DirectedCritiques: 2") == 1,
+                    "rebuttal prompt did not state both directed critiques");
+                Require(countIn(segment, "SummaryEn: ") == 2,
+                    "rebuttal prompt did not include both critique summaries");
+                Require(countIn(segment, "FailureConditionEn: ") == 2,
+                    "rebuttal prompt did not include both failure conditions");
+                Require(countIn(segment, "FalsifiableCheckEn: ") == 2,
+                    "rebuttal prompt did not include both falsifiable checks");
+                ++rebuttalPrompts;
+            }
+            Require(rebuttalPrompts == 3, "expected exactly one rebuttal prompt per author");
         }
 
         // Workflow Steps 5-6 -> Task Execution -> Validation -> Atomic Publication -> Delivery
@@ -1452,6 +1531,335 @@ namespace
         auto const ordinary = SaveUserContribution(storage, projectId, "An ordinary message.");
         Require(!ordinary.isControlOnly, "an ordinary contribution is not marked control-only");
     }
+
+    // ----------------------------------------------------------------------
+    // W-3: Wave 2 Application Wiring (CB-02, CB-03, CB-04, CB-05, CB-06,
+    //      CB-11, CB-12, CB-14).
+    // ----------------------------------------------------------------------
+    void TestW3_Wave2ContractWiring()
+    {
+        std::cout << "[W-3] Verifying Wave 2 application wiring (CB-02..CB-06, CB-11, CB-12, CB-14)...\n";
+        TempEnv env("w3");
+
+        // Write a sample file in projectDir for RepositoryManifest (CB-12).
+        {
+            std::ofstream ofs(env.projectDir / "notes.md", std::ios::binary);
+            ofs << "# Sample Project Notes\nAll content is English-only.\n";
+        }
+
+        std::string projectId;
+        std::string handoffId;
+        std::string execIntentId;
+        std::string taskId = NewUuid();
+        std::string attemptId = NewUuid();
+
+        {
+            Storage storage(env.dbPath);
+            projectId = storage.BindProject(NewUuid(), "Wave 2 Project", WideToUtf8(env.projectDir.wstring()));
+            storage.SetProjectApprovedEpoch(projectId, 2);
+            auto const detections = PinAndDetectMockClis(storage, env.mockCliExe);
+
+            // CB-06 & CB-11: TurnOrchestrator uses approvedEpoch (not version) and
+            // transitions ProjectLifecyclePhase cleanly on Start/Pause/Resume/Stop.
+            int const versionBeforeStart = storage.Project(projectId)->version;
+            TurnOrchestrator orch(storage);
+            auto const startRes = orch.ExplicitStart(projectId, detections);
+            Require(startRes.ok, "ExplicitStart must succeed");
+            auto projAfterStart = storage.Project(projectId);
+            Require(projAfterStart && projAfterStart->lifecyclePhase == ProjectLifecyclePhase::OPEN_ACTIVE,
+                "ExplicitStart transitions lifecycle to OPEN_ACTIVE");
+            Require(projAfterStart->version > versionBeforeStart,
+                "Project version incremented on lifecycle transition while approvedEpoch remained 2");
+            for (auto const& s : startRes.sessions)
+            {
+                Require(s.approvedEpoch == 2, "AgentSessionRecord must use approvedEpoch (2), not project.version");
+            }
+            auto const contrib = SaveUserContribution(storage, projectId, "Check Wave 2 epoch consistency.");
+            auto const turn = orch.EnsureTurnAllocated(projectId, contrib);
+            Require(turn.approvedEpoch == 2, "ChatTurnRecord must use approvedEpoch (2)");
+
+            auto const pauseRes = orch.ExplicitPause(projectId);
+            Require(pauseRes.ok, "ExplicitPause must succeed");
+            Require(storage.Project(projectId)->lifecyclePhase == ProjectLifecyclePhase::PAUSED,
+                "ExplicitPause transitions lifecycle to PAUSED");
+
+            auto const resumeRes = orch.ExplicitResume(projectId, detections);
+            Require(resumeRes.ok, "ExplicitResume must succeed");
+            Require(storage.Project(projectId)->lifecyclePhase == ProjectLifecyclePhase::OPEN_ACTIVE,
+                "ExplicitResume transitions lifecycle to OPEN_ACTIVE");
+
+            // CB-02: Single lease admission path via Storage::AdmitSingleLeaseForAttempt.
+            TaskRecord tRow;
+            tRow.taskId = taskId;
+            tRow.projectId = projectId;
+            tRow.workRequestId = NewUuid();
+            tRow.approvedEpoch = 2;
+            tRow.graphRevision = 1;
+            tRow.snapshotDigest = Sha256Hex("snap").value_or(std::string(64, 'b'));
+            tRow.assignedCli = "hermes";
+            tRow.state = "READY";
+            tRow.minimumValidFencingVersion = 1;
+            tRow.createdAtUtc = decisions::UtcTimestampNow();
+            tRow.updatedAtUtc = tRow.createdAtUtc;
+            storage.UpsertTask(tRow);
+
+            std::string const scopeKey = Storage::TaskFencingScopeKey(projectId, taskId);
+            std::uint64_t const fence1 = storage.AllocateFencingVersion(scopeKey, projectId, taskId);
+            LeaseRecord l1;
+            l1.leaseId = NewUuid();
+            l1.projectId = projectId;
+            l1.taskId = taskId;
+            l1.attemptId = attemptId;
+            l1.cliKey = "hermes";
+            l1.sessionId = startRes.sessions[0].sessionId;
+            l1.approvedEpoch = 2;
+            l1.fencingVersion = fence1;
+            l1.state = "ACTIVE";
+            l1.createdAtUtc = decisions::UtcTimestampNow();
+            l1.updatedAtUtc = l1.createdAtUtc;
+            std::string leaseErr;
+            Require(storage.AdmitSingleLeaseForAttempt(l1, &leaseErr), "First lease admission must succeed");
+
+            LeaseRecord lDup = l1;
+            lDup.leaseId = NewUuid();
+            lDup.fencingVersion = fence1 + 1;
+            Require(!storage.AdmitSingleLeaseForAttempt(lDup, &leaseErr),
+                "Second active lease for same (task_id, attempt_id) must be rejected");
+
+            LeaseRecord lStale = l1;
+            lStale.leaseId = NewUuid();
+            lStale.attemptId = NewUuid();
+            lStale.fencingVersion = 0; // stale
+            Require(!storage.AdmitSingleLeaseForAttempt(lStale, &leaseErr),
+                "Stale fencingVersion lease must be rejected");
+
+            // CB-04: Durable execution intent + launched telemetry, left LAUNCHED to test crash recovery.
+            execIntentId = NewUuid();
+            ExecutionStorageRecord ex;
+            ex.executionId = execIntentId;
+            ex.projectId = projectId;
+            ex.taskId = taskId;
+            ex.attemptId = attemptId;
+            ex.leaseId = l1.leaseId;
+            ex.fencingVersion = fence1;
+            ex.cliKey = "hermes";
+            ex.operationProfile = "WorkspaceWrite";
+            ex.confinementMode = "RestrictedLowIntegrity";
+            ex.intentDigest = Sha256Hex("intent-" + execIntentId).value_or(std::string(64, 'a'));
+            ex.state = "INTENDED";
+            ex.startedAtUtc = decisions::UtcTimestampNow();
+            storage.RecordExecutionIntent(ex);
+            storage.MarkExecutionLaunched(execIntentId, 4242, 0x1000, true, false);
+
+            // CB-03: Begin Handoff #9 through WorkflowCoordinator and verify durability.
+            WorkflowCoordinator coord(storage, orch);
+            handoff::BeginHandoffCommand hCmd;
+            hCmd.idempotencyKey = "w3-handoff-idem-" + NewUuid();
+            hCmd.projectId = projectId;
+            hCmd.cliId = policy::CliId::KiloCode;
+            hCmd.sourceSessionId = startRes.sessions[1].sessionId;
+            hCmd.approvedEpoch = 2;
+            hCmd.graphRevision = 1;
+            hCmd.snapshotDigest = Sha256Hex("snap").value_or(std::string(64, 'b'));
+            hCmd.affectedOperationIds = { taskId };
+            hCmd.projectOpen = true;
+            hCmd.startPermissionActive = true;
+            hCmd.nowActiveMs = 1000;
+            hCmd.timeoutMs = 600000;
+            auto const hBegun = coord.BeginSessionHandoff(hCmd);
+            Require(hBegun.resultKind == handoff::ResultKind::Committed && hBegun.record.has_value(),
+                "WorkflowCoordinator::BeginSessionHandoff must commit");
+            handoffId = hBegun.record->handoffId;
+            Require(coord.HasActiveHandoffHold(projectId, policy::CliId::KiloCode),
+                "Active scheduling hold must be set");
+            Require(!storage.LoadActiveSchedulingHolds(projectId).empty(),
+                "Scheduling hold must be durable in SQLite");
+
+            auto const stopRes = orch.ExplicitStop(projectId);
+            Require(stopRes.ok, "ExplicitStop must succeed");
+            Require(storage.Project(projectId)->lifecyclePhase == ProjectLifecyclePhase::OPEN_IDLE,
+                "ExplicitStop transitions lifecycle to OPEN_IDLE");
+        }
+
+        // Reopen Storage + WorkflowCoordinator to verify CB-03 and CB-04 restart reconciliation.
+        {
+            Storage storage2(env.dbPath);
+            TurnOrchestrator orch2(storage2);
+            WorkflowCoordinator coord2(storage2, orch2);
+            std::size_t const recCount = coord2.ReconcileOnLaunch();
+            Require(recCount >= 1, "ReconcileOnLaunch must reconcile interrupted state");
+
+            // CB-04: Interrupted execution reconciled to UNKNOWN with preserved telemetry.
+            auto const exAfter = storage2.GetExecutionRecord(execIntentId);
+            Require(exAfter.has_value() && exAfter->state == "UNKNOWN",
+                "Interrupted LAUNCHED execution must reconcile to UNKNOWN");
+            Require(exAfter->processId == 4242 && exAfter->isRestrictedToken && exAfter->effectiveIntegrityRid == 0x1000,
+                "Execution telemetry must be preserved across restart");
+
+            // CB-03: Handoff #9 and its scheduling hold restored across restart, then completed.
+            auto const hRestored = coord2.GetSessionHandoff(handoffId);
+            Require(hRestored.has_value() && hRestored->state == handoff::HandoffState::FencingSource,
+                "Nonterminal handoff must be restored after restart");
+            Require(coord2.HasActiveHandoffHold(projectId, policy::CliId::KiloCode),
+                "Active scheduling hold must survive restart");
+
+            handoff::SourceFenceProof fenceProof;
+            fenceProof.allAffectedLeasesFenced = true;
+            fenceProof.gatewaySourceRetired = true;
+            fenceProof.attributableEffectsCeasedOrRevoked = true;
+            fenceProof.hasUnresolvedUnknownOutcome = false;
+            auto const fenced = coord2.ConfirmHandoffSourceFenced(
+                handoffId, hRestored->recordVersion, fenceProof, 1200);
+            Require(fenced.resultKind == handoff::ResultKind::Committed, "ConfirmHandoffSourceFenced must commit");
+
+            handoff::SuccessorAttachmentProof succProof;
+            succProof.successorSessionId = NewUuid();
+            succProof.projectId = projectId;
+            succProof.cliId = policy::CliId::KiloCode;
+            succProof.nativeProbePassed = true;
+            succProof.sessionHealthy = true;
+            succProof.sourceFenceVerified = true;
+            succProof.projectOpen = true;
+            succProof.startPermissionActive = true;
+            auto const attached = coord2.AttachHandoffSuccessor(
+                handoffId, fenced.record->recordVersion, succProof, 1300);
+            Require(attached.resultKind == handoff::ResultKind::Committed, "AttachHandoffSuccessor must commit");
+
+            handoff::SuccessorContextProof ctxProof;
+            ctxProof.successorSessionId = succProof.successorSessionId;
+            ctxProof.appliedEpoch = 2;
+            ctxProof.appliedGraphRevision = 1;
+            ctxProof.appliedSnapshotDigest = hRestored->snapshotDigest;
+            ctxProof.planApplied = true;
+            ctxProof.affectedAllThreeBarrierSatisfied = true;
+            ctxProof.evidenceIsApplicationNotAckOnly = true;
+            auto const applied = coord2.ConfirmHandoffSuccessorApplied(
+                handoffId, attached.record->recordVersion, ctxProof, 1400);
+            Require(applied.resultKind == handoff::ResultKind::Committed, "ConfirmHandoffSuccessorApplied must commit");
+
+            handoff::HandoffCompletionRecheck recheck;
+            recheck.sourceStillFencedAndRetired = true;
+            recheck.hasUnresolvedUnknownEffects = false;
+            recheck.successorStillHealthy = true;
+            recheck.projectOpen = true;
+            recheck.startPermissionActive = true;
+            recheck.currentEpoch = 2;
+            recheck.currentGraphRevision = 1;
+            recheck.currentSnapshotDigest = hRestored->snapshotDigest;
+            recheck.barrierStillSatisfied = true;
+            auto const completed = coord2.CompleteSessionHandoff(
+                handoffId, applied.record->recordVersion, recheck, 1500);
+            Require(completed.resultKind == handoff::ResultKind::Committed &&
+                completed.record->state == handoff::HandoffState::Completed,
+                "CompleteSessionHandoff must commit");
+            Require(!coord2.HasActiveHandoffHold(projectId, policy::CliId::KiloCode) &&
+                storage2.LoadActiveSchedulingHolds(projectId).empty(),
+                "CompleteSessionHandoff must release the durable scheduling hold");
+        }
+
+        // CB-05: Bounded repair loop persists attempts and stops on repeated identical signature (limit=3).
+        {
+            Storage storage3(env.dbPath);
+            fs::path const badStaging = env.root / "bad_staging";
+            fs::create_directories(badStaging);
+            {
+                std::ofstream ofs(badStaging / "bad.md", std::ios::binary);
+                ofs << "This has forbidden non-Latin text: \xC3\xA9.\n";
+            }
+            evidence::CollectionRequest colReq;
+            colReq.projectId = projectId;
+            colReq.taskId = taskId;
+            colReq.attemptId = attemptId;
+            colReq.fencingVersion = 1;
+            colReq.workspaceRoot = badStaging;
+            colReq.relativePaths = { "bad.md" };
+
+            validation::ValidationCriterion c;
+            c.criterionId = "crit-english";
+            c.requirementId = "req-w3";
+            c.descriptionEn = "English-only prose check";
+            c.oracleClass = validation::OracleClass::EnglishProseOnly;
+            c.applicableWorkKind = validation::WorkKind::DocumentReport;
+            c.blocking = true;
+            c.targetRelativePaths = { "bad.md" };
+            validation::DocumentOracleSpec ds;
+            ds.requireNonEmpty = true;
+            ds.requireEnglishOnly = true;
+            c.documentSpec = ds;
+
+            validation::RepairPolicy policy;
+            policy.maxRepairAttempts = 5;
+            policy.stopOnRepeatedSignature = true;
+            policy.maxIdenticalSignatures = 3;
+
+            auto propose = [](validation::FailureDiagnostic const& diag,
+                              std::size_t attemptNum,
+                              std::vector<validation::RepairAttemptRecord> const&) -> validation::RepairProposalResult
+            {
+                validation::RepairProposalResult r;
+                r.proposed = true;
+                r.hypothesis.hypothesisId = "hyp-" + std::to_string(attemptNum);
+                r.hypothesis.summaryEn = "Attempt repair for " + diag.criterionId;
+                r.hypothesis.expectedEffectEn = "English check passes";
+                r.hypothesis.targetRelativePaths = { "bad.md" };
+                r.applyEdits = [](std::filesystem::path const&, std::string&) { return true; }; // leaves bad.md unchanged
+                return r;
+            };
+            auto persist = [&](validation::RepairAttemptRecord const& rec, std::string&) -> bool
+            {
+                RepairAttemptStorageRecord row;
+                row.repairId = "rep-" + NewUuid();
+                row.projectId = projectId;
+                row.taskId = taskId;
+                row.attemptId = attemptId;
+                row.attemptNumber = rec.attemptNumber;
+                row.state = validation::RepairStateText(rec.state);
+                row.failureSignature = rec.failureSignature;
+                row.payloadJson = "{}";
+                row.createdAtUtc = decisions::UtcTimestampNow();
+                storage3.SaveRepairAttempt(row);
+                return true;
+            };
+            auto const repRes = validation::ValidationRepairEngine::RunBoundedRepairLoop(
+                colReq, validation::WorkKind::DocumentReport, { c }, policy, propose, {}, persist);
+            Require(!repRes.succeeded(), "Unchanged failing artifact must not succeed");
+            Require(repRes.attemptsExecuted <= 3, "Repair loop must stop by 3 identical signatures");
+            Require(storage3.LoadRepairAttempts(projectId, taskId).size() == repRes.attemptsExecuted,
+                "Every repair attempt must be persisted to SQLite");
+        }
+
+        // CB-12: RepositoryManifest builds deterministically and freezes identical assignments for all 3 CLIs.
+        {
+            auto const man = manifest::RepositoryManifestBuilder::Build(projectId, 2, env.projectDir);
+            Require(man.rootValid && !man.manifestDigest.empty() && man.entries.size() == 1,
+                "RepositoryManifest must inventory notes.md");
+            std::string reason;
+            auto const cov = manifest::RepositoryManifestBuilder::RecomputeCoverage(man, reason);
+            Require(cov == manifest::ManifestCoverageStatus::Complete,
+                "RecomputeCoverage must verify Complete coverage");
+            auto const frozen = manifest::RepositoryManifestBuilder::FreezeAllThreeAssignments(man);
+            Require(frozen.size() == 3 &&
+                frozen[0].manifestDigest == man.manifestDigest &&
+                frozen[1].manifestDigest == man.manifestDigest &&
+                frozen[2].manifestDigest == man.manifestDigest,
+                "All 3 CLIs must receive identical frozen manifestDigest");
+        }
+
+        // CB-14: RuntimeSchemaValidator rejects unknown extra keys fail-closed.
+        {
+            std::string const badJson = "{\"contract_version\":\"1.0.0\",\"unknown_key\":1}";
+            Require(!schema::RuntimeSchemaValidator::ValidateWorkRequest(badJson).ok(),
+                "RuntimeSchemaValidator must reject invalid WorkRequest");
+            Require(!schema::RuntimeSchemaValidator::ValidateTaskContract(badJson).ok(),
+                "RuntimeSchemaValidator must reject invalid TaskContract");
+            Require(!schema::RuntimeSchemaValidator::ValidateValidationVerdict(badJson).ok(),
+                "RuntimeSchemaValidator must reject invalid ValidationVerdict");
+            Require(!schema::RuntimeSchemaValidator::ValidateDeliverySummary(badJson).ok(),
+                "RuntimeSchemaValidator must reject invalid DeliverySummary");
+        }
+
+        std::cout << "[W-3] PASSED\n";
+    }
 }
 
 int main()
@@ -1491,6 +1899,7 @@ int main()
     run("S-1", TestS1_SeededUnresolvedStateReconciliation);
     run("U-1", TestU1_UnknownOutcomeQuarantineAndRecovery);
     run("D-1", TestD1_ControlOnlyFlagRoundTrips);
+    run("W-3", TestW3_Wave2ContractWiring);
 
     CoUninitialize();
     if (failures == 0)

@@ -409,9 +409,13 @@ namespace mayasaba::gateway
                     DWORD const attributes = GetFileAttributesW(resolved.c_str());
                     if (attributes == INVALID_FILE_ATTRIBUTES)
                     {
-                        // A PATH entry that does not resolve is ordinary and is
-                        // not an error; it is only worth naming when the whole
-                        // search comes up empty.
+                        // A PATH entry that simply does not resolve is ordinary
+                        // and is not an error. Any other failure means the
+                        // directory was never examined, which is recorded: a
+                        // MISSING verdict drawn over it would be a guess.
+                        DWORD const error = GetLastError();
+                        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                            result.unreadableDirectories.push_back(resolved);
                         continue;
                     }
                     for (auto const& found : ResolveInDirectory(resolved, commandName))
@@ -441,7 +445,28 @@ namespace mayasaba::gateway
         }
 
         if (result.candidates.empty())
+        {
             result.diagnostic = L"No " + std::wstring(commandName) + L" executable was found in any PATH directory.";
+            if (!result.unreadableDirectories.empty())
+            {
+                result.diagnostic += L" " + std::to_wstring(result.unreadableDirectories.size()) +
+                    (result.unreadableDirectories.size() == 1
+                        ? L" PATH directory could not be examined (" : L" PATH directories could not be examined (");
+                std::size_t named = 0;
+                for (auto const& directory : result.unreadableDirectories)
+                {
+                    if (named > 0) result.diagnostic += L", ";
+                    if (named == 3)
+                    {
+                        result.diagnostic += L"and " + std::to_wstring(result.unreadableDirectories.size() - 3) + L" more";
+                        break;
+                    }
+                    result.diagnostic += directory;
+                    ++named;
+                }
+                result.diagnostic += L"), so absence is not established.";
+            }
+        }
         return result;
     }
 
@@ -643,12 +668,51 @@ namespace mayasaba::gateway
                 return detection;
             }
 
+            // A pin with no recorded digest cannot be verified against the file
+            // on disk: matching by path alone would silently accept an in-place
+            // modification. Fail closed exactly as a mismatch does.
+            if (pin.sha256.empty())
+            {
+                detection.readiness = Readiness::Checking;
+                detection.requiresSelection = true;
+                detection.reason = L"The previously selected executable at " + pin.canonicalPath +
+                    L" has no recorded SHA-256 digest, so its identity cannot be verified. Explicit re-confirmation and a fresh probe are required.";
+                return detection;
+            }
+
             detection.pinned = match->identity;
         }
         else
         {
             if (input.candidates.empty())
             {
+                if (!input.unreadableDirectories.empty())
+                {
+                    // Absence was never established: some PATH directories
+                    // could not be read. Reporting MISSING here would claim
+                    // the CLI is not installed when the search was incomplete.
+                    detection.readiness = Readiness::ProbeFailed;
+                    detection.reason = L"No installation was found, but " +
+                        std::to_wstring(input.unreadableDirectories.size()) +
+                        (input.unreadableDirectories.size() == 1
+                            ? L" PATH directory could not be examined (" : L" PATH directories could not be examined (");
+                    std::size_t named = 0;
+                    for (auto const& directory : input.unreadableDirectories)
+                    {
+                        if (named > 0) detection.reason += L", ";
+                        if (named == 3)
+                        {
+                            detection.reason += L"and " +
+                                std::to_wstring(input.unreadableDirectories.size() - 3) + L" more";
+                            break;
+                        }
+                        detection.reason += directory;
+                        ++named;
+                    }
+                    detection.reason += L"). Readiness is unknown, not missing; grant access to "
+                        L"those directories or locate the executable explicitly.";
+                    return detection;
+                }
                 detection.readiness = Readiness::Missing;
                 detection.reason = input.diagnostic.empty()
                     ? std::wstring(L"No installation was found.") : input.diagnostic;
@@ -697,6 +761,7 @@ namespace mayasaba::gateway
         auto discovery = Discover(cli, userSelectedPath);
         input.candidates = std::move(discovery.candidates);
         input.diagnostic = std::move(discovery.diagnostic);
+        input.unreadableDirectories = std::move(discovery.unreadableDirectories);
 
         // Selection first, without a probe, so the D-11 refusal or changed-pin
         // check is decided before any process is launched.

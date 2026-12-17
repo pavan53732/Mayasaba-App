@@ -156,12 +156,13 @@
       <ComponentRef Id="MayasabaStartMenuShortcut" />
     </Feature>
 
-    <!-- Self-contained Release binaries and WinAppSDK runtime (English-only; excludes PDB/LIB/EXP) -->
+    <!-- Self-contained Release binaries and WinAppSDK runtime (English-only; excludes PDB/LIB/EXP/MAP) -->
     <ComponentGroup Id="MayasabaPayload" Directory="INSTALLFOLDER">
       <Files Include="$(var.PayloadDir)\*">
         <Exclude Files="$(var.PayloadDir)\*.pdb" />
         <Exclude Files="$(var.PayloadDir)\*.lib" />
         <Exclude Files="$(var.PayloadDir)\*.exp" />
+        <Exclude Files="$(var.PayloadDir)\*.map" />
       </Files>
     </ComponentGroup>
 

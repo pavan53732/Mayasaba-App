@@ -80,7 +80,14 @@ namespace mayasaba::ui
         inline std::string BoundText(std::string const& text, std::size_t limit = 600)
         {
             if (text.size() <= limit) return text;
-            return text.substr(0, limit) + "... [truncated]";
+            // A raw byte cut can split a UTF-8 sequence and emit invalid UTF-8.
+            // Back off to the last complete code point before adding the marker.
+            std::size_t cut = limit;
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+            {
+                --cut;
+            }
+            return text.substr(0, cut) + "... [truncated]";
         }
     }
 

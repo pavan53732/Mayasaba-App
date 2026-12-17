@@ -44,6 +44,56 @@ namespace
                 if (line.kind == kind) ++count;
         return count;
     }
+
+    void AppendNumber(std::string& out, char const* name, auto value)
+    {
+        out += name;
+        out += '=';
+        out += std::to_string(value);
+        out += ';';
+    }
+
+    // Length-prefixed so no text content can forge a field boundary.
+    void AppendText(std::string& out, char const* name, std::string const& value)
+    {
+        out += name;
+        out += '=';
+        out += std::to_string(value.size());
+        out += ':';
+        out += value;
+        out += ';';
+    }
+
+    // Every field the projection produces, so equality here is equality of the
+    // whole projected structure rather than of two counters.
+    std::string Serialize(mayasaba::ui::DiffView const& view)
+    {
+        std::string out;
+        AppendNumber(out, "state", static_cast<int>(view.state));
+        AppendText(out, "limitation", view.limitationEn);
+        AppendText(out, "path", view.path);
+        AppendNumber(out, "baselineLines", view.baselineLines);
+        AppendNumber(out, "proposedLines", view.proposedLines);
+        AppendNumber(out, "addedLines", view.addedLines);
+        AppendNumber(out, "removedLines", view.removedLines);
+        AppendNumber(out, "limited", view.limited ? 1 : 0);
+        AppendNumber(out, "hunkCount", view.hunks.size());
+        for (auto const& hunk : view.hunks)
+        {
+            AppendNumber(out, "hunk.baselineStart", hunk.baselineStart);
+            AppendNumber(out, "hunk.proposedStart", hunk.proposedStart);
+            AppendNumber(out, "hunk.elidedBefore", hunk.elidedBefore);
+            AppendNumber(out, "hunk.lineCount", hunk.lines.size());
+            for (auto const& line : hunk.lines)
+            {
+                AppendNumber(out, "line.kind", static_cast<int>(line.kind));
+                AppendNumber(out, "line.baselineLine", line.baselineLine);
+                AppendNumber(out, "line.proposedLine", line.proposedLine);
+                AppendText(out, "line.text", line.text);
+            }
+        }
+        return out;
+    }
 }
 
 int main()
@@ -158,11 +208,14 @@ int main()
         Expect(view.limitationEn == "The file exceeds the inspection limit.", "the reason is preserved");
     }
 
-    // 11. Determinism.
+    // 11. Determinism: every projected field is identical for identical input.
     {
         auto const a = ProjectNativeDiff(Input("1\n2\n3\n", "1\nx\n3\n"));
         auto const b = ProjectNativeDiff(Input("1\n2\n3\n", "1\nx\n3\n"));
-        Expect(a.hunks.size() == b.hunks.size() && a.addedLines == b.addedLines, "the same input gives the same diff");
+        Expect(!a.hunks.empty() && a.addedLines == 1 && a.removedLines == 1,
+               "the determinism check compares a non-trivial diff");
+        Expect(Serialize(a) == Serialize(b), "the same input gives the identical projected structure");
+        Expect(!Serialize(a).empty(), "the serialized structure records fields");
     }
 
     std::cout << "\n" << (g_failures == 0 ? "PASS" : "FAIL") << ": " << g_checks

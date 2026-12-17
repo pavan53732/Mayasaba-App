@@ -1070,12 +1070,15 @@ namespace
             limits.wallClock = std::chrono::milliseconds(15000);
             auto proc = Launch(spec, limits);
             auto out = proc.wait();
+            std::cout << "[" << t.name << ":exit=0x" << std::hex << out.exitCode << std::dec
+                      << ",il=" << out.effectiveIntegrityRid
+                      << ",tree=" << out.peakTreeProcesses
+                      << ",out=\"" << Narrow(out.standardOutput).substr(0, 120) << "\""
+                      << ",err=\"" << Narrow(out.standardError) << "\"] ";
             EXPECT(out.error == Error::None);
             EXPECT(out.confinementApplied == ConfinementMode::RestrictedLowIntegrity);
             EXPECT(out.isRestrictedToken);
             EXPECT(out.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
-            std::cout << "[" << t.name << ":exit=0x" << std::hex << out.exitCode << std::dec
-                      << ",il=" << out.effectiveIntegrityRid << "] ";
         }
         EXPECT(foundCount > 0);
     }
@@ -1120,6 +1123,51 @@ namespace
                       << " elapsed=" << res.elapsed.count() << "ms"
                       << " tree=" << res.peakTreeProcesses
                       << " restricted=" << (res.isRestrictedToken ? 1 : 0)
+                      << " rid=" << res.effectiveIntegrityRid
+                      << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
+        }
+
+        std::cout << "\nLive machine CLI empirical probe under AppContainer:\n";
+        struct AcSpec
+        {
+            mayasaba::gateway::Cli cli;
+            char const* name;
+            wchar_t const* path;
+            std::vector<std::wstring> readRoots;
+        };
+        AcSpec const acClis[] = {
+            { mayasaba::gateway::Cli::Hermes,     "Hermes",     L"C:\\Users\\pavan\\AppData\\Local\\hermes\\bin\\hermes.exe", { L"C:\\Users\\pavan\\AppData\\Local\\hermes" } },
+            { mayasaba::gateway::Cli::KiloCode,   "KiloCode",   L"C:\\Users\\pavan\\AppData\\Local\\hermes\\node\\kilo.cmd",   { L"C:\\Users\\pavan\\AppData\\Local\\hermes\\node" } },
+            { mayasaba::gateway::Cli::ClaudeCode, "ClaudeCode", L"C:\\Users\\pavan\\AppData\\Local\\nvm\\v24.21.0\\claude.cmd", { L"C:\\Users\\pavan\\AppData\\Local\\nvm\\v24.21.0" } }
+        };
+        for (auto const& c : acClis)
+        {
+            std::error_code ec;
+            if (!fs::exists(c.path, ec))
+            {
+                std::cout << "  LIVE " << c.name << " [AppContainer]: NOT INSTALLED\n";
+                continue;
+            }
+            std::string const sha = Sha256File(c.path);
+            mayasaba::adapters::InvocationRequest req;
+            req.cli = c.cli;
+            req.operationProfile = mayasaba::adapters::OperationProfile::ChatReadOnly;
+            req.confinementMode = ConfinementMode::AppContainer;
+            req.allowNetwork = true;
+            req.allowedReadRoots = c.readRoots;
+            req.executablePath = c.path;
+            req.expectedSha256 = sha;
+            req.projectRoot = box.canonicalRoot.wstring();
+            req.executionDirectory = box.canonicalRoot.wstring();
+            req.projectId = "proj-live-ac";
+            req.prompt = "Reply with exactly one word: CONFINED";
+            req.wallClock = std::chrono::milliseconds(60000);
+            auto res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            std::cout << "  LIVE " << c.name << " [AppContainer]: ok=" << (res.ok ? 1 : 0)
+                      << " exit=" << res.exitCode
+                      << " elapsed=" << res.elapsed.count() << "ms"
+                      << " tree=" << res.peakTreeProcesses
+                      << " ac=" << (res.isAppContainer ? 1 : 0)
                       << " rid=" << res.effectiveIntegrityRid
                       << " detail=\"" << (res.ok ? res.responseText : res.errorMessage) << "\"\n";
         }

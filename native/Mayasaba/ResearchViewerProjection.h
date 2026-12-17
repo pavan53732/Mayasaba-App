@@ -253,7 +253,6 @@ namespace mayasaba::ui
 
         ResearchViewerProjection result;
         result.projectId = inputs.projectId;
-        result.blockedReasonEn = "No authorized research session is recorded for this project.";
 
         std::vector<std::string> required = inputs.requiredClis;
         if (required.empty()) required = RequiredResearchClis();
@@ -267,6 +266,12 @@ namespace mayasaba::ui
         std::vector<ResearchFindingStorageRecord> findings;
         for (auto const& finding : inputs.findings)
             if (finding.projectId == inputs.projectId) findings.push_back(finding);
+
+        // The no-session explanation describes an empty project record, not a
+        // healthy projection. A project with any recorded session or finding
+        // must not be told that no authorized session exists.
+        if (sessions.empty() && findings.empty())
+            result.blockedReasonEn = "No authorized research session is recorded for this project.";
 
         std::sort(sessions.begin(), sessions.end(),
                   [](ResearchSessionStorageRecord const& a, ResearchSessionStorageRecord const& b)
@@ -286,6 +291,12 @@ namespace mayasaba::ui
             if (sessionIndex.find(finding.sessionId) == sessionIndex.end())
                 result.orphanedFindingIds.push_back(finding.findingId);
         SortUnique(result.orphanedFindingIds);
+        std::size_t const orphanedFindingTotal = result.orphanedFindingIds.size();
+        if (result.orphanedFindingIds.size() > kMaxResearchViewerListEntries)
+        {
+            result.orphanedFindingIds.resize(kMaxResearchViewerListEntries);
+            result.truncated = true;
+        }
 
         // Project-wide claim text by finding identity, so a contradiction link
         // that crosses questions can still show both recorded sides.
@@ -518,6 +529,11 @@ namespace mayasaba::ui
                           return std::tie(a.leftFindingId, a.rightFindingId) <
                                  std::tie(b.leftFindingId, b.rightFindingId);
                       });
+            if (group.contradictions.size() > kMaxResearchViewerListEntries)
+            {
+                group.contradictions.resize(kMaxResearchViewerListEntries);
+                group.truncated = true;
+            }
 
             std::size_t repeatedClaims = 0;
             for (auto const& claim : group.claims)
@@ -618,13 +634,13 @@ namespace mayasaba::ui
         for (auto const& group : result.groups)
         {
             missingTotal += group.missingParticipants.size();
-            if (!group.missingParticipants.empty() || !group.unsupportedClaims.empty() ||
+            if (group.truncated || !group.missingParticipants.empty() || !group.unsupportedClaims.empty() ||
                 !group.unverifiedSources.empty() || group.sessionState != "COMPLETE")
                 allComplete = false;
             for (auto const& contradiction : group.contradictions)
                 if (!contradiction.resolved) allComplete = false;
         }
-        result.complete = allComplete;
+        result.complete = allComplete && !result.truncated;
 
         // Structured totals over the projected groups. Set-based, so an
         // identity reached through several claims is counted once; the
@@ -662,7 +678,7 @@ namespace mayasaba::ui
             std::to_string(result.groups.size()) + " question group(s), " +
             std::to_string(findings.size()) + " research finding(s), " +
             std::to_string(missingTotal) + " missing participant(s), " +
-            std::to_string(result.orphanedFindingIds.size()) +
+            std::to_string(orphanedFindingTotal) +
             " finding(s) not shown because their session is absent.";
         if (result.truncated) result.summaryEn += " Output was truncated at the bounded maximum.";
         return result;

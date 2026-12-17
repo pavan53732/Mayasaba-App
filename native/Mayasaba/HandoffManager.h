@@ -33,6 +33,7 @@ namespace mayasaba::handoff
     };
 
     char const* HandoffStateName(HandoffState state) noexcept;
+    HandoffState ParseHandoffState(std::string_view text) noexcept;
 
     enum class ResultKind
     {
@@ -215,6 +216,9 @@ namespace mayasaba::handoff
 
         // Explicit Stop acts immediately without claiming source cessation or releasing holds.
         void RecordStopRequested(std::string const& projectId);
+
+        // Restores a durable handoff record from Storage on launch reconciliation.
+        void RestoreHandoff(HandoffRecord const& record);
 
         std::optional<HandoffRecord> GetHandoff(std::string const& handoffId) const;
         std::optional<HandoffRecord> FindByIdempotencyKey(std::string const& idempotencyKey) const;

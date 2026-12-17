@@ -34,6 +34,22 @@
 
 namespace mayasaba
 {
+    enum class ProjectLifecyclePhase
+    {
+        UNBOUND = 0,
+        BINDING,
+        OPEN_IDLE,
+        OPEN_ACTIVE,
+        PAUSED,
+        CLOSING,
+        CLOSED,
+        REOPENING,
+        BLOCKED
+    };
+
+    char const* ProjectLifecyclePhaseName(ProjectLifecyclePhase phase) noexcept;
+    ProjectLifecyclePhase ParseProjectLifecyclePhase(std::string const& text);
+
     struct ProjectRecord
     {
         std::string id;
@@ -48,6 +64,7 @@ namespace mayasaba
         std::uint64_t approvedEpoch{0};
         std::string closureStatus{"OPEN"}; // OPEN | CLOSING | CLOSED | REOPENING
         std::uint64_t admissionFenceGeneration{0};
+        ProjectLifecyclePhase lifecyclePhase{ProjectLifecyclePhase::UNBOUND};
     };
     struct DirectoryOperationRecord
     {
@@ -642,6 +659,29 @@ namespace mayasaba
         std::string blockedErrorCode;
         std::string blockedMessageEn;
         std::string updatedAtUtc;
+    };
+
+    struct ExecutionStorageRecord
+    {
+        std::string executionId;
+        std::string projectId;
+        std::string taskId;
+        std::string attemptId;
+        std::string leaseId;
+        std::uint64_t fencingVersion{0};
+        std::string cliKey;
+        std::string operationProfile;
+        std::string confinementMode;
+        std::string intentDigest;
+        std::string state{"INTENDED"}; // INTENDED | LAUNCHED | EXITED | TIMED_OUT | CANCELLED | FAILED | UNKNOWN
+        std::uint32_t processId{0};
+        std::uint32_t exitCode{0};
+        std::uint32_t effectiveIntegrityRid{0};
+        bool isRestrictedToken{false};
+        bool isAppContainer{false};
+        std::string startedAtUtc;
+        std::string completedAtUtc;
+        std::string diagnosticEn;
     };
 
     struct WorkflowRunRecord
@@ -1781,6 +1821,9 @@ namespace mayasaba
         std::optional<TaskRecord> GetTask(std::string const& taskId);
         std::vector<TaskRecord> LoadTasks(std::string const& projectId);
         void UpsertLease(LeaseRecord const& lease);
+        // Enforces ONE active lease row per (task_id, attempt_id) and rejects
+        // stale fencing_version against tasks/fencing_watermarks inside one transaction.
+        bool AdmitSingleLeaseForAttempt(LeaseRecord const& lease, std::string* errorEn = nullptr);
         std::optional<LeaseRecord> GetLease(std::string const& leaseId);
         std::vector<LeaseRecord> LoadLeases(std::string const& projectId);
         // Read-only. Returns only this project's task and lease rows, in one
@@ -1813,6 +1856,7 @@ namespace mayasaba
         void UpsertSchedulingHold(SchedulingHoldRecord const& hold);
         std::optional<SchedulingHoldRecord> GetSchedulingHold(std::string const& holdId);
         std::vector<SchedulingHoldRecord> LoadSchedulingHolds(std::string const& projectId, bool activeOnly = false);
+        std::vector<SchedulingHoldRecord> LoadActiveSchedulingHolds(std::string const& projectId);
         bool ReleaseSchedulingHold(std::string const& holdId, std::string const& reasonEn = "");
 
         void UpsertHandoff(HandoffStorageRecord const& handoff);
@@ -1920,6 +1964,35 @@ namespace mayasaba
         std::vector<ProjectClosureRecord> LoadProjectClosures(std::string const& projectId);
 
         // ------------------------------------------------------------------
+        // Schema v9: Project Lifecycle Phase Machine #1 (CB-11) &
+        // Durable Execution Intent / Outcome Records (CB-04).
+        // ------------------------------------------------------------------
+        bool TransitionProjectLifecycle(std::string const& projectId,
+                                        int expectedVersion,
+                                        ProjectLifecyclePhase targetPhase,
+                                        std::string const& reasonEn,
+                                        std::string* errorEn = nullptr);
+        std::optional<std::uint64_t> AdvanceApprovedEpoch(std::string const& projectId,
+                                                          int expectedVersion,
+                                                          std::string const& authorizationId,
+                                                          std::string const& reasonEn = "",
+                                                          std::string* errorEn = nullptr);
+
+        void RecordExecutionIntent(ExecutionStorageRecord const& record);
+        void MarkExecutionLaunched(std::string const& executionId,
+                                   std::uint32_t processId,
+                                   std::uint32_t effectiveIntegrityRid,
+                                   bool isRestrictedToken,
+                                   bool isAppContainer);
+        void FinalizeExecutionOutcome(std::string const& executionId,
+                                      std::string const& finalState,
+                                      std::uint32_t exitCode,
+                                      std::string const& diagnosticEn = "");
+        std::optional<ExecutionStorageRecord> GetExecutionRecord(std::string const& executionId);
+        std::vector<ExecutionStorageRecord> LoadExecutionRecords(std::string const& projectId,
+                                                                 std::string const& taskId = "");
+
+        // ------------------------------------------------------------------
         // B2 backup and restore boundary.
         //
         // A backup is one consistent SQLite snapshot of this store taken with
@@ -1969,7 +2042,7 @@ namespace mayasaba
                                                        std::filesystem::path const& verifyTempDir);
         static BackupVerificationResult VerifyAndRestoreBackup(std::filesystem::path const& backupDbPath,
                                                                std::filesystem::path const& restoreTargetPath);
-        static int SchemaVersion() noexcept { return 8; }
+        static int SchemaVersion() noexcept { return 9; }
 
         // ------------------------------------------------------------------
         // UXE-03 durable diff-content metadata and references.

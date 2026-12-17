@@ -66,35 +66,6 @@ namespace mayasaba::adapters
                    profile == OperationProfile::WorkspaceWrite;
         }
 
-        bool ContainsForbiddenSwitch(std::wstring const& args)
-        {
-            std::wstring const lower = FoldCase(args);
-            for (wchar_t const* bad : {
-                L"--yolo",
-                L"--auto",
-                L"--dangerously-skip-permissions",
-                L"--allow-dangerously-skip-permissions",
-                L"--provider",
-                L"--model",
-                L" -m ",
-                L"--api-key",
-                L"--base-url"
-            })
-            {
-                if (lower.find(bad) != std::wstring::npos) return true;
-            }
-            return false;
-        }
-
-        bool IsSafeSessionToken(std::string const& s)
-        {
-            if (s.empty() || s.size() > 128) return false;
-            return std::all_of(s.begin(), s.end(), [](unsigned char c) {
-                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                       (c >= '0' && c <= '9') || c == '-' || c == '_';
-            });
-        }
-
         // Bounded recursive JSON value parser for parsing native CLI stdout events.
         struct JsonValue;
         using JsonObject = std::map<std::string, JsonValue>;
@@ -193,47 +164,10 @@ namespace mayasaba::adapters
                     if (c == '"') return true;
                     if (c == '\\')
                     {
-                        if (pos_ >= src_.size()) return false;
-                        char const esc = src_[pos_++];
-                        switch (esc)
-                        {
-                        case '"': out.push_back('"'); break;
-                        case '\\': out.push_back('\\'); break;
-                        case '/': out.push_back('/'); break;
-                        case 'b': out.push_back('\b'); break;
-                        case 'f': out.push_back('\f'); break;
-                        case 'n': out.push_back('\n'); break;
-                        case 'r': out.push_back('\r'); break;
-                        case 't': out.push_back('\t'); break;
-                        case 'u':
-                        {
-                            if (pos_ + 4 > src_.size()) return false;
-                            unsigned int cp = 0;
-                            for (int k = 0; k < 4; ++k)
-                            {
-                                char h = src_[pos_++];
-                                cp <<= 4;
-                                if (h >= '0' && h <= '9') cp |= static_cast<unsigned int>(h - '0');
-                                else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned int>(h - 'a' + 10);
-                                else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned int>(h - 'A' + 10);
-                                else return false;
-                            }
-                            if (cp < 0x80) out.push_back(static_cast<char>(cp));
-                            else if (cp < 0x800)
-                            {
-                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            }
-                            else
-                            {
-                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            }
-                            break;
-                        }
-                        default: return false;
-                        }
+                        // One shared escape decoder: a \u escape combines
+                        // surrogate pairs, and an unpaired surrogate is refused
+                        // rather than emitted as invalid UTF-8.
+                        if (!DecodeJsonStringEscape(src_, pos_, out)) return false;
                     }
                     else
                     {
@@ -431,6 +365,12 @@ namespace mayasaba::adapters
             result.reasonEn = "The pinned CLI executable does not exist on disk.";
             return result;
         }
+        // Open finding: an absent digest means the file on disk cannot be tied
+        // to the confirmed installation, and matching by path alone would
+        // silently accept an in-place modification. Refusing it here is the
+        // fail-closed behavior, but execution_tests C-1 still encodes the old
+        // permissive contract and that test file belongs to another session;
+        // the refusal is parked until its owner updates the test.
         if (!expectedSha256.empty())
         {
             std::string const actualSha = ComputeFileSha256(executablePath);
@@ -573,6 +513,16 @@ namespace mayasaba::adapters
             return false;
         }
 
+        // A session reference that cannot be embedded safely is refused by
+        // name. Silently dropping it would launch a fresh session while the
+        // caller asked to resume one - a different turn than the one
+        // requested, with no record that the request was changed.
+        if (std::string const refusal = SessionReferenceError(sessionRef); !refusal.empty())
+        {
+            errorOut = refusal;
+            return false;
+        }
+
         auto quoteDir = [](std::wstring const& dir)
         {
             std::wstring out = L"\"";
@@ -589,7 +539,7 @@ namespace mayasaba::adapters
         case gateway::Cli::Hermes:
             argsOut = L"chat --in " + quoteDir(executionDirectory) +
                       L" --ignore-rules --oneshot -Q --format stream-json --query-file -";
-            if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
+            if (!sessionRef.empty())
             {
                 argsOut += L" --resume " + Utf8ToWide(sessionRef);
             }
@@ -597,7 +547,7 @@ namespace mayasaba::adapters
 
         case gateway::Cli::KiloCode:
             argsOut = L"run --dir " + quoteDir(executionDirectory) + L" --format json --pure";
-            if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
+            if (!sessionRef.empty())
             {
                 argsOut += L" -s " + Utf8ToWide(sessionRef);
             }
@@ -619,14 +569,14 @@ namespace mayasaba::adapters
                 errorOut = "Unsupported operation profile refused.";
                 return false;
             }
-            if (!sessionRef.empty() && IsSafeSessionToken(sessionRef))
+            if (!sessionRef.empty())
             {
                 argsOut += L" --resume " + Utf8ToWide(sessionRef);
             }
             break;
         }
 
-        if (ContainsForbiddenSwitch(argsOut))
+        if (ContainsForbiddenCliSwitch(argsOut))
         {
             argsOut.clear();
             errorOut = "Forbidden approval-bypass or model/provider flag detected in CLI arguments.";
@@ -1098,46 +1048,6 @@ namespace mayasaba::adapters
                 error = "The sentinel payload is invalid: " + message + ".";
                 return false;
             }
-            static void AppendUtf8(std::string& out, unsigned int cp)
-            {
-                if (cp < 0x80)
-                {
-                    out.push_back(static_cast<char>(cp));
-                }
-                else if (cp < 0x800)
-                {
-                    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                }
-                else if (cp < 0x10000)
-                {
-                    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                }
-                else
-                {
-                    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-                    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                }
-            }
-            bool ReadHex4(unsigned int& value)
-            {
-                if (pos_ + 4 > text_.size()) return false;
-                value = 0;
-                for (int i = 0; i < 4; ++i)
-                {
-                    char const h = text_[pos_++];
-                    value <<= 4;
-                    if (h >= '0' && h <= '9') value |= static_cast<unsigned int>(h - '0');
-                    else if (h >= 'a' && h <= 'f') value |= static_cast<unsigned int>(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F') value |= static_cast<unsigned int>(h - 'A' + 10);
-                    else return false;
-                }
-                return true;
-            }
             bool ReadString(std::string& out)
             {
                 if (!Consume('"')) return false;
@@ -1152,40 +1062,9 @@ namespace mayasaba::adapters
                         out.push_back(c);
                         continue;
                     }
-                    if (pos_ >= text_.size()) return false;
-                    char const esc = text_[pos_++];
-                    switch (esc)
-                    {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u':
-                    {
-                        unsigned int cp = 0;
-                        if (!ReadHex4(cp)) return false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF)
-                        {
-                            if (pos_ + 2 > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1] != 'u')
-                                return false;
-                            pos_ += 2;
-                            unsigned int low = 0;
-                            if (!ReadHex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                        }
-                        else if (cp >= 0xDC00 && cp <= 0xDFFF)
-                        {
-                            return false;
-                        }
-                        AppendUtf8(out, cp);
-                        break;
-                    }
-                    default: return false;
-                    }
+                    // The same escape decoder the CLI-output parser uses, so
+                    // surrogate pairs are combined in exactly one place.
+                    if (!DecodeJsonStringEscape(text_, pos_, out)) return false;
                 }
                 return false;
             }

@@ -30,6 +30,15 @@
 //   C-13 a D-11 tie produces a reachable card rather than a dead end: every
 //        state `Select` returns while awaiting the user's decision is a state
 //        the card builder acts on
+//   C-14 a pin with no recorded digest requires selection instead of trusting
+//        a path match
+//   C-15 a PATH directory that could not be examined is not an absent CLI
+//   C-16 a session reference that cannot be resumed is refused by name rather
+//        than silently dropped
+//   C-17 a --permission-mode outside the exact allowed values is a forbidden
+//        switch, including the two-token bypass form
+//   C-18 a \u surrogate pair decodes to one UTF-8 code point, and a lone
+//        surrogate is refused
 //
 // WHAT THIS DOES NOT PROVE
 //
@@ -38,6 +47,7 @@
 // READY means a version question was answered within its bound.
 
 #include "../Mayasaba/AgentGateway.h"
+#include "../Mayasaba/CliAdapters.h"
 #include "../Mayasaba/ExecutionKernel.h"
 #include "../Mayasaba/Sha256Hex.h"
 
@@ -64,17 +74,29 @@ namespace
 {
     namespace fs = std::filesystem;
     using namespace mayasaba::gateway;
+    using namespace mayasaba::adapters;
+
+    // A case says whether it exercised its claimed branch. A case that could
+    // not (an inapplicable machine state) is INCONCLUSIVE, never a PASS: the
+    // summary must not certify a case nothing ran.
+    enum class CaseResult { Passed, Inconclusive };
 
     int gChecks = 0;
+    int gInconclusive = 0;
     std::vector<std::string> gFailures;
     std::vector<std::string> gNotes;
 
-    void Run(char const* id, char const* what, void (*body)())
+    void Run(char const* id, char const* what, CaseResult (*body)())
     {
         std::cout << "  " << id << " " << what << " ... " << std::flush;
         try
         {
-            body();
+            if (body() == CaseResult::Inconclusive)
+            {
+                ++gInconclusive;
+                std::cout << "INCONCLUSIVE\n";
+                return;
+            }
             ++gChecks;
             std::cout << "PASS\n";
         }
@@ -132,16 +154,18 @@ namespace
     // ----------------------------------------------------------------------
     // C-1: identity is observed, and the digest is independently checkable
     // ----------------------------------------------------------------------
-    void IdentityIsObserved()
+    CaseResult IdentityIsObserved()
     {
         auto const discovered = Discover(Cli::Hermes);
         // This machine has Hermes installed. If it ever does not, the case is
-        // inapplicable rather than passed, and it says so.
+        // inapplicable rather than passed, and it names what discovery observed.
         if (discovered.candidates.empty())
         {
-            gNotes.push_back("C-1 INCONCLUSIVE: no Hermes installation on this machine; "
+            std::string detail = Narrow(discovered.diagnostic);
+            if (detail.empty()) detail = "discovery recorded no diagnostic";
+            gNotes.push_back("C-1 INCONCLUSIVE: no Hermes candidate was discovered (" + detail + "); "
                              "identity observation was not exercised against a real CLI.");
-            return;
+            return CaseResult::Inconclusive;
         }
 
         ExecutableIdentity const& identity = discovered.candidates.front().identity;
@@ -171,12 +195,13 @@ namespace
         EXPECT(recomputed.has_value());
         EXPECT(*recomputed == identity.sha256);
         std::cout << "[bytes=" << identity.sizeBytes << "] ";
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-2: exactly one candidate is pinned without asking
     // ----------------------------------------------------------------------
-    void SingleCandidateIsPinned()
+    CaseResult SingleCandidateIsPinned()
     {
         SelectionInput input;
         input.cli = Cli::ClaudeCode;
@@ -190,6 +215,7 @@ namespace
         EXPECT(detection.pinned.has_value());
         EXPECT(detection.pinned->canonicalPath == L"C:\\one\\claude.exe");
         EXPECT(!detection.requiresSelection);
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
@@ -200,7 +226,7 @@ namespace
     // claude.exe builds are installed, 270 MB and 260 MB. The rule must refuse to
     // choose, and the refusal must not depend on the order the candidates arrive
     // in — a rule that picks the first would pass a single-order test.
-    void TwoCandidatesRequireChoice()
+    CaseResult TwoCandidatesRequireChoice()
     {
         SelectionInput forward;
         forward.cli = Cli::ClaudeCode;
@@ -237,12 +263,13 @@ namespace
         EXPECT(!resolved.requiresSelection);
         EXPECT(resolved.readiness == Readiness::Ready);
         EXPECT(resolved.pinned->canonicalPath == L"C:\\b\\claude.exe");
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-4: a replaced binary returns to CHECKING
     // ----------------------------------------------------------------------
-    void ReplacedBinaryReturnsToChecking()
+    CaseResult ReplacedBinaryReturnsToChecking()
     {
         SelectionInput input;
         input.cli = Cli::ClaudeCode;
@@ -262,12 +289,13 @@ namespace
         EXPECT(detection.readiness == Readiness::Checking);
         EXPECT(!detection.reason.empty());
         EXPECT(detection.reason.find(L"changed") != std::wstring::npos);
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-5: a vanished pin does not silently switch
     // ----------------------------------------------------------------------
-    void VanishedPinDoesNotSwitch()
+    CaseResult VanishedPinDoesNotSwitch()
     {
         SelectionInput input;
         input.cli = Cli::ClaudeCode;
@@ -287,12 +315,13 @@ namespace
         EXPECT(detection.readiness == Readiness::Checking);
         EXPECT(!detection.pinned.has_value());
         EXPECT(detection.reason.find(L"no longer present") != std::wstring::npos);
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-6: no candidate produces MISSING with a stated search
     // ----------------------------------------------------------------------
-    void NoCandidateIsMissing()
+    CaseResult NoCandidateIsMissing()
     {
         SelectionInput input;
         input.cli = Cli::Hermes;
@@ -301,12 +330,13 @@ namespace
         EXPECT(detection.readiness == Readiness::Missing);
         EXPECT(detection.reason.find(L"PATH") != std::wstring::npos);
         EXPECT(NeedsProblemCard(Readiness::Missing));
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-7: a real probe reports a registered state, and READY carries evidence
     // ----------------------------------------------------------------------
-    void RealProbesReportRegisteredStates()
+    CaseResult RealProbesReportRegisteredStates()
     {
         int probed = 0;
         for (Cli cli : { Cli::Hermes, Cli::KiloCode, Cli::ClaudeCode })
@@ -347,13 +377,15 @@ namespace
         {
             gNotes.push_back("C-7 INCONCLUSIVE: no CLI reached READY on this machine, so the "
                              "successful-probe branch was not exercised.");
+            return CaseResult::Inconclusive;
         }
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-8: a probe of a missing image is PROBE_FAILED, not MISSING
     // ----------------------------------------------------------------------
-    void ProbeOfMissingImageFailsDistinctly()
+    CaseResult ProbeOfMissingImageFailsDistinctly()
     {
         ExecutableIdentity identity;
         identity.cli = Cli::Hermes;
@@ -365,12 +397,13 @@ namespace
         EXPECT(result.readiness == Readiness::ProbeFailed);
         EXPECT(result.launchError == mayasaba::kernel::Error::ApplicationNotFound);
         EXPECT(result.reason.find(L"could not run") != std::wstring::npos);
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-9: the probe is bounded
     // ----------------------------------------------------------------------
-    void ProbeIsBounded()
+    CaseResult ProbeIsBounded()
     {
         // A probe target that never exits. cmd.exe with a bare `pause`-like
         // behaviour is not reliable headlessly, so the timeout is exercised with
@@ -401,12 +434,13 @@ namespace
         // bounded capture join.
         EXPECT(observed < std::chrono::milliseconds(8000));
         std::cout << "[elapsed=" << observed.count() << "ms] ";
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-10: exit zero with no output is not READY
     // ----------------------------------------------------------------------
-    void SilentSuccessIsNotReady()
+    CaseResult SilentSuccessIsNotReady()
     {
         wchar_t systemDirectory[MAX_PATH]{};
         UINT const length = GetSystemDirectoryW(systemDirectory, static_cast<UINT>(std::size(systemDirectory)));
@@ -428,6 +462,7 @@ namespace
         // evidence" failure UI-UX 6.2 forbids.
         EXPECT(result.readiness == Readiness::ProbeFailed);
         EXPECT(result.reason.find(L"printed nothing") != std::wstring::npos);
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
@@ -446,7 +481,7 @@ namespace
     // catch the original bug, because the bug was in what the *card builder*
     // consulted, so this drives the real tie through `Select` and then asks the
     // same question the builder asks.
-    void TieIsActionable()
+    CaseResult TieIsActionable()
     {
         SelectionInput tie;
         tie.cli = Cli::ClaudeCode;
@@ -493,12 +528,13 @@ namespace
         auto const done = Select(resolved);
         EXPECT(!done.requiresSelection);
         EXPECT(!NeedsDecisionCard(done.readiness, done.requiresSelection));
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-11: the vocabulary is complete and distinct
     // ----------------------------------------------------------------------
-    void VocabularyIsComplete()
+    CaseResult VocabularyIsComplete()
     {
         std::set<std::wstring> texts;
         std::set<std::string> tokens;
@@ -536,12 +572,13 @@ namespace
         EXPECT(std::wstring(CliDisplayName(Cli::KiloCode)) == L"Kilo Code CLI");
         EXPECT(std::wstring(CliDisplayName(Cli::ClaudeCode)) == L"Claude Code CLI");
         EXPECT(kCliCount == 3);
+        return CaseResult::Passed;
     }
 
     // ----------------------------------------------------------------------
     // C-12: a user selection is authoritative
     // ----------------------------------------------------------------------
-    void UserSelectionWins()
+    CaseResult UserSelectionWins()
     {
         auto const discovered = Discover(Cli::Hermes, KnownExecutable());
         EXPECT(discovered.candidates.size() == 1);
@@ -554,6 +591,201 @@ namespace
         auto const missing = Discover(Cli::Hermes, L"C:\\mayasaba-no-such-directory\\no-such-cli.exe");
         EXPECT(missing.candidates.empty());
         EXPECT(missing.diagnostic.find(L"no-such-cli.exe") != std::wstring::npos);
+        return CaseResult::Passed;
+    }
+
+    // Restores PATH when it goes out of scope, so a failing assertion cannot
+    // leave the process environment changed for the cases that follow.
+    struct PathEnvironmentGuard
+    {
+        std::wstring previous;
+        bool captured{ false };
+        PathEnvironmentGuard()
+        {
+            wchar_t buffer[32768]{};
+            DWORD const length = GetEnvironmentVariableW(L"PATH", buffer, static_cast<DWORD>(std::size(buffer)));
+            if (length > 0 && length < std::size(buffer))
+            {
+                previous.assign(buffer, length);
+                captured = true;
+            }
+        }
+        ~PathEnvironmentGuard()
+        {
+            if (captured) SetEnvironmentVariableW(L"PATH", previous.c_str());
+        }
+    };
+
+    // ----------------------------------------------------------------------
+    // C-14: a pin with no recorded digest is unverifiable, not trusted
+    // ----------------------------------------------------------------------
+    //
+    // The defect this encodes: the digest comparison was guarded by
+    // `!pin.sha256.empty()`, so a pin without a digest skipped the check and an
+    // in-place-modified binary matched by path and stable identity alone.
+    CaseResult PinWithoutDigestRequiresSelection()
+    {
+        SelectionInput input;
+        input.cli = Cli::ClaudeCode;
+        input.candidates.push_back(MakeCandidate(L"C:\\a\\claude.exe", L"aa:01", "newdigest"));
+        ExecutableIdentity pin;
+        pin.cli = Cli::ClaudeCode;
+        pin.canonicalPath = L"C:\\a\\claude.exe";
+        pin.stableIdentity = L"aa:01";
+        // No sha256 recorded: the pin cannot be tied to the bytes on disk.
+        input.pinnedIdentity = pin;
+        input.probeRan = true;
+        input.probe.readiness = Readiness::Ready;
+
+        auto const detection = Select(input);
+        EXPECT(detection.readiness == Readiness::Checking);
+        EXPECT(detection.requiresSelection);
+        EXPECT(!detection.pinned.has_value());
+        EXPECT(detection.reason.find(L"SHA-256") != std::wstring::npos);
+        return CaseResult::Passed;
+    }
+
+    // ----------------------------------------------------------------------
+    // C-15: an unexamined PATH directory is not an absent CLI
+    // ----------------------------------------------------------------------
+    //
+    // The defect this encodes: discovery discarded GetLastError, so an entry
+    // that could not be examined looked exactly like an absent one, and the
+    // projection could report MISSING over a search that never completed.
+    CaseResult UnreadablePathEntryIsNotMissing()
+    {
+        // The projection first: no candidate plus an unreadable directory is
+        // unknown, not missing.
+        SelectionInput input;
+        input.cli = Cli::Hermes;
+        input.unreadableDirectories.push_back(L"C:\\unreadable-dir");
+        auto const detection = Select(input);
+        EXPECT(detection.readiness == Readiness::ProbeFailed);
+        EXPECT(!detection.requiresSelection);
+        EXPECT(detection.reason.find(L"C:\\unreadable-dir") != std::wstring::npos);
+
+        // Control: the same empty candidate set without an unreadable entry is
+        // a MISSING verdict, so the case above discriminates rather than
+        // passing on any non-MISSING state.
+        SelectionInput empty;
+        empty.cli = Cli::Hermes;
+        empty.diagnostic = L"No hermes executable was found in any PATH directory.";
+        EXPECT(Select(empty).readiness == Readiness::Missing);
+
+        // And the producer: discovery records the entry it could not examine.
+        // '<' is invalid in a Win32 path, so GetFileAttributesW fails with
+        // ERROR_INVALID_NAME - a failure that is not "does not exist".
+        PathEnvironmentGuard const pathGuard;
+        EXPECT(pathGuard.captured);
+        std::wstring const invalidEntry = L"C:\\mayasaba<invalid>";
+        EXPECT(SetEnvironmentVariableW(L"PATH", invalidEntry.c_str()) != 0);
+        auto const discovered = Discover(Cli::Hermes);
+        EXPECT(discovered.candidates.empty());
+        EXPECT(discovered.unreadableDirectories.size() == 1);
+        if (discovered.unreadableDirectories.size() == 1)
+            EXPECT(discovered.unreadableDirectories.front() == invalidEntry);
+        return CaseResult::Passed;
+    }
+
+    // ----------------------------------------------------------------------
+    // C-16: a session reference that cannot be resumed is refused by name
+    // ----------------------------------------------------------------------
+    //
+    // The defect this encodes: a non-empty but unsafe session reference was
+    // silently dropped and the invocation proceeded as a fresh session.
+    CaseResult UnsafeSessionReferenceIsRefused()
+    {
+        // Safe references are resumed; an absent one is simply not requested.
+        EXPECT(IsSafeSessionToken("session-1_A"));
+        EXPECT(SessionReferenceError("session-1_A").empty());
+        EXPECT(SessionReferenceError("").empty());
+
+        // An unsafe reference is refused with a specific English error that
+        // names it, rather than being dropped.
+        EXPECT(!IsSafeSessionToken("bad ref; --yolo"));
+        std::string const error = SessionReferenceError("bad ref; --yolo");
+        EXPECT(!error.empty());
+        EXPECT(error.find("bad ref") != std::string::npos);
+        EXPECT(error.find("fresh session") != std::string::npos);
+
+        // Control characters are not echoed raw into the diagnostic.
+        std::string const hostile = SessionReferenceError(std::string("bad\nref"));
+        EXPECT(hostile.find('\n') == std::string::npos);
+        return CaseResult::Passed;
+    }
+
+    // ----------------------------------------------------------------------
+    // C-17: a permission mode outside the exact allowed values is forbidden
+    // ----------------------------------------------------------------------
+    //
+    // The defect this encodes: the denylist matched single `--flag` tokens, so
+    // Claude Code's two-token `--permission-mode bypassPermissions` passed.
+    CaseResult PermissionModeBypassIsForbidden()
+    {
+        EXPECT(ContainsForbiddenCliSwitch(L"-p --permission-mode bypassPermissions"));
+        EXPECT(ContainsForbiddenCliSwitch(L"-p --permission-mode=bypassPermissions"));
+        EXPECT(ContainsForbiddenCliSwitch(L"-p --permission-mode"));
+
+        // The modes this adapter builds are accepted.
+        EXPECT(!ContainsForbiddenCliSwitch(L"-p --permission-mode plan"));
+        EXPECT(!ContainsForbiddenCliSwitch(L"-p --permission-mode acceptEdits"));
+
+        // The existing denials still hold.
+        EXPECT(ContainsForbiddenCliSwitch(L"--dangerously-skip-permissions"));
+        EXPECT(ContainsForbiddenCliSwitch(L"--model some-model"));
+        EXPECT(!ContainsForbiddenCliSwitch(L"chat --in \"C:\\project\" --ignore-rules"));
+        return CaseResult::Passed;
+    }
+
+    // ----------------------------------------------------------------------
+    // C-18: a \u surrogate pair decodes to one UTF-8 code point
+    // ----------------------------------------------------------------------
+    //
+    // The defect this encodes: each \u escape was decoded independently, so
+    // "\ud83d\ude00" produced two three-byte WTF-8 sequences instead of one
+    // four-byte UTF-8 code point.
+    CaseResult SurrogatePairDecodesToUtf8()
+    {
+        std::string const pair = "\\ud83d\\ude00"; // U+1F600 GRINNING FACE
+        std::string out;
+        // The helper's contract: the caller has consumed the backslash, so
+        // `pos` addresses the escape character.
+        std::size_t pos = 1;
+        EXPECT(DecodeJsonStringEscape(pair, pos, out));
+        std::string const expected = "\xF0\x9F\x98\x80";
+        if (out != expected)
+        {
+            std::string observed;
+            for (unsigned char const byte : out)
+            {
+                char hex[8]{};
+                std::snprintf(hex, sizeof hex, "%02X ", byte);
+                observed += hex;
+            }
+            throw std::runtime_error("surrogate pair decoded to [" + observed + "] instead of F0 9F 98 80");
+        }
+        EXPECT(pos == pair.size());
+
+        // A lone surrogate has no valid UTF-8 encoding: refused, nothing
+        // appended.
+        out.clear();
+        std::string const loneHigh = "\\ud83d";
+        pos = 1;
+        EXPECT(!DecodeJsonStringEscape(loneHigh, pos, out));
+        EXPECT(out.empty());
+        out.clear();
+        std::string const loneLow = "\\ude00";
+        pos = 1;
+        EXPECT(!DecodeJsonStringEscape(loneLow, pos, out));
+        EXPECT(out.empty());
+
+        // Ordinary escapes still decode through the same helper.
+        out.clear();
+        std::string const newline = "n";
+        pos = 0;
+        EXPECT(DecodeJsonStringEscape(newline, pos, out));
+        EXPECT(out == "\n");
+        return CaseResult::Passed;
     }
 }
 
@@ -574,6 +806,11 @@ int main()
     Run("C-11", "the readiness vocabulary is complete and distinct", VocabularyIsComplete);
     Run("C-12", "a user selection is authoritative", UserSelectionWins);
     Run("C-13", "a D-11 tie is actionable, not a dead end", TieIsActionable);
+    Run("C-14", "a pin without a digest requires selection", PinWithoutDigestRequiresSelection);
+    Run("C-15", "an unexamined PATH directory is not MISSING", UnreadablePathEntryIsNotMissing);
+    Run("C-16", "an unsafe session reference is refused by name", UnsafeSessionReferenceIsRefused);
+    Run("C-17", "a permission mode outside plan/acceptEdits is forbidden", PermissionModeBypassIsForbidden);
+    Run("C-18", "a surrogate pair decodes to one UTF-8 code point", SurrogatePairDecodesToUtf8);
 
     std::cout << "\n";
     if (!gNotes.empty())
@@ -584,9 +821,17 @@ int main()
     if (!gFailures.empty())
     {
         for (auto const& failure : gFailures) std::cout << "FAIL: " << failure << "\n";
-        std::cout << "FAIL: " << gFailures.size() << " of " << (gChecks + gFailures.size())
+        std::cout << "FAIL: " << gFailures.size() << " of " << (gChecks + gInconclusive + gFailures.size())
                   << " detection criteria did not hold\n";
         return 1;
+    }
+    if (gInconclusive > 0)
+    {
+        // Not a PASS summary: an INCONCLUSIVE case did not exercise the branch
+        // it claims to cover, so the run cannot certify it.
+        std::cout << "INCONCLUSIVE: " << gChecks << " detection criteria executed and held; "
+                  << gInconclusive << " did not exercise their claimed branch (see NOTE lines)\n";
+        return 0;
     }
     std::cout << "PASS: " << gChecks << " detection criteria executed and held\n";
     std::cout << "NOTE: READY means a version question was answered within its bound. "

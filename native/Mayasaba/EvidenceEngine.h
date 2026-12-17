@@ -116,7 +116,8 @@ namespace mayasaba::evidence
         std::uint64_t fencingVersion{ 0 };
         std::filesystem::path workspaceRoot;
         // If empty, enumerates all regular files under workspaceRoot excluding internal
-        // directories (.git, .staging, .mayasaba-journal).
+        // directories (.git, .staging, .mayasaba-journal). Unreadable entries are
+        // recorded as unobserved artifacts rather than omitted.
         std::vector<std::string> relativePaths;
     };
 
@@ -147,10 +148,15 @@ namespace mayasaba::evidence
 
         // Collects artifacts per CollectionRequest, deduplicates, builds canonical
         // manifest JSON, and computes manifestDigest.
+        // Entries the workspace enumeration cannot read are recorded as unobserved
+        // artifacts with an English diagnostic, never skipped.
         static EvidenceManifest CollectManifest(CollectionRequest const& request,
                                                 std::vector<CitationRecord> const& citations = {});
 
         // Builds a deterministic, deduplicated EvidenceManifest from observed artifacts.
+        // Throws std::runtime_error when the manifest cannot be canonicalized as
+        // mayasaba-jcs-1 or its SHA-256 cannot be computed: it never returns
+        // non-canonical bytes or an empty digest.
         static EvidenceManifest BuildManifest(std::string const& projectId,
                                               std::string const& taskId,
                                               std::string const& attemptId,

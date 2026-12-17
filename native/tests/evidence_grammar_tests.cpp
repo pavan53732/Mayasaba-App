@@ -11,18 +11,22 @@
 #include "../Mayasaba/ContextSynchronizer.h"
 #include "../Mayasaba/CliAdapters.h"
 #include "../Mayasaba/NativeIds.h"
+#include "../Mayasaba/EvidenceEngine.h"
+#include "../Mayasaba/CanonicalJson.h"
 
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <windows.h>
+#include <aclapi.h>
 
 namespace ps = mayasaba::plansync;
 namespace ad = mayasaba::adapters;
@@ -507,6 +511,75 @@ namespace
         fs::create_directories(folder);
         return folder;
     }
+
+    // Restricts a directory so its contents cannot be listed, and restores the
+    // original DACL on destruction. The deny ACE precedes the allow ACE, so the
+    // listing right is denied while WRITE_DAC stays available to undo it.
+    class ReadDeniedDirectory
+    {
+    public:
+        explicit ReadDeniedDirectory(fs::path const& directory) : path_(directory.wstring())
+        {
+            PSECURITY_DESCRIPTOR original = nullptr;
+            if (GetNamedSecurityInfoW(path_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                      nullptr, nullptr, nullptr, nullptr, &original) != ERROR_SUCCESS)
+            {
+                throw std::runtime_error("Could not read the test directory DACL.");
+            }
+            original_.reset(original);
+
+            BYTE worldSidBuffer[SECURITY_MAX_SID_SIZE]{};
+            DWORD worldSidSize = sizeof(worldSidBuffer);
+            if (!CreateWellKnownSid(WinWorldSid, nullptr, worldSidBuffer, &worldSidSize))
+            {
+                throw std::runtime_error("Could not create the world SID.");
+            }
+
+            EXPLICIT_ACCESSW entries[2]{};
+            entries[0].grfAccessPermissions = FILE_LIST_DIRECTORY;
+            entries[0].grfAccessMode = DENY_ACCESS;
+            entries[0].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            entries[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            entries[0].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+            entries[0].Trustee.ptstrName = reinterpret_cast<LPWSTR>(worldSidBuffer);
+
+            entries[1].grfAccessPermissions = FILE_ALL_ACCESS;
+            entries[1].grfAccessMode = SET_ACCESS;
+            entries[1].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            entries[1].Trustee = entries[0].Trustee;
+
+            PACL restricted = nullptr;
+            if (SetEntriesInAclW(2, entries, nullptr, &restricted) != ERROR_SUCCESS)
+            {
+                throw std::runtime_error("Could not build the restricted DACL.");
+            }
+            DWORD const applied = SetNamedSecurityInfoW(const_cast<LPWSTR>(path_.c_str()), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION, nullptr, nullptr, restricted, nullptr);
+            LocalFree(restricted);
+            if (applied != ERROR_SUCCESS)
+            {
+                throw std::runtime_error("Could not apply the restricted DACL.");
+            }
+        }
+
+        ~ReadDeniedDirectory()
+        {
+            if (!original_) return;
+            PACL dacl = nullptr;
+            BOOL present = FALSE;
+            BOOL defaulted = FALSE;
+            if (!GetSecurityDescriptorDacl(original_.get(), &present, &dacl, &defaulted)) return;
+            SetNamedSecurityInfoW(const_cast<LPWSTR>(path_.c_str()), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION, nullptr, nullptr, present ? dacl : nullptr, nullptr);
+        }
+
+        ReadDeniedDirectory(ReadDeniedDirectory const&) = delete;
+        ReadDeniedDirectory& operator=(ReadDeniedDirectory const&) = delete;
+
+    private:
+        std::wstring path_;
+        std::unique_ptr<void, decltype(&LocalFree)> original_{ nullptr, &LocalFree };
+    };
 }
 
 // ===========================================================================
@@ -811,6 +884,83 @@ namespace
             EXPECT(AppliedReceiptCount(storage, f.barrierId) == 1);
         }
     }
+
+    // 8. Workspace enumeration records an unreadable directory as unobserved
+    //    evidence with a diagnostic. Dropping it would shrink the manifest
+    //    silently and claim coverage the enumeration never had.
+    void CaseManifestRecordsUnreadableDirectory()
+    {
+        fs::path const root = MakeTempFolder();
+        {
+            std::ofstream(root / "readable.txt") << "readable\n";
+            fs::path const denied = root / "denied";
+            fs::create_directories(denied);
+            std::ofstream(denied / "hidden.txt") << "hidden\n";
+
+            ReadDeniedDirectory guard(denied);
+
+            mayasaba::evidence::CollectionRequest request;
+            request.projectId = mayasaba::NewUuid();
+            request.taskId = mayasaba::NewUuid();
+            request.attemptId = mayasaba::NewUuid();
+            request.fencingVersion = 1;
+            request.workspaceRoot = root;
+            mayasaba::evidence::EvidenceManifest const manifest = mayasaba::evidence::EvidenceEngine::CollectManifest(request);
+
+            EXPECT(manifest.findByRelativePath("readable.txt").has_value());
+            auto const unreadable = manifest.findByRelativePath("denied");
+            EXPECT(unreadable.has_value());
+            EXPECT(unreadable.has_value() && !unreadable->isObserved);
+            EXPECT(unreadable.has_value() &&
+                   unreadable->diagnosticEn.find("could not read") != std::string::npos);
+            EXPECT(!manifest.allObserved());
+            EXPECT(manifest.manifestJson.find("denied") != std::string::npos);
+            EXPECT(manifest.manifestDigest.size() == 64);
+        }
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        EXPECT(!ec);
+    }
+
+    // 9. A manifest that cannot be canonicalized is refused, never emitted as
+    //    raw bytes with a digest over them.
+    void CaseManifestRefusesNonCanonicalBytes()
+    {
+        mayasaba::evidence::ArtifactEvidence artifact;
+        artifact.evidenceId = mayasaba::NewUuid();
+        artifact.provenance.projectId = "project-1";
+        artifact.provenance.taskId = "task-1";
+        artifact.provenance.attemptId = "attempt-1";
+        // Not valid UTF-8: a truncated three-byte sequence.
+        artifact.provenance.relativePath = std::string("bad-") + "\xE2\x82" + "-name.txt";
+        artifact.artifactKind = "TEXT";
+        artifact.isObserved = true;
+        artifact.sha256 = std::string(64, 'a');
+
+        bool refused = false;
+        std::string reason;
+        try
+        {
+            (void)mayasaba::evidence::EvidenceEngine::BuildManifest("project-1", "task-1", "attempt-1", 1,
+                                                fs::path("C:/evidence-workspace"), { artifact });
+        }
+        catch (std::exception const& ex)
+        {
+            refused = true;
+            reason = ex.what();
+        }
+        EXPECT(refused);
+        EXPECT(reason.find("INVALID_UTF8") != std::string::npos);
+
+        // The ordinary path still yields canonical bytes and a real digest.
+        artifact.provenance.relativePath = "docs/report.md";
+        auto const manifest = mayasaba::evidence::EvidenceEngine::BuildManifest("project-1", "task-1", "attempt-1", 1,
+                                                            fs::path("C:/evidence-workspace"), { artifact });
+        EXPECT(manifest.manifestDigest.size() == 64);
+        auto const canonical = mayasaba::canonical::Canonicalize(manifest.manifestJson);
+        EXPECT(canonical.ok());
+        EXPECT(canonical.ok() && canonical.bytes == manifest.manifestJson);
+    }
 }
 
 int main()
@@ -846,6 +996,8 @@ int main()
     cases.Run("three APPLIED release, one ACK-only blocks", &CaseAllThreeReleaseAndAckOnlyBlocks);
     cases.Run("duplicate evidence idempotency", &CaseDuplicateEvidenceIdempotency);
     cases.Run("restart preserves ISSUED and never reopens CONSUMED", &CaseRestartPreservesNonceState);
+    cases.Run("manifest records an unreadable directory", &CaseManifestRecordsUnreadableDirectory);
+    cases.Run("manifest refuses non-canonical bytes", &CaseManifestRefusesNonCanonicalBytes);
     cases.Print();
 
     std::error_code ec;

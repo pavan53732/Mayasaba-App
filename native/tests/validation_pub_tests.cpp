@@ -9,6 +9,8 @@
 #include "../Mayasaba/EvidenceEngine.h"
 #include "../Mayasaba/ValidationRepairEngine.h"
 #include "../Mayasaba/PublicationJournal.h"
+#include "../Mayasaba/RepositoryManifest.h"
+#include "../Mayasaba/RuntimeSchemaValidator.h"
 #include "../Mayasaba/CanonicalJson.h"
 #include "../Mayasaba/NativeIds.h"
 #include "../Mayasaba/Sha256Hex.h"
@@ -38,6 +40,8 @@ namespace
     using namespace mayasaba::evidence;
     using namespace mayasaba::validation;
     using namespace mayasaba::publication;
+    using namespace mayasaba::manifest;
+    using namespace mayasaba::schema;
 
     int gPassed = 0;
     std::vector<std::string> gFailures;
@@ -858,6 +862,356 @@ namespace
         EXPECT(refusedHook.published());
         EXPECT(refusedHook.diffCaptureDiagnosticEn == "Capture was intentionally skipped by the test.");
     }
+
+    // ------------------------------------------------------------------
+    // CB-12: Bounded, deterministic, reparse-safe RepositoryManifest
+    // ------------------------------------------------------------------
+    void TestRepositoryManifestBoundedAndReparseSafe()
+    {
+        TempDirGuard sandbox("cb12_manifest");
+        fs::path repo = sandbox.root / "repo";
+        fs::create_directories(repo / "src");
+        fs::create_directories(repo / ".git" / "objects");
+        fs::create_directories(repo / "obj" / "x64");
+        fs::create_directories(repo / "bin" / "Release");
+        fs::create_directories(repo / ".vs" / "cache");
+        fs::create_directories(repo / "node_modules" / "pkg");
+
+        WriteTextFile(repo / "README.md", "# Mayasaba Test Repo\n");
+        WriteTextFile(repo / "src" / "main.cpp", "int main() { return 0; }\n");
+        WriteTextFile(repo / ".git" / "HEAD", "ref: refs/heads/main\n");
+        WriteTextFile(repo / "obj" / "x64" / "temp.obj", "OBJDATA");
+        WriteTextFile(repo / "bin" / "Release" / "app.exe", "EXEDATA");
+        WriteTextFile(repo / ".vs" / "cache" / "state.bin", "VSDATA");
+        WriteTextFile(repo / "node_modules" / "pkg" / "index.js", "module.exports = {};");
+
+        std::string const projId = NewUuid();
+        RepositoryManifest m1 = RepositoryManifestBuilder::Build(projId, 1, repo);
+        RepositoryManifest m2 = RepositoryManifestBuilder::Build(projId, 1, repo);
+
+        EXPECT(m1.rootValid);
+        EXPECT(m1.coverageStatus == ManifestCoverageStatus::Complete);
+        EXPECT(m1.entries.size() == 2);
+        EXPECT(m1.entries[0].relativePath == "README.md");
+        EXPECT(m1.entries[1].relativePath == "src/main.cpp");
+        EXPECT(m1.entries[0].coverageState == FileCoverageState::ContentInspected);
+        EXPECT(m1.entries[0].sha256.size() == 64);
+        EXPECT(!m1.entries[0].fileIdentity.empty());
+        EXPECT(m1.excludedDirectories.size() == 5);
+
+        // Deterministic canonical JSON & digest across repeated builds and all 3 CLIs
+        EXPECT(m1.manifestDigest.size() == 64);
+        EXPECT(m1.manifestJson == m2.manifestJson);
+        EXPECT(m1.manifestDigest == m2.manifestDigest);
+
+        auto assignments = RepositoryManifestBuilder::FreezeAllThreeAssignments(m1);
+        EXPECT(assignments.size() == 3);
+        EXPECT(assignments[0].cliKey == "hermes");
+        EXPECT(assignments[1].cliKey == "kilo-code");
+        EXPECT(assignments[2].cliKey == "claude-code");
+        EXPECT(assignments[0].manifestDigest == m1.manifestDigest);
+        EXPECT(assignments[1].manifestDigest == m1.manifestDigest);
+        EXPECT(assignments[2].manifestDigest == m1.manifestDigest);
+
+        // Controller-recomputed coverage rejects tampered digest
+        RepositoryManifest tampered = m1;
+        tampered.manifestDigest[0] = (tampered.manifestDigest[0] == 'a') ? 'b' : 'a';
+        std::string recomputeReason;
+        EXPECT(RepositoryManifestBuilder::RecomputeCoverage(tampered, recomputeReason) == ManifestCoverageStatus::Blocked);
+
+        // Bounded truncation (maxFiles = 1)
+        ManifestLimits tight;
+        tight.maxFiles = 1;
+        RepositoryManifest trunc = RepositoryManifestBuilder::Build(projId, 1, repo, tight);
+        EXPECT(trunc.truncated);
+        EXPECT(trunc.coverageStatus == ManifestCoverageStatus::BoundedTruncated);
+        EXPECT(trunc.entries.size() == 1);
+
+        // NTFS junction / reparse point exclusion
+        fs::path outsideTarget = sandbox.root / "outside_secret";
+        fs::create_directories(outsideTarget);
+        WriteTextFile(outsideTarget / "secret.txt", "TOP_SECRET_OUTSIDE");
+        fs::path junctionPath = repo / "linked_outside";
+
+        std::string cmdArgs = "cmd.exe /c mklink /J \"" + PathToUtf8(junctionPath) + "\" \"" + PathToUtf8(outsideTarget) + "\"";
+        std::wstring wCmd(cmdArgs.begin(), cmdArgs.end());
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        BOOL created = CreateProcessW(
+            CmdExePath().c_str(), wCmd.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, repo.c_str(), &si, &pi);
+        EXPECT(created == TRUE);
+        WaitForSingleObject(pi.hProcess, 10000);
+        DWORD mkExit = 1;
+        GetExitCodeProcess(pi.hProcess, &mkExit);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        EXPECT(mkExit == 0);
+
+        RepositoryManifest rep = RepositoryManifestBuilder::Build(projId, 1, repo);
+        EXPECT(rep.reparsePointsRejected >= 1);
+        EXPECT(rep.coverageStatus == ManifestCoverageStatus::Blocked);
+        for (auto const& e : rep.entries)
+        {
+            EXPECT(e.relativePath.find("secret.txt") == std::string::npos);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CB-14: Closed-shape runtime JSON schema conformance (5 v1 schemas)
+    // ------------------------------------------------------------------
+    void TestRuntimeSchemaConformanceAllFiveSchemas()
+    {
+        std::string const u1 = "11111111-1111-4111-8111-111111111111";
+        std::string const u2 = "22222222-2222-4222-8222-222222222222";
+        std::string const u3 = "33333333-3333-4333-8333-333333333333";
+        std::string const u4 = "44444444-4444-4444-8444-444444444444";
+        std::string const h1(64, 'a');
+        std::string const ts = "2026-12-16T20:00:00.000Z";
+
+        // 1. CommandEnvelope
+        std::string const validCmd =
+            "{\"contract_version\":\"1.0.0\",\"command_id\":\"" + u1 + "\","
+            "\"command_type\":\"BindProjectRoot\",\"owner\":\"PROJECT_SERVICE\","
+            "\"operation\":{\"operation_id\":\"" + u2 + "\",\"idempotency_key\":\"op-bind-project-0001\","
+            "\"project_id\":\"" + u3 + "\",\"approved_epoch\":\"0\",\"issued_at_utc\":\"" + ts + "\","
+            "\"active_deadline_ms\":\"30000\"},"
+            "\"expected_record_version\":\"0\","
+            "\"authority\":[{\"authority_type\":\"USER_ACTION\",\"authority_id\":\"" + u4 + "\","
+            "\"authority_revision\":\"1\",\"scope_digest\":\"" + h1 + "\"}],"
+            "\"payload\":{\"root\":\"C:/proj\"},\"payload_digest\":\"" + h1 + "\"}";
+        EXPECT(RuntimeSchemaValidator::ValidateCommandEnvelope(validCmd).ok());
+
+        // 2. WorkRequest
+        std::string const validWr =
+            "{\"contract_version\":\"1.0.0\",\"work_request_id\":\"" + u1 + "\","
+            "\"project_id\":\"" + u2 + "\",\"contribution_id\":\"" + u3 + "\","
+            "\"operation_id\":\"" + u4 + "\",\"idempotency_key\":\"wr-req-idemp-00001\","
+            "\"approved_epoch\":\"1\",\"context_digest\":\"" + h1 + "\","
+            "\"normalized_scope\":\"Implement bounded manifest\",\"requirement_ids\":[\"" + u1 + "\"],"
+            "\"decision_ids\":[],\"status\":\"AUTHORIZED\",\"created_at_utc\":\"" + ts + "\"}";
+        EXPECT(RuntimeSchemaValidator::ValidateWorkRequest(validWr).ok());
+
+        // 3. TaskContract
+        std::string const validTc =
+            "{\"contract_version\":\"1.0.0\",\"task_id\":\"" + u1 + "\","
+            "\"project_id\":\"" + u2 + "\",\"work_request_id\":\"" + u3 + "\","
+            "\"approved_epoch\":\"1\",\"graph_revision\":\"1\",\"snapshot_digest\":\"" + h1 + "\","
+            "\"assigned_cli\":\"HERMES_AGENT\",\"objective_en\":\"Build manifest module\","
+            "\"allowed_read_paths\":[\"src/\"],\"allowed_write_paths\":[\"src/m.cpp\"],"
+            "\"forbidden_paths\":[\".git/\"],\"criterion_ids\":[\"CRIT-1\"],"
+            "\"contract_digest\":\"" + h1 + "\"}";
+        EXPECT(RuntimeSchemaValidator::ValidateTaskContract(validTc).ok());
+
+        // 4. ValidationVerdict
+        std::string const validVv =
+            "{\"contract_version\":\"1.0.0\",\"matrix_id\":\"" + u1 + "\","
+            "\"project_id\":\"" + u2 + "\",\"task_id\":\"" + u3 + "\",\"attempt_id\":\"" + u4 + "\","
+            "\"work_kind\":\"SOFTWARE_CODE\",\"criterion_id\":\"CRIT-1\","
+            "\"oracle_class\":\"UNIT_INTEGRATION_TEST\",\"verdict\":\"PASS\",\"blocking\":true,"
+            "\"manifest_digest\":\"" + h1 + "\",\"failure_class\":\"NONE\",\"observed_at_utc\":\"" + ts + "\"}";
+        EXPECT(RuntimeSchemaValidator::ValidateValidationVerdict(validVv).ok());
+
+        // 5. DeliverySummary
+        std::string const validDs =
+            "{\"contract_version\":\"1.0.0\",\"summary_id\":\"" + u1 + "\","
+            "\"publication_id\":\"" + u2 + "\",\"project_id\":\"" + u3 + "\",\"task_id\":\"" + u4 + "\","
+            "\"attempt_id\":\"" + u1 + "\",\"disposition\":\"PUBLISHED\","
+            "\"card_title_en\":\"Published 1 file\",\"summary_en\":\"Verified post-publication SHA-256.\","
+            "\"artifacts\":[{\"relative_path\":\"src/m.cpp\",\"sha256\":\"" + h1 + "\","
+            "\"byte_size\":\"128\",\"verified_post_publication\":true}],"
+            "\"validation_verdicts\":[{\"criterion_id\":\"CRIT-1\",\"oracle_class\":\"UNIT_INTEGRATION_TEST\","
+            "\"verdict\":\"PASS\",\"blocking\":true,\"diagnostic_en\":\"All tests passed.\"}],"
+            "\"published_at_utc\":\"" + ts + "\"}";
+        EXPECT(RuntimeSchemaValidator::ValidateDeliverySummary(validDs).ok());
+
+        // Negative cases:
+        // (a) Missing required field
+        std::string missingField =
+            "{\"contract_version\":\"1.0.0\",\"work_request_id\":\"" + u1 + "\"}";
+        auto rMissing = RuntimeSchemaValidator::ValidateWorkRequest(missingField);
+        EXPECT(!rMissing.ok() && rMissing.errorCode == "SCHEMA_INVALID");
+
+        // (b) Unknown extra key (closed schema)
+        std::string extraKey = validWr;
+        extraKey.pop_back();
+        extraKey += ",\"unexpected_extra\":123}";
+        auto rExtra = RuntimeSchemaValidator::ValidateWorkRequest(extraKey);
+        EXPECT(!rExtra.ok() && rExtra.errorCode == "SCHEMA_INVALID");
+
+        // (c) Invalid enum value
+        std::string badEnum = validVv;
+        auto pos = badEnum.find("\"PASS\"");
+        EXPECT(pos != std::string::npos);
+        badEnum.replace(pos, 6, "\"MAYBE\"");
+        auto rEnum = RuntimeSchemaValidator::ValidateValidationVerdict(badEnum);
+        EXPECT(!rEnum.ok() && rEnum.errorCode == "SCHEMA_INVALID");
+
+        // (d) Invalid hex SHA-256 length
+        std::string badSha = validTc;
+        auto shaPos = badSha.find(h1);
+        EXPECT(shaPos != std::string::npos);
+        badSha.replace(shaPos, 64, "deadbeef");
+        auto rSha = RuntimeSchemaValidator::ValidateTaskContract(badSha);
+        EXPECT(!rSha.ok() && rSha.errorCode == "SCHEMA_INVALID");
+
+        // (e) Invalid UTC calendar date (Feb 31)
+        std::string badTs = validDs;
+        auto tsPos = badTs.find(ts);
+        EXPECT(tsPos != std::string::npos);
+        badTs.replace(tsPos, ts.size(), "2026-02-31T20:00:00.000Z");
+        auto rTs = RuntimeSchemaValidator::ValidateDeliverySummary(badTs);
+        EXPECT(!rTs.ok() && rTs.errorCode == "SCHEMA_INVALID");
+
+        // (f) Out-of-range integer (graph_revision == 0, min is 1)
+        std::string badInt = validTc;
+        auto grPos = badInt.find("\"graph_revision\":\"1\"");
+        EXPECT(grPos != std::string::npos);
+        badInt.replace(grPos, 20, "\"graph_revision\":\"0\"");
+        auto rInt = RuntimeSchemaValidator::ValidateTaskContract(badInt);
+        EXPECT(!rInt.ok() && rInt.errorCode == "SCHEMA_INVALID");
+
+        // (g) Unsupported contract_version
+        std::string badVer = validCmd;
+        auto verPos = badVer.find("\"1.0.0\"");
+        EXPECT(verPos != std::string::npos);
+        badVer.replace(verPos, 7, "\"2.0.0\"");
+        auto rVer = RuntimeSchemaValidator::ValidateCommandEnvelope(badVer);
+        EXPECT(!rVer.ok() && rVer.errorCode == "CONTRACT_VERSION_UNSUPPORTED");
+    }
+
+    // ------------------------------------------------------------------
+    // CB-05: Bounded repair driver stops on 3rd identical signature & reruns regressions
+    // ------------------------------------------------------------------
+    void TestRepairLoopThirdIdenticalSignatureAndRegression()
+    {
+        TempDirGuard sandbox("cb05_repair");
+        fs::path staged = sandbox.root / "staged";
+        fs::create_directories(staged);
+
+        WriteTextFile(staged / "app.txt", "BROKEN\n");
+        WriteTextFile(staged / "reg.txt", "REGRESSION_OK\n");
+        WriteTextFile(staged / "check_app.cmd",
+            "@echo off\r\n"
+            "findstr /C:\"FIXED\" app.txt >nul\r\n"
+            "if errorlevel 1 exit /b 1\r\n"
+            "exit /b 0\r\n");
+        WriteTextFile(staged / "check_reg.cmd",
+            "@echo off\r\n"
+            "findstr /C:\"REGRESSION_OK\" reg.txt >nul\r\n"
+            "if errorlevel 1 exit /b 9\r\n"
+            "exit /b 0\r\n");
+
+        ValidationCriterion appCrit;
+        appCrit.criterionId = "CRIT-APP";
+        appCrit.oracleClass = OracleClass::UnitIntegrationTest;
+        appCrit.applicableWorkKind = WorkKind::SoftwareCode;
+        appCrit.targetRelativePaths = { "app.txt", "check_app.cmd" };
+        CommandOracleSpec appCmd;
+        appCmd.executablePath = CmdExePath();
+        appCmd.arguments = L"/c .\\check_app.cmd";
+        appCmd.expectedExitCode = 0;
+        appCrit.commandSpec = appCmd;
+
+        ValidationCriterion regCrit;
+        regCrit.criterionId = "CRIT-REG";
+        regCrit.oracleClass = OracleClass::UnitIntegrationTest;
+        regCrit.applicableWorkKind = WorkKind::SoftwareCode;
+        regCrit.targetRelativePaths = { "reg.txt", "check_reg.cmd" };
+        CommandOracleSpec regCmd;
+        regCmd.executablePath = CmdExePath();
+        regCmd.arguments = L"/c .\\check_reg.cmd";
+        regCmd.expectedExitCode = 0;
+        regCrit.commandSpec = regCmd;
+
+        CollectionRequest creq;
+        creq.projectId = NewUuid();
+        creq.taskId = NewUuid();
+        creq.attemptId = NewUuid();
+        creq.fencingVersion = 1;
+        creq.workspaceRoot = staged;
+        creq.relativePaths = { "app.txt", "reg.txt", "check_app.cmd", "check_reg.cmd" };
+
+        // Case 1: Stop on 3rd identical failure signature with attempt persistence
+        RepairPolicy cb05Policy;
+        cb05Policy.maxRepairAttempts = 5;
+        cb05Policy.stopOnRepeatedSignature = true;
+        cb05Policy.maxIdenticalSignatures = 3;
+
+        std::vector<RepairAttemptRecord> persistedRecords;
+        RepairLoopResult res3 = ValidationRepairEngine::RunBoundedRepairLoop(
+            creq,
+            WorkKind::SoftwareCode,
+            { appCrit, regCrit },
+            cb05Policy,
+            [](FailureDiagnostic const&, std::size_t attemptNum, std::vector<RepairAttemptRecord> const&)
+            {
+                RepairProposalResult prop;
+                prop.proposed = true;
+                prop.hypothesis.summaryEn = "Distinct no-op hypothesis #" + std::to_string(attemptNum);
+                prop.hypothesis.expectedEffectEn = "Verify 3rd identical signature halt.";
+                prop.applyEdits = [](fs::path const&, std::string&) { return true; };
+                return prop;
+            },
+            {},
+            [&](RepairAttemptRecord const& rec, std::string&)
+            {
+                persistedRecords.push_back(rec);
+                return true;
+            });
+
+        EXPECT(res3.finalState == RepairState::Blocked);
+        EXPECT(res3.attemptsExecuted == 3);
+        EXPECT(persistedRecords.size() == 3);
+        EXPECT(res3.attempts[0].persisted && res3.attempts[0].sameSignatureAttemptCount == 1);
+        EXPECT(res3.attempts[1].persisted && res3.attempts[1].sameSignatureAttemptCount == 2);
+        EXPECT(res3.attempts[2].persisted && res3.attempts[2].sameSignatureAttemptCount == 3);
+
+        // Case 2: Repair fixes CRIT-APP but breaks regression check CRIT-REG -> caught by rerun
+        RepairPolicy regPolicy;
+        regPolicy.maxRepairAttempts = 2;
+        regPolicy.stopOnRepeatedSignature = true;
+        regPolicy.maxIdenticalSignatures = 3;
+
+        RepairLoopResult regRes = ValidationRepairEngine::RunBoundedRepairLoop(
+            creq,
+            WorkKind::SoftwareCode,
+            { appCrit, regCrit },
+            regPolicy,
+            [](FailureDiagnostic const&, std::size_t attemptNum, std::vector<RepairAttemptRecord> const&)
+            {
+                RepairProposalResult prop;
+                prop.proposed = true;
+                if (attemptNum == 1)
+                {
+                    prop.hypothesis.summaryEn = "Fix app.txt (accidentally breaks reg.txt)";
+                    prop.hypothesis.expectedEffectEn = "CRIT-APP passes.";
+                    prop.applyEdits = [](fs::path const& root, std::string&)
+                    {
+                        WriteTextFile(root / "app.txt", "FIXED\n");
+                        WriteTextFile(root / "reg.txt", "REGRESSION_BROKEN\n");
+                        return true;
+                    };
+                }
+                else
+                {
+                    prop.hypothesis.summaryEn = "Restore reg.txt while keeping app.txt fixed";
+                    prop.hypothesis.expectedEffectEn = "Both CRIT-APP and CRIT-REG pass.";
+                    prop.applyEdits = [](fs::path const& root, std::string&)
+                    {
+                        WriteTextFile(root / "reg.txt", "REGRESSION_OK\n");
+                        return true;
+                    };
+                }
+                return prop;
+            });
+
+        EXPECT(regRes.succeeded());
+        EXPECT(regRes.attemptsExecuted == 2);
+        EXPECT(regRes.attempts[0].state == RepairState::Failed);
+        EXPECT(regRes.attempts[1].state == RepairState::Succeeded);
+    }
 }
 
 int main()
@@ -869,6 +1223,9 @@ int main()
     Run("M5-D", "Injected mid-publication interrupt recovers cleanly via rollback and resume", TestMidPublicationInterruptAndRecovery);
     Run("M5-E", "Successful publication verifies post-publication SHA-256 bytes and emits DeliverySummary", TestVerifiedPublicationAndDeliveryCard);
     Run("M5-F", "Diff capture happens at the publication boundary before staging cleanup", TestDiffCaptureBeforeStagingCleanup);
+    Run("CB-12", "RepositoryManifest builds bounded, deterministic, reparse-safe manifests", TestRepositoryManifestBoundedAndReparseSafe);
+    Run("CB-14", "RuntimeSchemaValidator enforces closed-shape v1 schema conformance", TestRuntimeSchemaConformanceAllFiveSchemas);
+    Run("CB-05", "Bounded repair driver stops on 3rd identical signature and reruns regressions", TestRepairLoopThirdIdenticalSignatureAndRegression);
 
     std::cout << "\nSummary: " << gPassed << " passed, " << gFailures.size() << " failed.\n";
     for (auto const& fail : gFailures)

@@ -17,6 +17,7 @@ param(
     [string]$BaselineMsiPath = "",
     [string]$UpgradeMsiPath = "",
     [string]$WixExe = "$env:USERPROFILE\.dotnet\tools\wix.exe",
+    [string]$LogDir = "",
     [switch]$ExecuteLiveInstall
 )
 
@@ -24,6 +25,14 @@ $ErrorActionPreference = "Stop"
 
 $installerDir = $PSScriptRoot
 $repoRoot = (Resolve-Path (Join-Path $installerDir "..\..")).Path
+if ([string]::IsNullOrWhiteSpace($LogDir)) {
+    $LogDir = Join-Path $installerDir "out"
+}
+if (-not (Test-Path $LogDir)) {
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+}
+$LogDir = (Resolve-Path $LogDir).Path
+$retainedLogDir = Join-Path $LogDir ("lifecycle-" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 if ([string]::IsNullOrWhiteSpace($PayloadDir)) {
     $PayloadDir = Join-Path $repoRoot "native\Mayasaba\bin\x64\Release"
 }
@@ -145,7 +154,11 @@ public static class MayasabaTrustVerifier {
                 dwUnionChoice = 1,       // WTD_CHOICE_FILE
                 pFile = pFi,
                 dwStateAction = 1,       // WTD_STATEACTION_VERIFY
-                dwProvFlags = 0x00000010 // WTD_SAFER_FLAG
+                // 0x10 is WTD_REVOCATION_CHECK_NONE, not WTD_SAFER_FLAG (0x100). Kept
+                // deliberately: the check verifies local Authenticode trust and must not
+                // depend on network revocation availability; fdwRevocationChecks is
+                // already WTD_REVOKE_NONE above.
+                dwProvFlags = 0x00000010
             };
             int hr = WinVerifyTrust(IntPtr.Zero, action, ref wtd);
             wtd.dwStateAction = 2; // WTD_STATEACTION_CLOSE
@@ -632,11 +645,26 @@ finally {
     $prodWalAfter = Get-OptionalFileHash $prodWal
     $prodShmAfter = Get-OptionalFileHash $prodShm
     Write-Host "`nProd DB After    : $prodDbAfter"
-    # $stageRoot holds every raw msiexec/WiX log from this run, including the live-install
-    # logs when -ExecuteLiveInstall was used. Deleting it here means a PASS printed above
-    # cannot be re-checked afterwards: copy the logs out before the run ends if they are
-    # evidence that must be retained.
-    Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
+
+    # Retain every raw msiexec/WiX log (including live-install logs when
+    # -ExecuteLiveInstall was used) before the staging tree is removed, so a PASS
+    # printed above can still be re-checked afterwards.
+    if (Test-Path $stageRoot) {
+        $logFiles = @(Get-ChildItem -Path $stageRoot -Recurse -File -Filter *.log -ErrorAction SilentlyContinue)
+        if ($logFiles.Count -gt 0) {
+            foreach ($lf in $logFiles) {
+                $relLog = $lf.FullName.Substring($stageRoot.Length).TrimStart('\')
+                $destLog = Join-Path $retainedLogDir $relLog
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destLog) | Out-Null
+                Copy-Item -Path $lf.FullName -Destination $destLog -Force
+            }
+            Write-Host "Retained logs    : $retainedLogDir ($($logFiles.Count) file(s))"
+        } else {
+            Write-Host "Retained logs    : none produced (no .log files under $stageRoot)"
+        }
+        Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
+    }
+
     if ($prodDbBefore -ne $prodDbAfter -or $prodWalBefore -ne $prodWalAfter -or $prodShmBefore -ne $prodShmAfter) {
         throw "CRITICAL: Production database files changed! db=($prodDbBefore->$prodDbAfter) wal=($prodWalBefore->$prodWalAfter) shm=($prodShmBefore->$prodShmAfter)"
     }

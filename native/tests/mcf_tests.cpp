@@ -240,6 +240,50 @@ namespace
         EXPECT(original->resultKind == delivery::ResultKind::Committed);
     }
 
+    // A recipient is one item, but the durable encoding joins recipients with
+    // '\n'. Without a control-character refusal, "a\nb" is written as one
+    // recipient and read back as two, so identity and duplicate checking see
+    // different items than were stored.
+    void TestEnvelopeRecipientsRefuseControlCharacters(fs::path const& root)
+    {
+        std::string const project = Uuid("recipient.control.project");
+        auto envelope = MakeEnvelope("recipient.control.env", 1, project, "project:" + project);
+
+        envelope.recipients = { std::string("hermes\nkilo") };
+        EXPECT(delivery::Validate(envelope) == delivery::EnvelopeError::RecipientControlCharacter);
+        for (char const control : { '\t', '\r', '\0', '\x1f', '\x7f' })
+        {
+            envelope.recipients = { std::string("agent") + control };
+            EXPECT(delivery::Validate(envelope) == delivery::EnvelopeError::RecipientControlCharacter);
+        }
+
+        // Non-control text remains accepted, including multi-byte UTF-8 whose
+        // bytes are all >= 0x80 (the C0 check must not mistake them).
+        envelope.recipients = { "hermes-agent", std::string("agent") + "\xC3\xA9" };
+        EXPECT(delivery::Validate(envelope) == delivery::EnvelopeError::None);
+
+        // The refusal is on the write path, not only in the pure validator: a
+        // control-bearing recipient is never persisted, and an ordinary
+        // multi-recipient envelope still round-trips as exactly two items.
+        Storage store(root / "recipient-control.db");
+        auto const refused = MakeEnvelope("recipient.control.bad", 1, project, "project:" + project);
+        auto bad = refused;
+        bad.recipients = { std::string("hermes\nkilo") };
+        bool threw = false;
+        try { Enqueue(store, bad, "recipient.control.bad.op"); }
+        catch (std::exception const&) { threw = true; }
+        EXPECT(threw);
+        EXPECT(store.QueuedOutbox(project).empty());
+
+        auto const good = MakeEnvelope("recipient.control.good", 2, project, "project:" + project);
+        auto withTwo = good;
+        withTwo.recipients = { "hermes-agent", "kilo-code" };
+        Enqueue(store, withTwo, "recipient.control.good.op");
+        auto const stored = store.LoadMcfOutboxEnvelope(withTwo.envelopeId);
+        EXPECT(stored.has_value());
+        EXPECT(stored->envelope.recipients.size() == 2);
+    }
+
     void TestEnqueueCommitFailureLeavesNoRows(fs::path const& root)
     {
         Storage store(root / "enqueue-failure.db");
@@ -899,6 +943,113 @@ namespace
         EXPECT(again.duplicate);
     }
 
+    // A prior receipt says an identity was used; it does not say the request is
+    // the same one. This is the Deliver-level counterpart of the store's
+    // canonical-bytes idempotency check, which the dispatcher's receipt
+    // pre-check used to bypass by classifying on result kind alone.
+    void TestDeliverIdempotencyComparesPayload(fs::path const& root)
+    {
+        Storage store(root / "deliver-idempotency.db");
+        std::string const project = Uuid("deliver.idem.project");
+        mcf::McfDispatcher dispatcher(store);
+
+        mcf::DispatchRequest request;
+        request.projectId = project;
+        request.approvedEpoch = "1";
+        request.sessionId = "session-1";
+        request.contributionId = "contribution-1";
+        request.contextDigest = "context-1";
+        request.operationKey = "deliver.idem.op";
+        request.orderingScope = "deliver-idem:" + project;
+        request.recipient = "hermes-agent";
+        request.payloadType = "TestPrompt";
+        request.payload = "{\"prompt\":\"first\"}";
+
+        int invocations = 0;
+        auto const deliver = [&](McfOutboxRecord const&) -> mcf::DeliveryAttempt
+        {
+            ++invocations;
+            mcf::DeliveryAttempt attempt;
+            attempt.ok = true;
+            attempt.responseText = "An English reply.";
+            return attempt;
+        };
+
+        auto const first = dispatcher.Deliver(request, deliver);
+        EXPECT(first.delivered);
+        EXPECT(invocations == 1);
+
+        // Same identity, same canonical bytes: a duplicate, sent once.
+        auto const repeat = dispatcher.Deliver(request, deliver);
+        EXPECT(repeat.duplicate);
+        EXPECT(!repeat.delivered);
+        EXPECT(invocations == 1);
+
+        // Same identity, different payload: an idempotency conflict. It must
+        // not be reported as a duplicate, which would hide the reuse.
+        auto different = request;
+        different.payload = "{\"prompt\":\"second\"}";
+        auto const conflict = dispatcher.Deliver(different, deliver);
+        EXPECT(!conflict.duplicate);
+        EXPECT(!conflict.delivered);
+        EXPECT(invocations == 1);
+        EXPECT(conflict.errorEn.find("different input") != std::string::npos);
+
+        // The original delivery is unchanged, and the conflict probe consumed
+        // no ordering sequence: a burned number is a permanent gap that holds
+        // every later envelope in the scope.
+        EXPECT(store.LoadMcfOutboxEnvelope(first.envelopeId).has_value());
+        EXPECT(store.NextMcfOutboxSequence(request.orderingScope) == 2);
+    }
+
+    // Two deliveries in one caller ordering scope must not both write reply
+    // sequence 1 into the same reply scope: the inbox refuses the second as a
+    // SEQUENCE_CONFLICT and its prompt is dead-lettered.
+    void TestDispatcherReplyScopesAreUniquePerDelivery(fs::path const& root)
+    {
+        Storage store(root / "dispatcher-reply-scope.db");
+        std::string const project = Uuid("dispatcher.reply.project");
+        mcf::McfDispatcher dispatcher(store);
+
+        mcf::DispatchRequest request;
+        request.projectId = project;
+        request.approvedEpoch = "1";
+        request.sessionId = "session-1";
+        request.contributionId = "contribution-1";
+        request.contextDigest = "context-1";
+        request.operationKey = "dispatcher.reply.op1";
+        request.orderingScope = "dispatcher-reply:" + project;
+        request.recipient = "hermes-agent";
+        request.payloadType = "TestPrompt";
+        request.payload = "{\"prompt\":\"first\"}";
+
+        auto const deliver = [](McfOutboxRecord const&) -> mcf::DeliveryAttempt
+        {
+            mcf::DeliveryAttempt attempt;
+            attempt.ok = true;
+            attempt.responseText = "An English reply.";
+            return attempt;
+        };
+
+        auto const first = dispatcher.Deliver(request, deliver);
+        EXPECT(first.delivered);
+        request.operationKey = "dispatcher.reply.op2";
+        request.payload = "{\"prompt\":\"second\"}";
+        auto const second = dispatcher.Deliver(request, deliver);
+        EXPECT(second.delivered);
+        EXPECT(!second.deadLettered);
+
+        auto const firstReply = store.LoadMcfInboxReceipt(first.responseEnvelopeId);
+        auto const secondReply = store.LoadMcfInboxReceipt(second.responseEnvelopeId);
+        EXPECT(firstReply.has_value());
+        EXPECT(secondReply.has_value());
+        // Each reply scope names its own outbound envelope, so the two cannot
+        // collide and neither is ambiguous when read back.
+        EXPECT(firstReply->orderingScope.find(first.envelopeId) != std::string::npos);
+        EXPECT(secondReply->orderingScope.find(second.envelopeId) != std::string::npos);
+        EXPECT(firstReply->orderingScope != secondReply->orderingScope);
+    }
+
     void TestDispatcherExpiryOnlyDisposableAfterFiveMinutes(fs::path const& root)
     {
         fs::path const path = root / "dispatcher-expiry.db";
@@ -1208,6 +1359,7 @@ int main()
     Case const cases[] = {
         { "enqueue persists outbox and receipt", TestEnqueuePersistsOutboxAndReceipt },
         { "enqueue idempotency: duplicate and conflict", TestEnqueueIdempotency },
+        { "envelope recipients refuse control characters", TestEnvelopeRecipientsRefuseControlCharacters },
         { "enqueue commit failure leaves no rows", TestEnqueueCommitFailureLeavesNoRows },
         { "inbox duplicate admission", TestInboxDuplicateAdmission },
         { "inbox conflicting identity", TestInboxConflictingIdentity },
@@ -1224,6 +1376,8 @@ int main()
         { "dispatcher defaults are the registered bounds", TestDispatcherRegisteredBounds },
         { "dispatcher replay is explicit, linked and durable", TestDispatcherReplayIsExplicitLinkedAndDurable },
         { "dispatcher delivers a replay successor", TestDispatcherDeliversReplaySuccessor },
+        { "deliver idempotency compares request bytes", TestDeliverIdempotencyComparesPayload },
+        { "dispatcher reply scopes are unique per delivery", TestDispatcherReplyScopesAreUniquePerDelivery },
         { "dispatcher expiry: disposable only, five-minute bound", TestDispatcherExpiryOnlyDisposableAfterFiveMinutes },
         { "dispatcher supersede marks and scopes", TestDispatcherSupersedeMarksAndScopes },
         { "reconcile a row left SENDING by an interruption", TestReconcileSendingAfterInterruption },

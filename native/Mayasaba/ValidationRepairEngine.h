@@ -262,6 +262,7 @@ namespace mayasaba::validation
     {
         std::size_t maxRepairAttempts{ 3 };
         bool stopOnRepeatedSignature{ true };
+        std::size_t maxIdenticalSignatures{ 1 }; // Set to 3 for CB-05 WorkflowCoordinator driver
         bool allowToolchainRepair{ false };
     };
 
@@ -274,6 +275,8 @@ namespace mayasaba::validation
         bool editsApplied{ false };
         AcceptanceEvidenceMatrix postRepairMatrix;
         bool improved{ false };
+        std::size_t sameSignatureAttemptCount{ 0 };
+        bool persisted{ false };
         std::string failureSignature;
         std::string summaryEn;
     };
@@ -294,6 +297,10 @@ namespace mayasaba::validation
         FailureDiagnostic const& diagnostic,
         std::size_t attemptNumber,
         std::vector<RepairAttemptRecord> const& history)>;
+
+    using RepairAttemptPersistCallback = std::function<bool(
+        RepairAttemptRecord const& record,
+        std::string& errorEn)>;
 
     class ValidationRepairEngine
     {
@@ -336,12 +343,15 @@ namespace mayasaba::validation
         // Runs bounded, hypothesis-driven repair cycles until all blocking criteria pass,
         // budget is exhausted, a non-repairable fault/conflict is encountered, or an
         // identical failure signature repeats without progress.
+        // Optional `persistAttempt` is invoked after each attempt record is produced
+        // (Diagnose -> Hypothesis -> Rerun failed + regression checks -> Persist).
         static RepairLoopResult RunBoundedRepairLoop(
             evidence::CollectionRequest const& collectionRequest,
             WorkKind workKind,
             std::vector<ValidationCriterion> const& criteria,
             RepairPolicy const& policy,
             RepairProposalCallback const& proposeRepair,
-            std::vector<std::string> const& externalDisagreements = {});
+            std::vector<std::string> const& externalDisagreements = {},
+            RepairAttemptPersistCallback const& persistAttempt = {});
     };
 }
