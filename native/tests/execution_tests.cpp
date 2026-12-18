@@ -2,7 +2,7 @@
 //
 // Gate A (A-1..A-11): process launch, cancellation, and crash cleanup across an
 // owned process tree (AGENTS.md §14 prototype 2).
-// Gate B/C (C-1..C-6): OS-level access boundary confinement (RestrictedLowIntegrity,
+// Gate B/C (C-1..C-7): OS-level access boundary confinement (RestrictedLowIntegrity,
 // AppContainer, PolicyEngine fail-closed enforcement, CliAdapters end-to-end
 // confinement, and real machine CLI confinement compatibility).
 
@@ -1026,6 +1026,84 @@ namespace
     }
 
     // ----------------------------------------------------------------------
+    // C-7: the explicit development override is opt-in, exact, and truthful
+    // ----------------------------------------------------------------------
+    struct ScopedEnvVar
+    {
+        std::wstring name;
+        std::wstring previous;
+        bool hadPrevious{ false };
+        ScopedEnvVar(std::wstring n, std::wstring const& value) : name(std::move(n))
+        {
+            wchar_t buf[256]{};
+            DWORD const len = GetEnvironmentVariableW(name.c_str(), buf, 256);
+            if (len > 0)
+            {
+                previous.assign(buf, len);
+                hadPrevious = true;
+            }
+            SetEnvironmentVariableW(name.c_str(), value.c_str());
+        }
+        ~ScopedEnvVar()
+        {
+            SetEnvironmentVariableW(name.c_str(), hadPrevious ? previous.c_str() : nullptr);
+        }
+    };
+
+    void DevUnconfinedOverrideIsExplicitAndRecorded()
+    {
+        ScopedSandboxDir box(L"c7");
+        std::wstring const mockExe = Helper("mock_cli.exe");
+        std::string const mockSha = Sha256File(mockExe);
+        fs::path const canonTarget = box.canonicalRoot / L"dev-override.txt";
+
+        // 1. Only the exact value "1" enables the override; a mistyped variable
+        //    fails toward confinement, never away from it.
+        {
+            ScopedEnvVar off(L"MAYASABA_DEV_UNCONFINED", L"0");
+            EXPECT(!mayasaba::adapters::DevUnconfinedExecutionRequested());
+        }
+        {
+            ScopedEnvVar off(L"MAYASABA_DEV_UNCONFINED", L"");
+            EXPECT(!mayasaba::adapters::DevUnconfinedExecutionRequested());
+        }
+        {
+            ScopedEnvVar on(L"MAYASABA_DEV_UNCONFINED", L"1");
+            EXPECT(mayasaba::adapters::DevUnconfinedExecutionRequested());
+
+            // 2. Under the override the mock CLI runs with the caller's own
+            //    token: the canonical-root write that C-5 observed refused
+            //    (err=5) now succeeds, and the outcome records that no
+            //    confinement was applied and no proof exists.
+            mayasaba::adapters::InvocationRequest req;
+            req.cli = mayasaba::gateway::Cli::Hermes;
+            req.operationProfile = mayasaba::adapters::OperationProfile::ChatReadOnly;
+            req.confinementMode = ConfinementMode::RestrictedLowIntegrity; // replaced by the dev gate
+            req.allowNetwork = true;
+            req.executablePath = mockExe;
+            req.expectedSha256 = mockSha;
+            req.projectRoot = box.canonicalRoot.wstring();
+            req.executionDirectory = box.canonicalRoot.wstring();
+            req.projectId = "proj-c7";
+            req.prompt = "TRIGGER_CONFINEMENT_PROBE|CANONICAL_WRITE=" + NarrowPath(canonTarget);
+            auto const res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            EXPECT(res.ok);
+            EXPECT(res.devUnconfined);
+            EXPECT(res.confinementApplied == ConfinementMode::None);
+            EXPECT(!res.isRestrictedToken);
+            EXPECT(res.effectiveIntegrityRid != SECURITY_MANDATORY_LOW_RID);
+            EXPECT(!res.confinementProof.has_value());
+            EXPECT(Contains(res.responseText, "canonical(ok=1 err=0)"));
+            EXPECT(fs::exists(canonTarget));
+        }
+
+        // 3. The guard restored the environment: the override is off by default.
+        EXPECT(!mayasaba::adapters::DevUnconfinedExecutionRequested());
+        std::error_code ec;
+        fs::remove(canonTarget, ec);
+    }
+
+    // ----------------------------------------------------------------------
     // C-6: Real machine CLIs under RestrictedLowIntegrity (--version + optional live turn)
     // ----------------------------------------------------------------------
     void RealMachineClisUnderRestrictedLowIntegrity()
@@ -1203,6 +1281,7 @@ int main(int argc, char** argv)
     Run("C-4", "AppContainer blocks prohibited reads, outside writes, and network sockets (WSAEACCES)", AppContainerBlocksReadsWritesAndNetwork);
     Run("C-5", "CliAdapters::InvokeHeadlessTurn enforces OS confinement end-to-end", CliAdaptersInvokeHeadlessTurnConfined);
     Run("C-6", "real machine CLIs execute version probes under RestrictedLowIntegrity", RealMachineClisUnderRestrictedLowIntegrity);
+    Run("C-7", "the explicit development override is opt-in, exact, and recorded truthfully", DevUnconfinedOverrideIsExplicitAndRecorded);
 
     if (probeLiveClis)
     {

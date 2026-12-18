@@ -34,6 +34,18 @@ namespace mayasaba::adapters
 
     char const* OperationProfileText(OperationProfile) noexcept;
 
+    // Explicit, default-off development escape hatch. True only when the
+    // process environment holds MAYASABA_DEV_UNCONFINED=1 (exactly "1"; any
+    // other value, an absent variable or an over-long value is false).
+    //
+    // When true, InvokeHeadlessTurn launches the CLI with the caller's own
+    // token instead of an OS confinement boundary. That is a deliberate
+    // weakening of the product's containment guarantee, authorized for local
+    // development only: the invocation records `devUnconfined` and no
+    // confinement proof, and its result must never be cited as confined
+    // execution evidence. The default posture is unchanged.
+    bool DevUnconfinedExecutionRequested() noexcept;
+
     // ----------------------------------------------------------------------
     // Pure argument and protocol helpers
     // ----------------------------------------------------------------------
@@ -201,7 +213,9 @@ namespace mayasaba::adapters
         gateway::Cli cli{ gateway::Cli::Hermes };
         OperationProfile operationProfile{ OperationProfile::ChatReadOnly };
         bool workspaceWriteAuthorized{ false };
-        // OS-level confinement boundary; None is never admitted for agent profiles.
+        // OS-level confinement boundary. `None` is refused for agent profiles
+        // unless the explicit MAYASABA_DEV_UNCONFINED development override is
+        // active (see DevUnconfinedExecutionRequested above).
         kernel::ConfinementMode confinementMode{ kernel::ConfinementMode::RestrictedLowIntegrity };
         // When false, OS-level network denial is required (AppContainer only).
         bool allowNetwork{ true };
@@ -303,6 +317,11 @@ namespace mayasaba::adapters
         // before resuming it; absent means the invocation has no proof and must
         // not be reported as confined. It is not proof of effectiveness (I3).
         std::optional<policy::ConfinementProof> confinementProof;
+        // True only when MAYASABA_DEV_UNCONFINED=1 caused this invocation to run
+        // without an OS confinement boundary. It is a development marker, not a
+        // capability: `confinementProof` is empty and the observed token is the
+        // caller's own.
+        bool devUnconfined{ false };
     };
 
     struct SessionAdmissionCheck
@@ -331,7 +350,8 @@ namespace mayasaba::adapters
         std::wstring const& executionDirectory,
         OperationProfile profile = OperationProfile::ChatReadOnly,
         kernel::ConfinementMode confinementMode = kernel::ConfinementMode::RestrictedLowIntegrity,
-        bool allowNetwork = true);
+        bool allowNetwork = true,
+        bool devUnconfined = false);
 
     // Builds the controller-issued CLI argument string (without shell interpolation
     // or model/provider overrides) and verifies it contains no forbidden switches.

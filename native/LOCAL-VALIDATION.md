@@ -8432,3 +8432,15 @@ Artifact identity: `Mayasaba.exe` SHA-256 `8C8B7453ED7E3B8FEE30A09E2597E050A0341
 ### Remaining open/blocked items
 - `CB-18` (live three-CLI journey): `Claude Code CLI` passes confined `C-6` (`exit=0x0`, `il=4096`) and live `ChatReadOnly` turn, while `Hermes Agent CLI` (`ModuleNotFoundError: No module named 'hermes_bootstrap'`) and `Kilo Code CLI` (`lstat ...\@kilocode\cli` `EPERM`) remain blocked inside Python/Node under `RestrictedLowIntegrity` + `WRITE_RESTRICTED`.
 - `CB-15`, `CB-16` (user policy decisions), `CB-19` (OLE drag-drop foreground session), and `CB-20` (elevated/VM MSI lifecycle & signing) remain open/environment-blocked.
+
+## 69. Development unconfined override (2026-12-18)
+
+The user, as project owner, explicitly authorized a development-only escape from mandatory OS confinement for launched CLIs. It is implemented in `adapters::DevUnconfinedExecutionRequested()` (`native/Mayasaba/CliAdapters.cpp`), which reads `MAYASABA_DEV_UNCONFINED` and returns true only for the exact value `1`. `InvokeHeadlessTurn` is the single decision point: when the override is active it launches with `ConfinementMode::None` and `requireConfinement=false`, skips the request-only confinement policy check, records no `ConfinementProof`, and sets `InvocationOutcome::devUnconfined`. Every caller inherits the decision, so no call site can select it individually.
+
+Default-off was proven: absent, empty and `0` all read false. Under the override the mock CLI wrote to the canonical project root that C-5 observes refused under confinement, and the outcome recorded `confinementApplied=None`, `isRestrictedToken=false`, an integrity level not below Low, and no proof. The test guard restores the environment.
+
+- Command: `mayasaba-build.cmd native\tests\execution_tests.vcxproj /p:Configuration=Release /p:Platform=x64 /m`, then `native\tests\bin\execution_tests.exe`.
+- Result: `PASS: 18 kernel criteria executed and held` (A-1..A-11, C-1..C-7). `execution_tests.exe` SHA-256 `47272779250289E80F171AEA88D3220AF7FF3A3328047DE8EFBC69AEF907E2A1`.
+- App build: `mayasaba-build.cmd native\Mayasaba\Mayasaba.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 /m` succeeded; `Mayasaba.exe` SHA-256 `FE3A81215C3A7D321B996927861784427AF49930FD0F434C00F017A28E96B255`.
+
+What this does not establish: no live three-CLI journey and no WinUI workflow journey were run under the override, so it proves the gate, the launch path and the record, not that every CLI works unconfined. The authoritative system description still requires confinement for agent execution; this override is a development convenience authorized by the owner and its results are never product-acceptance evidence.

@@ -2475,7 +2475,13 @@ namespace mayasaba::orchestrator
         execRec.fencingVersion = leaseRow.fencingVersion;
         execRec.cliKey = taskRow.assignedCli;
         execRec.operationProfile = "WorkspaceWrite";
-        execRec.confinementMode = "RestrictedLowIntegrity";
+        // Record the mode the adapter will actually request. The explicit
+        // development override (MAYASABA_DEV_UNCONFINED=1) launches with the
+        // caller's own token, and the durable record must say so rather than
+        // repeating the default profile's name.
+        execRec.confinementMode = adapters::DevUnconfinedExecutionRequested()
+            ? "None (DEV override: MAYASABA_DEV_UNCONFINED=1)"
+            : "RestrictedLowIntegrity";
         execRec.intentDigest = Sha256Utf8(execRec.executionId + "|" + taskRow.taskId + "|" + attemptId + "|" + taskPrompt.str());
         execRec.state = "INTENDED";
         execRec.startedAtUtc = decisions::UtcTimestampNow();
