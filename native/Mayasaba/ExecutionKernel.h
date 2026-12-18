@@ -31,9 +31,10 @@
 namespace mayasaba::kernel
 {
     // OS-level access confinement mode enforced at process creation.
-    // `None` is strictly reserved for bounded non-mutating `--version` probes
-    // or explicit internal lifecycle tests; agent execution profiles MUST NOT
-    // run unconfined.
+    // `None` runs the child with the caller's own token. The kernel itself
+    // refuses it when `requireConfinement` is true; the adapter layer decides
+    // the posture (unconfined by default, confined only under the explicit
+    // MAYASABA_STRICT_CONFINEMENT=1 opt-in) and records what ran.
     enum class ConfinementMode
     {
         None = 0,

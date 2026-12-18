@@ -8444,3 +8444,13 @@ Default-off was proven: absent, empty and `0` all read false. Under the override
 - App build: `mayasaba-build.cmd native\Mayasaba\Mayasaba.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 /m` succeeded; `Mayasaba.exe` SHA-256 `FE3A81215C3A7D321B996927861784427AF49930FD0F434C00F017A28E96B255`.
 
 What this does not establish: no live three-CLI journey and no WinUI workflow journey were run under the override, so it proves the gate, the launch path and the record, not that every CLI works unconfined. The authoritative system description still requires confinement for agent execution; this override is a development convenience authorized by the owner and its results are never product-acceptance evidence.
+
+**Correction (2026-12-18, same day):** after that record was written and pushed, the owner directed that the application run unconfined as-is, with no variable to set. The posture was therefore inverted: `adapters::UnconfinedExecutionActive()` now returns true by default, and the confinement boundary is restored only by the exact opt-in `MAYASABA_STRICT_CONFINEMENT=1`. The helper, the single decision point, and the truthful recording described above are unchanged; only the default changed. `AGENTS.md` section 17.33 marks the earlier default-off rule superseded.
+
+Re-run in the new posture:
+
+- `execution_tests.exe` - `PASS: 18 kernel criteria executed and held` (A-1..A-11, C-1..C-7). `C-5` now opts in to confinement with a scoped `MAYASABA_STRICT_CONFINEMENT=1`. `C-7` proves the default launches unconfined (the canonical-root write succeeds, `unconfined=true`, no proof, token not restricted and not Low) and that the exact opt-in restores the boundary (write refused `err=5`, restricted token, Low integrity, proof present). SHA-256 `D13F13E0DAB80A8DA7AC12E8DF68D9746849F41D850DDD9CBEBC0A17CDC1AFFF`.
+- `turn_orchestration_tests.exe` - `ALL TURN ORCHESTRATION CHECKS PASSED`; live headless invocations under the default posture completed for all three CLIs (`Hermes ok=1`, `Kilo ok=1`, `Claude ok=1`), where the confined runs recorded failures for Hermes and Kilo.
+- `workflow_integration_tests.exe` - `All workflow_integration_tests PASSED`.
+- `Mayasaba.vcxproj` (v145, Release x64) builds; `Mayasaba.exe` SHA-256 `1BFEB8588D317B9EA9E110A76D82F3E726F15135E857F6A0C85FA4633CC86D37`.
+- Not re-run in the confined posture: the turn and workflow suites above ran unconfined, so their results do not re-establish the confined path; `execution_tests` C-5/C-7 do.

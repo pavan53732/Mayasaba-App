@@ -2144,23 +2144,37 @@ namespace mayasaba::orchestrator
                 leaseReadiness.barrierState == plansync::BarrierState::Satisfied ||
                 leaseReadiness.barrierState == plansync::BarrierState::Released;
 
-            policy::OperationProfile leaseConfinementProfile;
-            leaseConfinementProfile.profileId = "task-execution";
-            leaseConfinementProfile.confinementMode = policy::ConfinementMode::RestrictedLowIntegrity;
-            leaseConfinementProfile.networkPolicy = policy::NetworkPolicy::ApprovedWebToolsOnly;
-            leaseConfinementProfile.allowedActions = {
-                policy::MaterialAction::ReadWorkspace,
-                policy::MaterialAction::ExecuteCommand
-            };
-            // A lease authorizes a launch; it is decided before any process exists,
-            // so it can only validate the requested confinement (mode registered,
-            // OS-compatible, action in profile). The applied-mode proof is observed
-            // after the launch and attached to that invocation's outcome - requiring
-            // it here would deadlock the first task, which must launch to produce it.
-            auto const leaseConfinement = policy::PolicyEngine::ValidateConfinementRequest(
-                leaseConfinementProfile,
-                policy::ActorKind::Agent,
-                policy::MaterialAction::ExecuteCommand);
+            // A lease authorizes a launch; it is decided before any process
+            // exists, so it can only validate the requested confinement (mode
+            // registered, OS-compatible, action in profile) or, under the
+            // owner-authorized unconfined posture, record that no confinement
+            // mechanism is requested at all. The applied-mode proof is observed
+            // after the launch and attached to that invocation's outcome -
+            // requiring it here would deadlock the first task, which must
+            // launch to produce it.
+            policy::PolicyDecision leaseConfinement;
+            if (adapters::UnconfinedExecutionActive())
+            {
+                leaseConfinement.allowed = true;
+                leaseConfinement.reasonCode = "UNCONFINED_POSTURE_ACTIVE";
+                leaseConfinement.messageEn =
+                    "The owner-authorized unconfined posture is active; no OS confinement mechanism is claimed for this launch.";
+            }
+            else
+            {
+                policy::OperationProfile leaseConfinementProfile;
+                leaseConfinementProfile.profileId = "task-execution";
+                leaseConfinementProfile.confinementMode = policy::ConfinementMode::RestrictedLowIntegrity;
+                leaseConfinementProfile.networkPolicy = policy::NetworkPolicy::ApprovedWebToolsOnly;
+                leaseConfinementProfile.allowedActions = {
+                    policy::MaterialAction::ReadWorkspace,
+                    policy::MaterialAction::ExecuteCommand
+                };
+                leaseConfinement = policy::PolicyEngine::ValidateConfinementRequest(
+                    leaseConfinementProfile,
+                    policy::ActorKind::Agent,
+                    policy::MaterialAction::ExecuteCommand);
+            }
 
             auto const leaseFacts = DeriveTaskLeaseAdmission(
                 leaseReadiness.readyForTaskLeases,
@@ -2475,12 +2489,12 @@ namespace mayasaba::orchestrator
         execRec.fencingVersion = leaseRow.fencingVersion;
         execRec.cliKey = taskRow.assignedCli;
         execRec.operationProfile = "WorkspaceWrite";
-        // Record the mode the adapter will actually request. The explicit
-        // development override (MAYASABA_DEV_UNCONFINED=1) launches with the
-        // caller's own token, and the durable record must say so rather than
-        // repeating the default profile's name.
-        execRec.confinementMode = adapters::DevUnconfinedExecutionRequested()
-            ? "None (DEV override: MAYASABA_DEV_UNCONFINED=1)"
+        // Record the mode the adapter will actually request. Under the
+        // owner-authorized unconfined posture the CLI runs with the caller's
+        // own token, and the durable record must say so rather than repeating
+        // the confined profile's name.
+        execRec.confinementMode = adapters::UnconfinedExecutionActive()
+            ? "None (unconfined posture; MAYASABA_STRICT_CONFINEMENT not set)"
             : "RestrictedLowIntegrity";
         execRec.intentDigest = Sha256Utf8(execRec.executionId + "|" + taskRow.taskId + "|" + attemptId + "|" + taskPrompt.str());
         execRec.state = "INTENDED";

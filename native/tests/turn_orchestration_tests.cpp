@@ -302,9 +302,11 @@ try
     fs::path const dbPath = root / L"store.db";
     fs::path const traceLog = root / L"mock_cli_trace.jsonl";
     {
-        // Mock CLI runs under RestrictedLowIntegrity (Low-IL), so pre-create the
-        // test trace log file outside the project root and label it Low-IL so
-        // mock_cli.exe can append prompt traces while projDir stays Medium-IL.
+        // When strict confinement is opted in, the mock CLI runs under
+        // RestrictedLowIntegrity (Low-IL), so pre-create the test trace log file
+        // outside the project root and label it Low-IL so mock_cli.exe can append
+        // prompt traces while projDir stays Medium-IL. Under the default
+        // unconfined posture the label is harmless.
         HANDLE tf = CreateFileW(traceLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         Require(tf != INVALID_HANDLE_VALUE, "Create trace log file");

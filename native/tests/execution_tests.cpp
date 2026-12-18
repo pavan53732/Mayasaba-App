@@ -108,6 +108,31 @@ namespace
         return haystack.find(needle) != std::string::npos;
     }
 
+    // Sets an environment variable for the duration of a scope and restores the
+    // prior state (including "was absent") on exit, so a test cannot leak a
+    // posture change into the cases that follow it.
+    struct ScopedEnvVar
+    {
+        std::wstring name;
+        std::wstring previous;
+        bool hadPrevious{ false };
+        ScopedEnvVar(std::wstring n, std::wstring const& value) : name(std::move(n))
+        {
+            wchar_t buf[256]{};
+            DWORD const len = GetEnvironmentVariableW(name.c_str(), buf, 256);
+            if (len > 0)
+            {
+                previous.assign(buf, len);
+                hadPrevious = true;
+            }
+            SetEnvironmentVariableW(name.c_str(), value.c_str());
+        }
+        ~ScopedEnvVar()
+        {
+            SetEnvironmentVariableW(name.c_str(), hadPrevious ? previous.c_str() : nullptr);
+        }
+    };
+
     // A bounded wait for an observable condition, used instead of a fixed sleep
     // wherever the check is about something arriving rather than something
     // being instantly true.
@@ -950,6 +975,8 @@ namespace
     // ----------------------------------------------------------------------
     void CliAdaptersInvokeHeadlessTurnConfined()
     {
+        // This criterion measures the confined path, which is now opt-in.
+        ScopedEnvVar strict(L"MAYASABA_STRICT_CONFINEMENT", L"1");
         ScopedSandboxDir box(L"c5");
         std::wstring const mockExe = Helper("mock_cli.exe");
         std::string const mockSha = Sha256File(mockExe);
@@ -1026,59 +1053,21 @@ namespace
     }
 
     // ----------------------------------------------------------------------
-    // C-7: the explicit development override is opt-in, exact, and truthful
+    // C-7: unconfined is the default posture; strict confinement is exact opt-in
     // ----------------------------------------------------------------------
-    struct ScopedEnvVar
-    {
-        std::wstring name;
-        std::wstring previous;
-        bool hadPrevious{ false };
-        ScopedEnvVar(std::wstring n, std::wstring const& value) : name(std::move(n))
-        {
-            wchar_t buf[256]{};
-            DWORD const len = GetEnvironmentVariableW(name.c_str(), buf, 256);
-            if (len > 0)
-            {
-                previous.assign(buf, len);
-                hadPrevious = true;
-            }
-            SetEnvironmentVariableW(name.c_str(), value.c_str());
-        }
-        ~ScopedEnvVar()
-        {
-            SetEnvironmentVariableW(name.c_str(), hadPrevious ? previous.c_str() : nullptr);
-        }
-    };
-
-    void DevUnconfinedOverrideIsExplicitAndRecorded()
+    void UnconfinedPostureIsDefaultAndOptInIsExact()
     {
         ScopedSandboxDir box(L"c7");
         std::wstring const mockExe = Helper("mock_cli.exe");
         std::string const mockSha = Sha256File(mockExe);
-        fs::path const canonTarget = box.canonicalRoot / L"dev-override.txt";
+        fs::path const canonTarget = box.canonicalRoot / L"posture.txt";
 
-        // 1. Only the exact value "1" enables the override; a mistyped variable
-        //    fails toward confinement, never away from it.
+        auto makeRequest = [&]()
         {
-            ScopedEnvVar off(L"MAYASABA_DEV_UNCONFINED", L"0");
-            EXPECT(!mayasaba::adapters::DevUnconfinedExecutionRequested());
-        }
-        {
-            ScopedEnvVar off(L"MAYASABA_DEV_UNCONFINED", L"");
-            EXPECT(!mayasaba::adapters::DevUnconfinedExecutionRequested());
-        }
-        {
-            ScopedEnvVar on(L"MAYASABA_DEV_UNCONFINED", L"1");
-            EXPECT(mayasaba::adapters::DevUnconfinedExecutionRequested());
-
-            // 2. Under the override the mock CLI runs with the caller's own
-            //    token: the canonical-root write that C-5 observed refused
-            //    (err=5) now succeeds, and the outcome records that no
-            //    confinement was applied and no proof exists.
             mayasaba::adapters::InvocationRequest req;
             req.cli = mayasaba::gateway::Cli::Hermes;
             req.operationProfile = mayasaba::adapters::OperationProfile::ChatReadOnly;
-            req.confinementMode = ConfinementMode::RestrictedLowIntegrity; // replaced by the dev gate
+            req.confinementMode = ConfinementMode::RestrictedLowIntegrity;
             req.allowNetwork = true;
             req.executablePath = mockExe;
             req.expectedSha256 = mockSha;
@@ -1086,9 +1075,29 @@ namespace
             req.executionDirectory = box.canonicalRoot.wstring();
             req.projectId = "proj-c7";
             req.prompt = "TRIGGER_CONFINEMENT_PROBE|CANONICAL_WRITE=" + NarrowPath(canonTarget);
-            auto const res = mayasaba::adapters::InvokeHeadlessTurn(req);
+            return req;
+        };
+
+        // 1. Unset/empty and a non-exact value keep the default unconfined
+        //    posture: only the exact "1" restores the boundary.
+        {
+            ScopedEnvVar none(L"MAYASABA_STRICT_CONFINEMENT", L"");
+            EXPECT(mayasaba::adapters::UnconfinedExecutionActive());
+        }
+        {
+            ScopedEnvVar zero(L"MAYASABA_STRICT_CONFINEMENT", L"0");
+            EXPECT(mayasaba::adapters::UnconfinedExecutionActive());
+        }
+
+        // 2. Default posture end to end: the mock CLI runs with the caller's
+        //    token, the canonical-root write succeeds (C-5 observes err=5 under
+        //    confinement), and the outcome records that nothing was confined
+        //    and no proof exists.
+        {
+            ScopedEnvVar none(L"MAYASABA_STRICT_CONFINEMENT", L"");
+            auto const res = mayasaba::adapters::InvokeHeadlessTurn(makeRequest());
             EXPECT(res.ok);
-            EXPECT(res.devUnconfined);
+            EXPECT(res.unconfined);
             EXPECT(res.confinementApplied == ConfinementMode::None);
             EXPECT(!res.isRestrictedToken);
             EXPECT(res.effectiveIntegrityRid != SECURITY_MANDATORY_LOW_RID);
@@ -1097,8 +1106,23 @@ namespace
             EXPECT(fs::exists(canonTarget));
         }
 
-        // 3. The guard restored the environment: the override is off by default.
-        EXPECT(!mayasaba::adapters::DevUnconfinedExecutionRequested());
+        // 3. Exact opt-in: MAYASABA_STRICT_CONFINEMENT=1 restores the boundary.
+        {
+            ScopedEnvVar strict(L"MAYASABA_STRICT_CONFINEMENT", L"1");
+            EXPECT(!mayasaba::adapters::UnconfinedExecutionActive());
+            std::error_code ec;
+            fs::remove(canonTarget, ec);
+            auto const res = mayasaba::adapters::InvokeHeadlessTurn(makeRequest());
+            EXPECT(res.ok);
+            EXPECT(!res.unconfined);
+            EXPECT(res.confinementApplied == ConfinementMode::RestrictedLowIntegrity);
+            EXPECT(res.isRestrictedToken);
+            EXPECT(res.effectiveIntegrityRid == SECURITY_MANDATORY_LOW_RID);
+            EXPECT(res.confinementProof.has_value());
+            EXPECT(Contains(res.responseText, "canonical(ok=0 err=5)"));
+            EXPECT(!fs::exists(canonTarget));
+        }
+
         std::error_code ec;
         fs::remove(canonTarget, ec);
     }
@@ -1196,7 +1220,8 @@ namespace
             req.prompt = "Reply with exactly one word: CONFINED";
             req.wallClock = std::chrono::milliseconds(60000);
             auto res = mayasaba::adapters::InvokeHeadlessTurn(req);
-            std::cout << "  LIVE " << c.name << " [RestrictedLowIntegrity]: ok=" << (res.ok ? 1 : 0)
+            std::cout << "  LIVE " << c.name << " [" << mayasaba::kernel::ConfinementModeText(res.confinementApplied)
+                      << (res.unconfined ? ", unconfined posture" : "") << "]: ok=" << (res.ok ? 1 : 0)
                       << " exit=" << res.exitCode
                       << " elapsed=" << res.elapsed.count() << "ms"
                       << " tree=" << res.peakTreeProcesses
@@ -1281,7 +1306,7 @@ int main(int argc, char** argv)
     Run("C-4", "AppContainer blocks prohibited reads, outside writes, and network sockets (WSAEACCES)", AppContainerBlocksReadsWritesAndNetwork);
     Run("C-5", "CliAdapters::InvokeHeadlessTurn enforces OS confinement end-to-end", CliAdaptersInvokeHeadlessTurnConfined);
     Run("C-6", "real machine CLIs execute version probes under RestrictedLowIntegrity", RealMachineClisUnderRestrictedLowIntegrity);
-    Run("C-7", "the explicit development override is opt-in, exact, and recorded truthfully", DevUnconfinedOverrideIsExplicitAndRecorded);
+    Run("C-7", "unconfined is the default posture and strict confinement is exact opt-in", UnconfinedPostureIsDefaultAndOptInIsExact);
 
     if (probeLiveClis)
     {

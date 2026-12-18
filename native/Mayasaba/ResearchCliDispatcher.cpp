@@ -116,8 +116,9 @@ namespace mayasaba::research
             request.workspaceWriteAuthorized = false;
             // Stated explicitly rather than inherited from a struct default:
             // research reads the repository and may use the CLI's own configured
-            // read-only web tools, under the same OS confinement as every other
-            // admitted CLI operation.
+            // read-only web tools. The adapter decides the posture (unconfined by
+            // default, confined only under MAYASABA_STRICT_CONFINEMENT=1) and
+            // records what actually ran.
             request.confinementMode = kernel::ConfinementMode::RestrictedLowIntegrity;
             request.allowNetwork = true;
             request.executablePath = identity.canonicalPath;

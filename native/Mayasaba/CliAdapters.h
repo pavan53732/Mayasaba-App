@@ -34,17 +34,18 @@ namespace mayasaba::adapters
 
     char const* OperationProfileText(OperationProfile) noexcept;
 
-    // Explicit, default-off development escape hatch. True only when the
-    // process environment holds MAYASABA_DEV_UNCONFINED=1 (exactly "1"; any
-    // other value, an absent variable or an over-long value is false).
+    // Whether CLI launches run without an OS confinement boundary.
     //
-    // When true, InvokeHeadlessTurn launches the CLI with the caller's own
-    // token instead of an OS confinement boundary. That is a deliberate
-    // weakening of the product's containment guarantee, authorized for local
-    // development only: the invocation records `devUnconfined` and no
-    // confinement proof, and its result must never be cited as confined
-    // execution evidence. The default posture is unchanged.
-    bool DevUnconfinedExecutionRequested() noexcept;
+    // The owner authorized unconfined execution as the default posture for
+    // this application on 2026-12-18, so this returns true by default. The
+    // product's confinement boundary is restored for a run only by the exact
+    // opt-in MAYASABA_STRICT_CONFINEMENT=1 (any other value keeps unconfined,
+    // because a mistyped variable must not silently change the posture).
+    //
+    // Unconfined means the CLI runs with the caller's own token. The
+    // invocation records `unconfined` and no confinement proof, and its
+    // result must never be cited as confined execution evidence.
+    bool UnconfinedExecutionActive() noexcept;
 
     // ----------------------------------------------------------------------
     // Pure argument and protocol helpers
@@ -213,9 +214,8 @@ namespace mayasaba::adapters
         gateway::Cli cli{ gateway::Cli::Hermes };
         OperationProfile operationProfile{ OperationProfile::ChatReadOnly };
         bool workspaceWriteAuthorized{ false };
-        // OS-level confinement boundary. `None` is refused for agent profiles
-        // unless the explicit MAYASABA_DEV_UNCONFINED development override is
-        // active (see DevUnconfinedExecutionRequested above).
+        // OS-level confinement boundary. `None` (the default posture) is
+        // admitted; MAYASABA_STRICT_CONFINEMENT=1 restores the confined path.
         kernel::ConfinementMode confinementMode{ kernel::ConfinementMode::RestrictedLowIntegrity };
         // When false, OS-level network denial is required (AppContainer only).
         bool allowNetwork{ true };
@@ -317,11 +317,11 @@ namespace mayasaba::adapters
         // before resuming it; absent means the invocation has no proof and must
         // not be reported as confined. It is not proof of effectiveness (I3).
         std::optional<policy::ConfinementProof> confinementProof;
-        // True only when MAYASABA_DEV_UNCONFINED=1 caused this invocation to run
-        // without an OS confinement boundary. It is a development marker, not a
-        // capability: `confinementProof` is empty and the observed token is the
-        // caller's own.
-        bool devUnconfined{ false };
+        // True when this invocation ran without an OS confinement boundary
+        // (the default posture) instead of under an applied mode. It is not a
+        // capability: `confinementProof` is empty and the observed token is
+        // the caller's own.
+        bool unconfined{ false };
     };
 
     struct SessionAdmissionCheck
@@ -351,7 +351,7 @@ namespace mayasaba::adapters
         OperationProfile profile = OperationProfile::ChatReadOnly,
         kernel::ConfinementMode confinementMode = kernel::ConfinementMode::RestrictedLowIntegrity,
         bool allowNetwork = true,
-        bool devUnconfined = false);
+        bool unconfined = false);
 
     // Builds the controller-issued CLI argument string (without shell interpolation
     // or model/provider overrides) and verifies it contains no forbidden switches.

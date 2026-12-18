@@ -327,15 +327,16 @@ namespace mayasaba::adapters
         return "Unknown";
     }
 
-    bool DevUnconfinedExecutionRequested() noexcept
+    bool UnconfinedExecutionActive() noexcept
     {
-        // Exact opt-in: only the single character "1" enables the override.
-        // Anything else (absent, "0", "true", a longer value) is off, so a
-        // mistyped variable fails toward confinement rather than away from it.
+        // Unconfined is the owner-authorized default. Only the exact value
+        // "1" restores the confinement boundary; absent, empty, "0", "true"
+        // or a longer value all keep the unconfined posture.
         wchar_t value[8]{};
         DWORD const length = GetEnvironmentVariableW(
-            L"MAYASABA_DEV_UNCONFINED", value, static_cast<DWORD>(std::size(value)));
-        return length == 1 && value[0] == L'1';
+            L"MAYASABA_STRICT_CONFINEMENT", value, static_cast<DWORD>(std::size(value)));
+        bool const strictRequested = length == 1 && value[0] == L'1';
+        return !strictRequested;
     }
 
     SessionAdmissionCheck VerifySessionAdmissionAndConfinement(
@@ -347,7 +348,7 @@ namespace mayasaba::adapters
         OperationProfile profile,
         kernel::ConfinementMode confinementMode,
         bool allowNetwork,
-        bool devUnconfined)
+        bool unconfined)
     {
         SessionAdmissionCheck result;
         if (!IsSupportedProfile(profile))
@@ -356,7 +357,7 @@ namespace mayasaba::adapters
                 "' is unsupported and refused (fail-closed).";
             return result;
         }
-        if (confinementMode == kernel::ConfinementMode::None && !devUnconfined)
+        if (confinementMode == kernel::ConfinementMode::None && !unconfined)
         {
             result.reasonEn = "Unconfined execution (ConfinementMode::None) is forbidden for agent operation profiles (ConfinementUnproven).";
             return result;
@@ -437,7 +438,7 @@ namespace mayasaba::adapters
         // request-only decision for an unconfined launch would dress a permit
         // as a confinement claim; the override is recorded on the outcome
         // instead and is never evidence of confinement.
-        if (!devUnconfined)
+        if (!unconfined)
         {
             policy::OperationProfile polProfile;
             polProfile.profileId = std::string("adapter.") + OperationProfileText(profile);
@@ -1197,15 +1198,15 @@ namespace mayasaba::adapters
         // One gate for every launch path: the explicit development override is
         // read here, and only here, so callers cannot select it per-call and it
         // applies uniformly to chat, plan, council, research and task CLIs.
-        bool const devUnconfined = DevUnconfinedExecutionRequested();
-        kernel::ConfinementMode const effectiveConfinement = devUnconfined
+        bool const unconfined = UnconfinedExecutionActive();
+        kernel::ConfinementMode const effectiveConfinement = unconfined
             ? kernel::ConfinementMode::None
             : request.confinementMode;
 
         auto const admission = VerifySessionAdmissionAndConfinement(
             request.cli, request.executablePath, request.expectedSha256,
             request.projectRoot, request.executionDirectory, request.operationProfile,
-            effectiveConfinement, request.allowNetwork, devUnconfined);
+            effectiveConfinement, request.allowNetwork, unconfined);
         if (!admission.admitted)
         {
             outcome.ok = false;
@@ -1261,7 +1262,7 @@ namespace mayasaba::adapters
         launch.requireSafeWorkingDirectory = true;
         launch.protectedCanonicalRoot = rootCheck.canonicalPath;
         launch.confinementMode = effectiveConfinement;
-        launch.requireConfinement = !devUnconfined;
+        launch.requireConfinement = !unconfined;
         launch.allowNetwork = request.allowNetwork;
         launch.allowedReadRoots = request.allowedReadRoots;
         launch.forbiddenPaths = request.forbiddenPaths;
@@ -1324,15 +1325,15 @@ namespace mayasaba::adapters
         // not proof that the boundary is effective (C10 gate I3 stays open).
         policy::ConfinementProof proof;
         bool confinementProven = false;
-        if (devUnconfined)
+        if (unconfined)
         {
             // Explicit development override: the CLI ran with the caller's own
             // token. There is no confinement proof to record, and the policy
             // comparison is deliberately not performed against a mode that was
             // never requested. The observed telemetry still travels on the
-            // outcome, and `devUnconfined` marks it so no caller can read this
+            // outcome, and `unconfined` marks it so no caller can read this
             // as confined execution.
-            outcome.devUnconfined = true;
+            outcome.unconfined = true;
         }
         else
         {
@@ -1403,7 +1404,7 @@ namespace mayasaba::adapters
         // local one, so a caller can never receive an invocation whose proof
         // was dropped on the way out.
         if (confinementProven) parsed.confinementProof = proof;
-        parsed.devUnconfined = devUnconfined;
+        parsed.unconfined = unconfined;
         parsed.processId = kOutcome.processId;
         parsed.peakTreeProcesses = kOutcome.peakTreeProcesses;
         parsed.elapsed = kOutcome.elapsed;
